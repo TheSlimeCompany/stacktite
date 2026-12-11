@@ -1,0 +1,448 @@
+//! The ledger: Stacktite's only data API.
+//!
+//! The GUI, the MCP server and the CLI all go through [`Ledger`]; SQL never leaks
+//! out of this crate. It owns the SQLite schema and its migrations. Several
+//! processes may open the same file at once (the app and one MCP server per AI
+//! client), which SQLite's WAL mode allows. See `docs/adr/0001`.
+//!
+//! Inside one process, [`Ledger`] is a cheap, cloneable handle that any thread may
+//! use. Its connections and the locking between them stay behind it, so frontends
+//! never choose a concurrency policy of their own.
+
+mod migrations;
+
+use std::ops::{Deref, DerefMut};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("could not create the data directory {path}")]
+    CreateDir {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error(
+        "database schema version {found} is newer than this build supports ({supported}); \
+         update Stacktite"
+    )]
+    SchemaTooNew { found: usize, supported: usize },
+    #[error("SQLite could not switch to WAL mode (journal mode is {0:?})")]
+    NotWal(String),
+    #[error(transparent)]
+    Sqlite(#[from] rusqlite::Error),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// How long a write waits for another process's write to finish before failing.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Read connections kept open for reuse once their read finishes. More may be
+/// open at once while many threads read; the extras close when they finish.
+const MAX_IDLE_READERS: usize = 4;
+
+/// A handle to the ledger. Cloning is cheap (one reference count), and every
+/// clone shares the same connections, so hand a clone to each thread or task.
+///
+/// Behind the handle there is one write connection and, for a file, a pool of
+/// read-only connections:
+///
+/// - Writes run one at a time per process, each in an `IMMEDIATE` transaction
+///   that exists only for the duration of a synchronous closure. A write can't
+///   be held open across an `await` or a frame, which keeps it short, as
+///   ADR-0001 requires: other processes wait on the same lock.
+/// - Reads run in their own snapshot on a read-only connection, so they never
+///   wait for a write in progress and never see half of one.
+///
+/// Calls block the calling thread on SQLite, so the UI makes them from the
+/// background executor, not from the main thread.
+#[derive(Clone)]
+pub struct Ledger {
+    shared: Arc<Shared>,
+}
+
+struct Shared {
+    /// The only connection that writes. Holding this lock owns the write transaction.
+    writer: Mutex<Connection>,
+    reads: Reads,
+}
+
+enum Reads {
+    /// Read-only connections to the database file, opened on demand.
+    Pool {
+        path: PathBuf,
+        idle: Mutex<Vec<Connection>>,
+    },
+    /// An in-memory database lives in a single connection, so reads take turns
+    /// with writes on it, with writing switched off while they run.
+    Writer,
+}
+
+// Frontends rely on this: the UI moves clones onto background threads and the
+// MCP server may serve tool calls concurrently.
+const _: () = {
+    const fn shareable<T: Clone + Send + Sync + 'static>() {}
+    shareable::<Ledger>();
+};
+
+impl Ledger {
+    /// Opens the ledger at `path`, creating the file and its directory if needed,
+    /// and brings the schema up to date.
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|source| Error::CreateDir {
+                path: dir.to_owned(),
+                source,
+            })?;
+        }
+        let conn = Connection::open(path)?;
+        let mode: String =
+            conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
+        if !mode.eq_ignore_ascii_case("wal") {
+            return Err(Error::NotWal(mode));
+        }
+        let reads = Reads::Pool {
+            path: path.to_owned(),
+            idle: Mutex::new(Vec::new()),
+        };
+        Self::configure(conn, reads)
+    }
+
+    /// An in-memory ledger for tests and previews. Nothing is persisted.
+    pub fn open_in_memory() -> Result<Self> {
+        Self::configure(Connection::open_in_memory()?, Reads::Writer)
+    }
+
+    fn configure(mut writer: Connection, reads: Reads) -> Result<Self> {
+        writer.busy_timeout(BUSY_TIMEOUT)?;
+        writer.pragma_update(None, "foreign_keys", "ON")?;
+        // NORMAL is durable in WAL mode except for the last commits before a power loss.
+        writer.pragma_update(None, "synchronous", "NORMAL")?;
+        migrations::migrate(&mut writer, migrations::MIGRATIONS)?;
+        Ok(Self {
+            shared: Arc::new(Shared {
+                writer: Mutex::new(writer),
+                reads,
+            }),
+        })
+    }
+
+    /// The schema version this database is at.
+    pub fn schema_version(&self) -> Result<usize> {
+        self.read(migrations::user_version)
+    }
+
+    /// A number that changes whenever another process (such as an MCP server)
+    /// commits to the database. Writes made through this ledger's handles don't
+    /// change it. The GUI polls this to know when to refresh.
+    pub fn data_version(&self) -> Result<i64> {
+        // data_version is per connection; asking the writer leaves out its own commits.
+        let writer = lock(&self.shared.writer);
+        Ok(writer.pragma_query_value(None, "data_version", |row| row.get(0))?)
+    }
+
+    /// Runs `write` in one write transaction, committing if it returns `Ok` and
+    /// rolling back if it returns `Err` or panics. Other writes from this process
+    /// wait their turn; a write from another process makes this one wait up to
+    /// [`BUSY_TIMEOUT`] to start.
+    ///
+    /// Do only database work inside `write`: anything slow holds the lock that
+    /// every other process is waiting on.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the first write use case is not written yet")
+    )]
+    pub(crate) fn write<T>(&self, write: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        let mut writer = lock(&self.shared.writer);
+        // IMMEDIATE takes the write lock up front, where the busy timeout applies,
+        // instead of failing at once when a read upgrades to a write mid-transaction.
+        let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = write(&tx)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    /// Runs `read` against one consistent snapshot of the database. The
+    /// connection can't write: statements that try fail with an error.
+    pub(crate) fn read<T>(&self, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        match &self.shared.reads {
+            Reads::Pool { path, idle } => {
+                let pooled = lock(idle).pop();
+                let mut conn = match pooled {
+                    Some(conn) => conn,
+                    None => open_reader(path)?,
+                };
+                let result = in_snapshot(&mut conn, read);
+                let mut idle = lock(idle);
+                if idle.len() < MAX_IDLE_READERS {
+                    idle.push(conn);
+                }
+                result
+            }
+            Reads::Writer => {
+                let mut writer = lock(&self.shared.writer);
+                let mut conn = QueryOnly::new(&mut writer)?;
+                in_snapshot(&mut conn, read)
+            }
+        }
+    }
+}
+
+fn open_reader(path: &Path) -> Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_with_flags(path, flags)?;
+    // WAL readers rarely wait, but can while another process recovers the WAL.
+    conn.busy_timeout(BUSY_TIMEOUT)?;
+    Ok(conn)
+}
+
+fn in_snapshot<T>(conn: &mut Connection, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+    let value = read(&tx)?;
+    tx.finish()?;
+    Ok(value)
+}
+
+/// Locks `mutex`, recovering it if a thread panicked while holding it. That is
+/// sound for connections: a panic inside a transaction rolls it back on unwind,
+/// so the connection is left as it was before.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Switches a connection to read-only for as long as this guard lives, even if
+/// the read panics.
+struct QueryOnly<'c>(&'c mut Connection);
+
+impl<'c> QueryOnly<'c> {
+    fn new(conn: &'c mut Connection) -> Result<Self> {
+        conn.pragma_update(None, "query_only", true)?;
+        Ok(Self(conn))
+    }
+}
+
+impl Drop for QueryOnly<'_> {
+    fn drop(&mut self) {
+        // Can't fail on an open connection; if it somehow did, later writes would
+        // fail loudly with "attempt to write a readonly database".
+        let _ = self.0.pragma_update(None, "query_only", false);
+    }
+}
+
+impl Deref for QueryOnly<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.0
+    }
+}
+
+impl DerefMut for QueryOnly<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.0
+    }
+}
+
+/// A ledger backed by a real file in a temporary directory, for tests that need
+/// what an in-memory ledger can't give: WAL, several connections, other processes.
+#[cfg(test)]
+pub(crate) struct TempLedger {
+    pub ledger: Ledger,
+    pub path: PathBuf,
+    _dir: tempfile::TempDir,
+}
+
+#[cfg(test)]
+impl TempLedger {
+    pub fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stacktite.db");
+        let ledger = Ledger::open(&path).unwrap();
+        Self {
+            ledger,
+            path,
+            _dir: dir,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::mpsc;
+    use std::thread;
+
+    use super::*;
+
+    fn create_scratch(ledger: &Ledger) {
+        ledger
+            .write(|tx| Ok(tx.execute_batch("CREATE TABLE scratch (x INTEGER)")?))
+            .unwrap();
+    }
+
+    fn insert(tx: &Transaction<'_>, x: i64) -> Result<()> {
+        tx.execute("INSERT INTO scratch VALUES (?1)", [x])?;
+        Ok(())
+    }
+
+    fn scratch_rows(ledger: &Ledger) -> i64 {
+        ledger
+            .read(|conn| Ok(conn.query_row("SELECT count(*) FROM scratch", [], |row| row.get(0))?))
+            .unwrap()
+    }
+
+    #[test]
+    fn opens_file_in_wal_mode_and_creates_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/stacktite.db");
+
+        let ledger = Ledger::open(&path).unwrap();
+
+        assert!(path.exists());
+        let mode: String = ledger
+            .read(|conn| Ok(conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        assert_eq!(
+            ledger.schema_version().unwrap(),
+            migrations::MIGRATIONS.len()
+        );
+    }
+
+    #[test]
+    fn data_version_changes_when_another_process_commits() {
+        let app = TempLedger::new();
+        let before = app.ledger.data_version().unwrap();
+
+        // A second ledger on the same file stands in for an MCP server process.
+        let mcp = Ledger::open(&app.path).unwrap();
+        create_scratch(&mcp);
+
+        assert_ne!(app.ledger.data_version().unwrap(), before);
+    }
+
+    #[test]
+    fn data_version_is_stable_for_own_writes() {
+        let file = TempLedger::new();
+        for app in [file.ledger.clone(), Ledger::open_in_memory().unwrap()] {
+            let before = app.data_version().unwrap();
+            create_scratch(&app.clone());
+            assert_eq!(app.data_version().unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn clones_share_one_database() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let other = ledger.clone();
+        create_scratch(&ledger);
+        other.write(|tx| insert(tx, 1)).unwrap();
+        assert_eq!(scratch_rows(&ledger), 1);
+    }
+
+    #[test]
+    fn failed_write_rolls_back() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        create_scratch(&ledger);
+
+        let result: Result<()> = ledger.write(|tx| {
+            insert(tx, 1)?;
+            Err(rusqlite::Error::QueryReturnedNoRows.into())
+        });
+
+        assert!(result.is_err());
+        assert_eq!(scratch_rows(&ledger), 0);
+    }
+
+    #[test]
+    fn panicking_write_rolls_back_and_the_ledger_stays_usable() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        create_scratch(&ledger);
+
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            ledger.write(|tx| -> Result<()> {
+                insert(tx, 1)?;
+                panic!("bug in a use case");
+            })
+        }));
+
+        assert!(panicked.is_err());
+        assert_eq!(scratch_rows(&ledger), 0);
+        ledger.write(|tx| insert(tx, 2)).unwrap();
+        assert_eq!(scratch_rows(&ledger), 1);
+    }
+
+    #[test]
+    fn reads_cannot_write() {
+        let file = TempLedger::new();
+        for ledger in [file.ledger.clone(), Ledger::open_in_memory().unwrap()] {
+            create_scratch(&ledger);
+
+            let result =
+                ledger.read(|conn| Ok(conn.execute("INSERT INTO scratch VALUES (1)", [])?));
+
+            assert!(matches!(result, Err(Error::Sqlite(_))), "{result:?}");
+            // Writes still work after a read, including a read that failed.
+            ledger.write(|tx| insert(tx, 1)).unwrap();
+            assert_eq!(scratch_rows(&ledger), 1);
+        }
+    }
+
+    #[test]
+    fn reads_see_the_last_commit_while_a_write_is_open() {
+        let file = TempLedger::new();
+        create_scratch(&file.ledger);
+        let (opened, wait_opened) = mpsc::channel();
+        let (release, wait_release) = mpsc::channel::<()>();
+
+        let writer = {
+            let ledger = file.ledger.clone();
+            thread::spawn(move || {
+                ledger.write(|tx| {
+                    insert(tx, 1)?;
+                    opened.send(()).unwrap();
+                    wait_release.recv().unwrap();
+                    Ok(())
+                })
+            })
+        };
+        wait_opened.recv().unwrap();
+
+        // Doesn't wait for the open write, and doesn't see its uncommitted row.
+        assert_eq!(scratch_rows(&file.ledger), 0);
+
+        release.send(()).unwrap();
+        writer.join().unwrap().unwrap();
+        assert_eq!(scratch_rows(&file.ledger), 1);
+    }
+
+    #[test]
+    fn concurrent_writes_from_clones_all_land() {
+        let file = TempLedger::new();
+        create_scratch(&file.ledger);
+
+        let threads: Vec<_> = (0..4)
+            .map(|t| {
+                let ledger = file.ledger.clone();
+                thread::spawn(move || {
+                    for i in 0..25 {
+                        ledger.write(|tx| insert(tx, t * 100 + i)).unwrap();
+                        scratch_rows(&ledger);
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+
+        assert_eq!(scratch_rows(&file.ledger), 100);
+    }
+}
