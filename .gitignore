@@ -1,1 +1,6 @@
 /target
+
+# Agent skills (installed locally, not committed)
+/.agents/skills/
+/.claude/skills/
+/skills-lock.json
