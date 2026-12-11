@@ -1,0 +1,6 @@
+[package]
+name = "stacktite-import"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
