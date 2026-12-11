@@ -1,0 +1,9 @@
+[package]
+name = "stacktite-ui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+stacktite-ledger.workspace = true
+gpui.workspace = true
+gpui_platform.workspace = true
