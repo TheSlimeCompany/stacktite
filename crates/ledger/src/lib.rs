@@ -209,6 +209,22 @@ impl Ledger {
         Ok(value)
     }
 
+    /// Runs `read` like [`read`](Self::read) and returns the [`Revision`] taken
+    /// just before it. Every commit after that revision changes the next one, so
+    /// a view holding both never misses a change made during the read.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the first view-model use case is not written yet")
+    )]
+    pub(crate) fn read_with_revision<T>(
+        &self,
+        read: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<(Revision, T)> {
+        let revision = self.revision()?;
+        let value = self.read(read)?;
+        Ok((revision, value))
+    }
+
     /// Runs `read` against one consistent snapshot of the database. The
     /// connection can't write: statements that try fail with an error.
     pub(crate) fn read<T>(&self, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
@@ -519,6 +535,27 @@ mod tests {
             let during = during.expect("revision() waited for the open write");
             assert_eq!(during.unwrap(), before, "an uncommitted write changed it");
             assert_ne!(ledger.revision().unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn read_with_revision_pairs_the_value_with_the_revision_before_it() {
+        let file = TempLedger::new();
+        for ledger in [file.ledger.clone(), Ledger::open_in_memory().unwrap()] {
+            create_scratch(&ledger);
+
+            let (revision, rows) = ledger
+                .read_with_revision(|conn| {
+                    Ok(conn.query_row("SELECT count(*) FROM scratch", [], |row| {
+                        row.get::<_, i64>(0)
+                    })?)
+                })
+                .unwrap();
+
+            assert_eq!(rows, 0);
+            assert_eq!(revision, ledger.revision().unwrap());
+            ledger.write(|tx| insert(tx, 1)).unwrap();
+            assert_ne!(revision, ledger.revision().unwrap());
         }
     }
 
