@@ -1,5 +1,7 @@
-//! The GPUI desktop app: the Orre 0.2 design (Home, Ledger, Import, Review,
-//! Accounts, Settings · MCP) built on raw GPUI.
+//! The GPUI desktop app, built on raw GPUI to the stacktite design in Paper
+//! (<https://app.paper.design/file/01M9KXSZTZJCSFPMXKHQN434RN/p-1-0>): four places
+//! (Home, Ledger, Trends, Accounts), with Review as a sheet over any of them and
+//! Review, Import and Settings as actions at the foot of the sidebar.
 //!
 //! Views read and write only through `stacktite_ledger::Ledger`. Database work runs
 //! on the background executor and comes back as small view models.

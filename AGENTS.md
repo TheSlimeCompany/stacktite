@@ -64,7 +64,9 @@ The crate boundaries are deliberate. Don't cross them to save a few lines.
 
 - The UI is built on raw GPUI, pinned exactly (`gpui = "=0.3.0"`) because its API still moves. Don't change the version without being asked, and when you do, fix every break in the same change.
 - Don't add GPUI Kit or `gpui-component`; their styling fights the design. If a behaviour such as text input with IME or a combobox is needed, check whether a `gpui-base` release built on official `gpui` exists, and ask first.
-- The design is **Orre 0.2** in Paper (pages Home, Ledger, Import, Review, Accounts and Settings · MCP, with colour tokens and the Inter and JetBrains Mono fonts). When the Paper MCP tools are available, take exact sizes, colours and spacing from the design with them, not from screenshots.
+- The design reference is the **stacktite** Paper file, page "Design system": <https://app.paper.design/file/01M9KXSZTZJCSFPMXKHQN434RN/p-1-0>. It holds the foundations and design tokens (colours, type scale, spacing, radii, column widths; Inter and JetBrains Mono) and specs for the nav, buttons, inputs, ledger row, category row, review sheet, empty state, period picker, Ledger header (drill-down), account row, recurring payment row, rule offer, import sheet, search palette, Settings · MCP and charts. Each spec board ends with its rules; follow them.
+- The app has exactly four places in the nav: Home, Ledger, Trends and Accounts (⌘1–⌘4). Review is a sheet that opens over any place, MCP settings live in Settings, and Review, Import and Settings are actions at the foot of the sidebar, not places. Adding a fifth place is a design change, not a code decision.
+- When the Paper MCP tools are available, take exact sizes, colours and spacing from the design with them (tokens, `get_computed_styles`, `get_jsx`), not from screenshots.
 - Views get small view models from the ledger. Don't hold rows or connections in views.
 
 ## Privacy and data
