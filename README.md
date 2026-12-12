@@ -15,6 +15,23 @@ cargo run -- help      # show usage
 cargo test             # run the tests
 ```
 
+### Linux
+
+The desktop app uses GPUI's Wayland backend (there is no X11 build yet), which links against system libraries found through `pkg-config`: fontconfig, freetype, wayland and libxkbcommon. At run time it also loads the Vulkan loader. Install them with your distribution's package manager, for example on Debian or Ubuntu:
+
+```sh
+sudo apt install pkg-config libfontconfig-dev libfreetype-dev libwayland-dev libxkbcommon-dev libvulkan1
+```
+
+On NixOS, open a shell that provides them, and puts the ones loaded at run time on `LD_LIBRARY_PATH`, then use `cargo` as usual inside it:
+
+```sh
+nix-shell -E 'with import <nixpkgs> {}; mkShell {
+  packages = [ pkg-config fontconfig freetype wayland libxkbcommon vulkan-loader ];
+  LD_LIBRARY_PATH = lib.makeLibraryPath [ wayland libxkbcommon vulkan-loader ];
+}'
+```
+
 ## Where your data lives
 
 Everything is stored in one SQLite database, `stacktite.db`, in the platform's data directory:
