@@ -4,6 +4,3 @@
 /.agents/skills/
 /.claude/skills/
 /skills-lock.json
-
-# Local docs (ADRs), not committed
-/docs/
