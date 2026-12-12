@@ -5,4 +5,4 @@
 
 mod money;
 
-pub use money::{Currency, CurrencyError, Money, MoneyError};
+pub use money::{Currency, CurrencyError, Money, MoneyError, ParseAmountError};
