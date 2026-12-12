@@ -14,7 +14,9 @@ anyhow = "1"
 directories = "6"
 # Pinned exactly: gpui moved to a standalone repo on 2026-12-09 and its API still moves.
 gpui = "=0.3.0"
-gpui_platform = "=0.3.0"
+# Linux needs a display backend feature: without one it has no window and no text system.
+# x11 is left off because gpui_platform_linux 0.3.0 needs zed-xim =0.3.0, which is not published.
+gpui_platform = { version = "=0.3.0", features = ["wayland"] }
 rusqlite = { version = "0.40", features = ["bundled"] }
 tempfile = "3"
 thiserror = "2"
