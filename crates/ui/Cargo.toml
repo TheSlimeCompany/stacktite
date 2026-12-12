@@ -7,3 +7,4 @@ edition.workspace = true
 stacktite-ledger.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
+unicode-segmentation.workspace = true

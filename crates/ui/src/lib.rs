@@ -7,6 +7,7 @@
 //! on the background executor and comes back as small view models. Every colour,
 //! size, space and font comes from [`theme`], which mirrors the Paper tokens.
 
+pub mod input;
 pub mod theme;
 
 use gpui::{App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, size};
@@ -19,6 +20,7 @@ pub fn run(ledger: Ledger) {
         if let Err(err) = theme::load_fonts(cx) {
             eprintln!("stacktite: could not load the embedded fonts: {err:#}");
         }
+        input::bind_keys(cx);
         let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
         cx.open_window(
             WindowOptions {
