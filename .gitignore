@@ -4,3 +4,6 @@
 /.agents/skills/
 /.claude/skills/
 /skills-lock.json
+
+# Agent handoff notes (local, shared between harnesses)
+/.pi-handoff/
