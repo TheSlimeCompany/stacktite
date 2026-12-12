@@ -13,6 +13,7 @@ mod migrations;
 
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -50,7 +51,7 @@ const MAX_IDLE_READERS: usize = 4;
 /// clone shares the same connections, so hand a clone to each thread or task.
 ///
 /// Behind the handle there is one write connection and, for a file, a pool of
-/// read-only connections:
+/// read-only connections plus one more that only watches for commits:
 ///
 /// - Writes run one at a time per process, each in an `IMMEDIATE` transaction
 ///   that exists only for the duration of a synchronous closure. A write can't
@@ -58,6 +59,7 @@ const MAX_IDLE_READERS: usize = 4;
 ///   ADR-0001 requires: other processes wait on the same lock.
 /// - Reads run in their own snapshot on a read-only connection, so they never
 ///   wait for a write in progress and never see half of one.
+/// - [`revision`](Self::revision) never waits for a write, so polling it stays cheap.
 ///
 /// Calls block the calling thread on SQLite, so the UI makes them from the
 /// background executor, not from the main thread.
@@ -69,7 +71,27 @@ pub struct Ledger {
 struct Shared {
     /// The only connection that writes. Holding this lock owns the write transaction.
     writer: Mutex<Connection>,
+    /// Commits made through `writer`, counted once each has committed.
+    own_commits: AtomicU64,
     reads: Reads,
+}
+
+/// Where a ledger's database stood at one moment. Two revisions from the same
+/// ledger (or its clones) are equal only if no commit landed between them, from
+/// this process or any other. Revisions from different ledgers don't compare.
+///
+/// Revisions only compare for equality: they say *that* the data changed, not
+/// how or in which order. Use cases that load data for a view return the
+/// revision they read at, so the view can poll [`Ledger::revision`] and reload
+/// when it differs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Revision {
+    /// SQLite's `data_version` on the watch connection, which moves whenever any
+    /// other connection commits. Always 0 in memory, where no other can exist.
+    data_version: i64,
+    /// Covers this process's commits in memory. In a file the watch connection
+    /// already sees them; counting them anyway keeps both backends alike.
+    own_commits: u64,
 }
 
 enum Reads {
@@ -77,6 +99,9 @@ enum Reads {
     Pool {
         path: PathBuf,
         idle: Mutex<Vec<Connection>>,
+        /// A read-only connection used only to ask for `data_version`, so
+        /// [`Ledger::revision`] never waits for the writer or a reader.
+        watch: Mutex<Connection>,
     },
     /// An in-memory database lives in a single connection, so reads take turns
     /// with writes on it, with writing switched off while they run.
@@ -109,6 +134,7 @@ impl Ledger {
         let reads = Reads::Pool {
             path: path.to_owned(),
             idle: Mutex::new(Vec::new()),
+            watch: Mutex::new(open_reader(path)?),
         };
         Self::configure(conn, reads)
     }
@@ -127,6 +153,7 @@ impl Ledger {
         Ok(Self {
             shared: Arc::new(Shared {
                 writer: Mutex::new(writer),
+                own_commits: AtomicU64::new(0),
                 reads,
             }),
         })
@@ -137,13 +164,25 @@ impl Ledger {
         self.read(migrations::user_version)
     }
 
-    /// A number that changes whenever another process (such as an MCP server)
-    /// commits to the database. Writes made through this ledger's handles don't
-    /// change it. The GUI polls this to know when to refresh.
-    pub fn data_version(&self) -> Result<i64> {
-        // data_version is per connection; asking the writer leaves out its own commits.
-        let writer = lock(&self.shared.writer);
-        Ok(writer.pragma_query_value(None, "data_version", |row| row.get(0))?)
+    /// The database's current [`Revision`]. It changes with every commit, whether
+    /// it came through this ledger's handles or from another process (such as an
+    /// MCP server). The GUI polls this to know when to refresh. It doesn't wait
+    /// for writes in progress, here or in other processes.
+    pub fn revision(&self) -> Result<Revision> {
+        // Neither half needs to be read together with the other: each only moves
+        // after a commit is visible, so the worst a race can do is report a commit
+        // one poll late, never claim one a later read can't see.
+        let own_commits = self.shared.own_commits.load(Ordering::Acquire);
+        let data_version = match &self.shared.reads {
+            Reads::Pool { watch, .. } => {
+                lock(watch).pragma_query_value(None, "data_version", |row| row.get(0))?
+            }
+            Reads::Writer => 0,
+        };
+        Ok(Revision {
+            data_version,
+            own_commits,
+        })
     }
 
     /// Runs `write` in one write transaction, committing if it returns `Ok` and
@@ -164,6 +203,9 @@ impl Ledger {
         let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let value = write(&tx)?;
         tx.commit()?;
+        // Only after the commit is visible, so a revision that counts it never
+        // runs ahead of what a read can see.
+        self.shared.own_commits.fetch_add(1, Ordering::Release);
         Ok(value)
     }
 
@@ -171,7 +213,7 @@ impl Ledger {
     /// connection can't write: statements that try fail with an error.
     pub(crate) fn read<T>(&self, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         match &self.shared.reads {
-            Reads::Pool { path, idle } => {
+            Reads::Pool { path, idle, .. } => {
                 let pooled = lock(idle).pop();
                 let mut conn = match pooled {
                     Some(conn) => conn,
@@ -194,6 +236,8 @@ impl Ledger {
 }
 
 fn open_reader(path: &Path) -> Result<Connection> {
+    // URI and NO_MUTEX match what `Connection::open` uses for the writer, so a
+    // path is resolved to the same file by every connection.
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_URI
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -292,6 +336,36 @@ mod tests {
         Ok(())
     }
 
+    /// A write that inserts one row and stays open on another thread until
+    /// [`commit`](Self::commit) is called.
+    struct OpenWrite {
+        release: mpsc::Sender<()>,
+        thread: thread::JoinHandle<Result<()>>,
+    }
+
+    impl OpenWrite {
+        fn start(ledger: &Ledger) -> Self {
+            let (opened, wait_opened) = mpsc::channel();
+            let (release, wait_release) = mpsc::channel::<()>();
+            let ledger = ledger.clone();
+            let thread = thread::spawn(move || {
+                ledger.write(|tx| {
+                    insert(tx, 1)?;
+                    opened.send(()).unwrap();
+                    wait_release.recv().unwrap();
+                    Ok(())
+                })
+            });
+            wait_opened.recv().unwrap();
+            Self { release, thread }
+        }
+
+        fn commit(self) {
+            self.release.send(()).unwrap();
+            self.thread.join().unwrap().unwrap();
+        }
+    }
+
     fn scratch_rows(ledger: &Ledger) -> i64 {
         ledger
             .read(|conn| Ok(conn.query_row("SELECT count(*) FROM scratch", [], |row| row.get(0))?))
@@ -317,24 +391,43 @@ mod tests {
     }
 
     #[test]
-    fn data_version_changes_when_another_process_commits() {
+    fn revision_changes_when_another_process_commits() {
         let app = TempLedger::new();
-        let before = app.ledger.data_version().unwrap();
+        let before = app.ledger.revision().unwrap();
 
         // A second ledger on the same file stands in for an MCP server process.
         let mcp = Ledger::open(&app.path).unwrap();
         create_scratch(&mcp);
 
-        assert_ne!(app.ledger.data_version().unwrap(), before);
+        assert_ne!(app.ledger.revision().unwrap(), before);
     }
 
     #[test]
-    fn data_version_is_stable_for_own_writes() {
+    fn revision_changes_when_this_process_commits() {
         let file = TempLedger::new();
         for app in [file.ledger.clone(), Ledger::open_in_memory().unwrap()] {
-            let before = app.data_version().unwrap();
+            let before = app.revision().unwrap();
+            // Through a clone: every handle shares one revision.
             create_scratch(&app.clone());
-            assert_eq!(app.data_version().unwrap(), before);
+            assert_ne!(app.revision().unwrap(), before);
+        }
+    }
+
+    #[test]
+    fn revision_is_stable_without_commits() {
+        let file = TempLedger::new();
+        for app in [file.ledger.clone(), Ledger::open_in_memory().unwrap()] {
+            create_scratch(&app);
+            let before = app.revision().unwrap();
+
+            scratch_rows(&app);
+            let failed: Result<()> = app.write(|tx| {
+                insert(tx, 1)?;
+                Err(rusqlite::Error::QueryReturnedNoRows.into())
+            });
+
+            assert!(failed.is_err());
+            assert_eq!(app.revision().unwrap(), before);
         }
     }
 
@@ -399,28 +492,34 @@ mod tests {
     fn reads_see_the_last_commit_while_a_write_is_open() {
         let file = TempLedger::new();
         create_scratch(&file.ledger);
-        let (opened, wait_opened) = mpsc::channel();
-        let (release, wait_release) = mpsc::channel::<()>();
-
-        let writer = {
-            let ledger = file.ledger.clone();
-            thread::spawn(move || {
-                ledger.write(|tx| {
-                    insert(tx, 1)?;
-                    opened.send(()).unwrap();
-                    wait_release.recv().unwrap();
-                    Ok(())
-                })
-            })
-        };
-        wait_opened.recv().unwrap();
+        let write = OpenWrite::start(&file.ledger);
 
         // Doesn't wait for the open write, and doesn't see its uncommitted row.
         assert_eq!(scratch_rows(&file.ledger), 0);
 
-        release.send(()).unwrap();
-        writer.join().unwrap().unwrap();
+        write.commit();
         assert_eq!(scratch_rows(&file.ledger), 1);
+    }
+
+    #[test]
+    fn revision_does_not_wait_for_an_open_write() {
+        let file = TempLedger::new();
+        for ledger in [file.ledger.clone(), Ledger::open_in_memory().unwrap()] {
+            create_scratch(&ledger);
+            let before = ledger.revision().unwrap();
+            let write = OpenWrite::start(&ledger);
+
+            let (done, wait_done) = mpsc::channel();
+            let poller = ledger.clone();
+            thread::spawn(move || done.send(poller.revision()).unwrap());
+            let during = wait_done.recv_timeout(Duration::from_secs(2));
+
+            // Commit before asserting, so a failure doesn't leave the write hanging.
+            write.commit();
+            let during = during.expect("revision() waited for the open write");
+            assert_eq!(during.unwrap(), before, "an uncommitted write changed it");
+            assert_ne!(ledger.revision().unwrap(), before);
+        }
     }
 
     #[test]
