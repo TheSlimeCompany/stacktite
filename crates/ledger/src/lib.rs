@@ -11,6 +11,7 @@
 
 mod migrations;
 
+use std::cell::Cell;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -63,6 +64,10 @@ const MAX_IDLE_READERS: usize = 4;
 ///
 /// Calls block the calling thread on SQLite, so the UI makes them from the
 /// background executor, not from the main thread.
+///
+/// Code inside a `read` or `write` closure must not call `read` or `write` on any
+/// ledger: that would deadlock, so it panics instead. Helpers that a use case
+/// composes take the closure's `&Connection` or `&Transaction`, never `&Ledger`.
 #[derive(Clone)]
 pub struct Ledger {
     shared: Arc<Shared>,
@@ -197,6 +202,7 @@ impl Ledger {
         expect(dead_code, reason = "the first write use case is not written yet")
     )]
     pub(crate) fn write<T>(&self, write: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        let _closure = InClosure::enter("write");
         let mut writer = lock(&self.shared.writer);
         // IMMEDIATE takes the write lock up front, where the busy timeout applies,
         // instead of failing at once when a read upgrades to a write mid-transaction.
@@ -228,6 +234,7 @@ impl Ledger {
     /// Runs `read` against one consistent snapshot of the database. The
     /// connection can't write: statements that try fail with an error.
     pub(crate) fn read<T>(&self, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+        let _closure = InClosure::enter("read");
         match &self.shared.reads {
             Reads::Pool { path, idle, .. } => {
                 let pooled = lock(idle).pop();
@@ -275,6 +282,35 @@ fn in_snapshot<T>(conn: &mut Connection, read: impl FnOnce(&Connection) -> Resul
 /// so the connection is left as it was before.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+thread_local! {
+    /// Whether this thread is running a `read` or `write` closure.
+    static IN_CLOSURE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks this thread as inside a ledger closure for as long as it lives, and
+/// panics if it already was. A nested `read` or `write` would wait on a lock
+/// its own thread holds (always for a write, for a read in memory), so it is
+/// refused on both backends rather than deadlocking on one.
+struct InClosure;
+
+impl InClosure {
+    fn enter(method: &str) -> Self {
+        let nested = IN_CLOSURE.replace(true);
+        assert!(
+            !nested,
+            "Ledger::{method} was called inside a read or write closure, which would \
+             deadlock; pass the closure's connection to helpers instead"
+        );
+        Self
+    }
+}
+
+impl Drop for InClosure {
+    fn drop(&mut self) {
+        IN_CLOSURE.set(false);
+    }
 }
 
 /// Switches a connection to read-only for as long as this guard lives, even if
@@ -556,6 +592,44 @@ mod tests {
             assert_eq!(revision, ledger.revision().unwrap());
             ledger.write(|tx| insert(tx, 1)).unwrap();
             assert_ne!(revision, ledger.revision().unwrap());
+        }
+    }
+
+    #[test]
+    fn nested_calls_panic_instead_of_deadlocking() {
+        let file = TempLedger::new();
+        for ledger in [file.ledger.clone(), Ledger::open_in_memory().unwrap()] {
+            create_scratch(&ledger);
+            let nested: [(&str, &dyn Fn() -> Result<()>); 4] = [
+                ("write in write", &|| {
+                    ledger.write(|_| ledger.write(|_| Ok(())))
+                }),
+                ("read in write", &|| {
+                    ledger.write(|_| ledger.read(|_| Ok(())))
+                }),
+                ("read in read", &|| ledger.read(|_| ledger.read(|_| Ok(())))),
+                ("write in read", &|| {
+                    ledger.read(|_| ledger.write(|_| Ok(())))
+                }),
+            ];
+
+            for (case, call) in nested {
+                let panic = catch_unwind(AssertUnwindSafe(call)).expect_err(case);
+                let message = panic.downcast_ref::<String>().map_or("", String::as_str);
+                assert!(
+                    message.contains("inside a read or write closure"),
+                    "{case}: {message}"
+                );
+            }
+
+            // Revision is safe inside a closure, and the ledger still works after.
+            ledger
+                .write(|tx| {
+                    ledger.revision()?;
+                    insert(tx, 1)
+                })
+                .unwrap();
+            assert_eq!(scratch_rows(&ledger), 1);
         }
     }
 
