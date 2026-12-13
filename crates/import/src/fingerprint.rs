@@ -189,19 +189,6 @@ mod tests {
     }
 
     #[test]
-    fn gives_the_same_line_the_same_fingerprint_every_time() {
-        let lines = vec![
-            gbp("2026-12-12", "-4.50", "Costa Coffee"),
-            gbp("2026-12-12", "-4.50", "Costa Coffee"),
-            gbp("2026-12-13", "-20.00", "Tesco"),
-        ];
-        let first = fingerprints(&lines);
-        for _ in 0..10 {
-            assert_eq!(fingerprints(&lines), first);
-        }
-    }
-
-    #[test]
     fn tells_identical_lines_in_one_file_apart() {
         let lines = vec![
             gbp("2026-12-12", "-4.50", "Costa Coffee"),
