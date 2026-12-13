@@ -11,8 +11,12 @@
 
 mod accounts;
 mod migrations;
+mod transactions;
 
 pub use accounts::{AccountId, StoredAccount};
+pub use transactions::{
+    MAX_PAGE_SIZE, StoredTransaction, TransactionCursor, TransactionId, TransactionPage,
+};
 
 use std::cell::Cell;
 use std::ops::{Deref, DerefMut};
@@ -42,6 +46,20 @@ pub enum Error {
     /// account's name as it was typed.
     #[error("an account named {existing:?} already exists, so {name:?} can't be used")]
     DuplicateAccountName { name: String, existing: String },
+    /// No account has this id.
+    #[error("there is no account with id {0:?}")]
+    UnknownAccount(AccountId),
+    /// An account holds one currency, so every transaction in it must be in
+    /// that currency.
+    #[error("the transaction is in {transaction}, but its account is in {account}")]
+    TransactionCurrency {
+        account: stacktite_core::Currency,
+        transaction: stacktite_core::Currency,
+    },
+    /// The account already has a transaction with this fingerprint
+    /// (ADR-0003), so this one is already stored.
+    #[error("the account already has a transaction with fingerprint {fingerprint:?}")]
+    DuplicateFingerprint { fingerprint: String },
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
 }

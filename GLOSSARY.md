@@ -23,3 +23,11 @@ Domain terms as Stacktite uses them. Code, docs and UI copy should use these wor
 **Account kind.** What sort of account it is: current, savings, credit card or cash. There are exactly these four; the ledger refuses any other.
 
 **Opening balance.** What an account held at the end of a given day, before any transaction Stacktite knows about, in the account's own currency. An account's balance is its opening balance plus every transaction after that day. An account may have none, which is not the same as an opening balance of zero: it means no starting point was given.
+
+**Transaction.** Money moving into or out of one account on one day, as the ledger stores it: its account, posted date, amount, payee, an optional memo, its fingerprint and the bank's transaction id when the file had one. Its amount is always in its account's currency; the ledger refuses any other. The ledger stores posted transactions only.
+
+**Sign convention.** Amounts are signed from the account's point of view: money out of the account is negative and money in is positive. A £4.50 card payment is `-4.50`, and a salary paid in is positive. A credit card follows the same rule, so spending on it is negative and a repayment to it is positive, and its balance is usually negative: money owed.
+
+**Posted.** A transaction is posted once the bank has settled it into the account and it appears on the statement with its posted date. Posted transactions don't change, which is what makes them safe to dedupe and store. Only posted transactions enter the ledger.
+
+**Pending.** A transaction the bank has seen but not yet settled, such as a card authorisation. Its amount, payee or date may still change, or it may disappear. Stacktite never stores pending transactions: importers skip lines a file marks as pending, and the import preview says how many it skipped. The transaction arrives in a later import once it has posted.
