@@ -9,7 +9,10 @@
 //! use. Its connections and the locking between them stay behind it, so frontends
 //! never choose a concurrency policy of their own.
 
+mod accounts;
 mod migrations;
+
+pub use accounts::{AccountId, StoredAccount};
 
 use std::cell::Cell;
 use std::ops::{Deref, DerefMut};
@@ -35,6 +38,10 @@ pub enum Error {
     SchemaTooNew { found: usize, supported: usize },
     #[error("SQLite could not switch to WAL mode (journal mode is {0:?})")]
     NotWal(String),
+    /// Account names are unique ignoring case. `existing` is the stored
+    /// account's name as it was typed.
+    #[error("an account named {existing:?} already exists, so {name:?} can't be used")]
+    DuplicateAccountName { name: String, existing: String },
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
 }
@@ -197,10 +204,6 @@ impl Ledger {
     ///
     /// Do only database work inside `write`: anything slow holds the lock that
     /// every other process is waiting on.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the first write use case is not written yet")
-    )]
     pub(crate) fn write<T>(&self, write: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         let _closure = InClosure::enter("write");
         let mut writer = lock(&self.shared.writer);
@@ -218,10 +221,6 @@ impl Ledger {
     /// Runs `read` like [`read`](Self::read) and returns the [`Revision`] taken
     /// just before it. Every commit after that revision changes the next one, so
     /// a view holding both never misses a change made during the read.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the first view-model use case is not written yet")
-    )]
     pub(crate) fn read_with_revision<T>(
         &self,
         read: impl FnOnce(&Connection) -> Result<T>,

@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+stacktite-core.workspace = true
 rusqlite.workspace = true
 thiserror.workspace = true
 
