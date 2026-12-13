@@ -27,6 +27,28 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         ),
         CHECK ((opening_balance_minor IS NULL) = (opening_balance_on IS NULL))
     ) STRICT;",
+    // 2: transactions, posted only. The amount is in minor units of the
+    // account's currency (money out is negative), so no currency is stored
+    // here. `posted` is a `YYYY-MM-DD` date, so text order is date order.
+    // Paging walks `(posted, id)` newest first: one index serves a single
+    // account and another the whole ledger. The fingerprint (ADR-0003) is
+    // unique within an account.
+    "CREATE TABLE transactions (
+        id INTEGER PRIMARY KEY,
+        account_id INTEGER NOT NULL REFERENCES accounts (id),
+        posted TEXT NOT NULL CHECK (
+            posted GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+        ),
+        amount_minor INTEGER NOT NULL,
+        payee TEXT NOT NULL,
+        memo TEXT,
+        fingerprint TEXT NOT NULL CHECK (fingerprint <> ''),
+        bank_transaction_id TEXT
+    ) STRICT;
+    CREATE UNIQUE INDEX transactions_account_fingerprint
+        ON transactions (account_id, fingerprint);
+    CREATE INDEX transactions_account_posted ON transactions (account_id, posted, id);
+    CREATE INDEX transactions_posted ON transactions (posted, id);",
 ];
 
 pub(crate) fn user_version(conn: &Connection) -> Result<usize> {

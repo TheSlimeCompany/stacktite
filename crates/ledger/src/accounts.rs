@@ -13,7 +13,7 @@ use crate::{Error, Ledger, Result, Revision};
 /// The ledger's id for an account. Ids are only ever handed out by the
 /// ledger, so one always names an account that was stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct AccountId(i64);
+pub struct AccountId(pub(crate) i64);
 
 /// An account as the ledger stores it: its id and its details.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -141,7 +141,10 @@ mod tests {
     #[test]
     fn a_fresh_database_has_an_empty_accounts_table() {
         let ledger = Ledger::open_in_memory().unwrap();
-        assert_eq!(ledger.schema_version().unwrap(), 1);
+        assert_eq!(
+            ledger.schema_version().unwrap(),
+            crate::migrations::MIGRATIONS.len()
+        );
         assert!(listed(&ledger).is_empty());
     }
 
