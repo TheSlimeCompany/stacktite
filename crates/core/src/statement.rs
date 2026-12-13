@@ -8,6 +8,7 @@
 //! module only holds and checks the data: it parses nothing and computes no
 //! fingerprints.
 
+use std::collections::HashMap;
 use std::fmt;
 
 use crate::{Currency, Date, Money};
@@ -72,6 +73,8 @@ impl Fingerprint {
         Self(text)
     }
 
+    /// The fingerprint's canonical text, exactly as it was built or stored,
+    /// for the ledger to store and compare.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -91,10 +94,15 @@ impl fmt::Debug for Fingerprint {
 
 /// The lines of one file for one account, each with its fingerprint.
 ///
-/// Construction guarantees that every line is in one currency, which is the
-/// account's stated currency when the file gives one, and that every line
-/// has exactly one fingerprint. A file that holds several accounts becomes
-/// several statements.
+/// Construction guarantees that:
+///
+/// - every line is in one currency, which is the account's stated currency
+///   when the file gives one;
+/// - every line has exactly one fingerprint;
+/// - no two lines share a fingerprint, so the ledger can commit the lines
+///   without tripping over its own unique index.
+///
+/// A file that holds several accounts becomes several statements.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Statement {
     account: StatementAccount,
@@ -105,14 +113,34 @@ pub struct Statement {
 /// Why a [`Statement`] could not be built.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum StatementError {
+    /// The lines and fingerprints were not one to one.
     #[error("{lines} lines were given {fingerprints} fingerprints")]
-    FingerprintCount { lines: usize, fingerprints: usize },
+    FingerprintCount {
+        /// How many lines were given.
+        lines: usize,
+        /// How many fingerprints were given.
+        fingerprints: usize,
+    },
+    /// A line is not in the statement's currency.
     #[error("line {line} is in {found}, but the statement is in {expected}")]
     MixedCurrencies {
         /// The index of the first line in the wrong currency.
         line: usize,
+        /// The account's stated currency, or the first line's when none is
+        /// stated.
         expected: Currency,
+        /// The currency of the line at `line`.
         found: Currency,
+    },
+    /// Two lines were given the same fingerprint, so the ledger could not
+    /// tell them apart. Fingerprints built by `stacktite-import` never do
+    /// this, because identical lines get different occurrence indices.
+    #[error("lines {first} and {repeat} have the same fingerprint")]
+    RepeatedFingerprint {
+        /// The index of the first line with the fingerprint.
+        first: usize,
+        /// The index of the first later line that repeats it.
+        repeat: usize,
     },
 }
 
@@ -120,10 +148,10 @@ impl Statement {
     /// Builds a statement from its lines, in file order, and the fingerprint
     /// of each line, in the same order.
     ///
-    /// Fails if the counts differ, or if any line's currency differs from the
+    /// Fails if the counts differ, if any line's currency differs from the
     /// account's stated currency or, when none is stated, from the first
-    /// line's. A statement with no lines is allowed: a file may cover a
-    /// period with no transactions.
+    /// line's, or if two lines have the same fingerprint. A statement with no
+    /// lines is allowed: a file may cover a period with no transactions.
     pub fn new(
         account: StatementAccount,
         lines: Vec<StatementLine>,
@@ -151,6 +179,13 @@ impl Statement {
                 found,
             });
         }
+        let mut seen = HashMap::with_capacity(fingerprints.len());
+        for (repeat, print) in fingerprints.iter().enumerate() {
+            if let Some(&first) = seen.get(print) {
+                return Err(StatementError::RepeatedFingerprint { first, repeat });
+            }
+            seen.insert(print, repeat);
+        }
         Ok(Self {
             account,
             lines,
@@ -158,6 +193,7 @@ impl Statement {
         })
     }
 
+    /// What the file says about the account, as the importer read it.
     pub fn account(&self) -> &StatementAccount {
         &self.account
     }
@@ -261,6 +297,25 @@ mod tests {
                 line: 0,
                 expected: cur("EUR"),
                 found: cur("GBP"),
+            })
+        );
+    }
+
+    #[test]
+    fn refuses_two_lines_with_the_same_fingerprint() {
+        let lines = vec![
+            line(-450, "GBP"),
+            line(-300, "GBP"),
+            line(-200, "GBP"),
+            line(-450, "GBP"),
+        ];
+        let mut fingerprints = prints(4);
+        fingerprints[3] = fingerprints[1].clone();
+        assert_eq!(
+            Statement::new(StatementAccount::default(), lines, fingerprints),
+            Err(StatementError::RepeatedFingerprint {
+                first: 1,
+                repeat: 3,
             })
         );
     }

@@ -15,7 +15,8 @@ use stacktite_core::{Statement, StatementAccount, StatementError, StatementLine}
 ///
 /// Every parser finishes here, so all of them fingerprint the same way. Fails
 /// as [`Statement::new`] does when the lines are not all in one currency, or
-/// not in the currency the file states.
+/// not in the currency the file states. It never fails for repeated
+/// fingerprints: identical lines get different occurrence indices.
 pub fn build_statement(
     account: StatementAccount,
     lines: Vec<StatementLine>,
@@ -41,7 +42,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_a_statement_with_a_fingerprint_for_every_line() {
+    fn builds_a_statement_from_identical_lines_with_a_fingerprint_for_each() {
         let statement = build_statement(
             StatementAccount::default(),
             vec![coffee("GBP"), coffee("GBP")],
