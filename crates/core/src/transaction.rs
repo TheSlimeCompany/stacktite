@@ -29,7 +29,7 @@ pub struct Transaction {
     /// the ledger raises the occurrence index to the next free one.
     pub fingerprint: Fingerprint,
     /// The bank's own id for the transaction, when the file had one (OFX
-    /// `FITID`). An import matches lines on it before the fingerprint
+    /// `FITID`, or a CSV file's transaction id column). An import matches lines on it before the fingerprint
     /// (ADR-0003).
     pub bank_transaction_id: Option<String>,
 }

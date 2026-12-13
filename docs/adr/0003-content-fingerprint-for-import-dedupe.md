@@ -23,7 +23,7 @@ The `Statement` type lives in `stacktite-core` and carries each line's fingerpri
 When the ledger imports a statement into an account, it checks each line against the transactions that account already holds. The first of these rules that applies decides:
 
 1. **Same bank transaction id as a stored transaction:** the line is already imported, whatever the fingerprint says.
-2. **Same fingerprint as a stored transaction, and either of them has no bank transaction id:** the line is already imported. This is what lets a CSV file, which has no ids, dedupe against an OFX file.
+2. **Same fingerprint as a stored transaction, and either of them has no bank transaction id:** the line is already imported. This is what lets a file without ids, such as most CSV exports, dedupe against one with ids.
 3. **Same fingerprint as a stored transaction, both have a bank transaction id, and the ids differ:** the line is imported as new, and the preview marks it as a possible duplicate so the user can leave it out. The ledger stores it with the next free occurrence index: the lowest one for that posted date, amount and payee that no transaction in the account holds, counting the other lines the same import stores. The unique index therefore still holds.
 
 A line that no rule matches is imported as new.
@@ -33,7 +33,7 @@ Two cases show why the bank's id comes first. Matching on the fingerprint alone 
 - **A day split across two files.** File A holds a £4.50 coffee from 9am. File B, a "since last download" export, holds a second £4.50 coffee from 3pm. Both lines get `2026-12-12|-4.50|costa coffee|0`. On the fingerprint alone, the second coffee is skipped and the balance is £4.50 short. With ids, the two differ, so rule 3 imports the second coffee as `2026-12-12|-4.50|costa coffee|1` and marks it as a possible duplicate.
 - **Identical lines in a different order.** File A, oldest first, holds coffee X only. File B, newest first, holds coffee Y then X; the two differ only in their memos. In B, Y gets `|0` and X gets `|1`. On the fingerprint alone, Y is skipped as a match for X, and X is imported again: the ledger holds X twice and never Y. With ids, X matches its stored self by rule 1, and rule 3 imports Y and marks it as a possible duplicate.
 
-We match on content as well as the bank's id because CSV files have no id, and users expect a CSV and an OFX export of the same account to dedupe against each other. We match on the id first because content alone cannot tell apart identical lines that arrive in different files, and a silently short balance is the worst failure an importer can have. A flagged possible duplicate is visible; a dropped line is not. We chose readable text over a hash because it costs no dependency, can be checked by eye when a user reports a duplicate, and can be re-derived or migrated in SQL if the format ever has to change.
+We match on content as well as the bank's id because most CSV files have no id, and users expect a CSV and an OFX export of the same account to dedupe against each other. We match on the id first because content alone cannot tell apart identical lines that arrive in different files, and a silently short balance is the worst failure an importer can have. A flagged possible duplicate is visible; a dropped line is not. We chose readable text over a hash because it costs no dependency, can be checked by eye when a user reports a duplicate, and can be re-derived or migrated in SQL if the format ever has to change.
 
 ## Parser output is part of the format
 

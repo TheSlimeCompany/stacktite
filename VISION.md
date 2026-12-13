@@ -77,7 +77,7 @@ Stacktite doesn't run a model itself. It serves data to whichever MCP client you
 
 Rough order, not dates.
 
-1. **Ledger and import.** Schema for accounts, transactions and categories; CSV, OFX and QFX import with deduplication and an import preview; the ledger table in the app.
+1. **Ledger and import.** Schema for accounts, transactions and categories; CSV import with deduplication and an import preview (OFX and QFX follow in a later release); the ledger table in the app.
 2. **Making sense of it.** Categories and rules, the Review queue for uncategorised and suspicious transactions, the home overview, and the first charts.
 3. **MCP, read-only.** `stacktite mcp` with report tools, search, per-client privacy settings and the audit log, plus a Settings page for connecting clients.
 4. **Deeper insight.** Recurring-payment detection, transfers between your own accounts, multi-currency views, budgets, and semantic search.

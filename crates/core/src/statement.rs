@@ -46,7 +46,7 @@ pub struct StatementLine {
     /// Any further description the bank gives, such as a reference.
     pub memo: Option<String>,
     /// The bank's own id for the transaction, when the file has one (OFX
-    /// `FITID`). Not part of the fingerprint, but the ledger matches on it
+    /// `FITID`, or a CSV file's transaction id column). Not part of the fingerprint, but the ledger matches on it
     /// before the fingerprint when importing (ADR-0003), so it is kept as
     /// the file wrote it.
     pub bank_transaction_id: Option<String>,
