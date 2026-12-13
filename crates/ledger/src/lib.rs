@@ -23,7 +23,7 @@ use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior};
 
@@ -60,6 +60,10 @@ pub enum Error {
     /// must be unique within an account (ADR-0003).
     #[error("the account already has a transaction with fingerprint {fingerprint:?}")]
     DuplicateFingerprint { fingerprint: String },
+    /// A transaction has an empty fingerprint. Every transaction needs one,
+    /// because it is what stops a re-imported file from storing it twice.
+    #[error("a transaction has an empty fingerprint")]
+    EmptyFingerprint,
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
 }
@@ -156,11 +160,8 @@ impl Ledger {
             })?;
         }
         let conn = Connection::open(path)?;
-        let mode: String =
-            conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))?;
-        if !mode.eq_ignore_ascii_case("wal") {
-            return Err(Error::NotWal(mode));
-        }
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        enable_wal(&conn)?;
         let reads = Reads::Pool {
             path: path.to_owned(),
             idle: Mutex::new(Vec::new()),
@@ -273,6 +274,37 @@ impl Ledger {
             }
         }
     }
+}
+
+/// Puts the database file in WAL mode, which every process sharing it relies
+/// on (ADR-0001), or fails with [`Error::NotWal`].
+///
+/// WAL mode is stored in the file, so after the first open this is a single
+/// read. Switching a new file can meet another process switching it at the
+/// same moment. SQLite then answers `SQLITE_BUSY` at once instead of calling
+/// the busy handler, because each side holds a lock the other needs, so the
+/// switch is retried here until [`BUSY_TIMEOUT`] has passed.
+fn enable_wal(conn: &Connection) -> Result<()> {
+    let mode: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+    if mode.eq_ignore_ascii_case("wal") {
+        return Ok(());
+    }
+    let deadline = Instant::now() + BUSY_TIMEOUT;
+    let mode: String = loop {
+        match conn.pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0)) {
+            Err(rusqlite::Error::SqliteFailure(failure, _))
+                if failure.code == rusqlite::ErrorCode::DatabaseBusy
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            result => break result?,
+        }
+    };
+    if !mode.eq_ignore_ascii_case("wal") {
+        return Err(Error::NotWal(mode));
+    }
+    Ok(())
 }
 
 fn open_reader(path: &Path) -> Result<Connection> {

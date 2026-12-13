@@ -5,11 +5,14 @@
 //! case composes inside [`Ledger::write`], and read by
 //! [`Ledger::list_transactions`].
 //!
-//! Pages are keyset-paginated on `(posted, id)`, newest first, so a page deep
-//! in a large ledger costs the same as the first one and every row appears
-//! exactly once while nothing is added. Each page comes with the
-//! [`Revision`] it was read at; a view reloads from the top when that
-//! revision goes stale.
+//! Pages are keyset-paginated on `(posted, id)`, newest first, so every row
+//! appears exactly once while nothing is added. A page after a cursor seeks
+//! to the cursor's day through an index instead of walking past the rows
+//! before it. The seek uses the date only: the id is checked row by row, so a
+//! deep page costs about as much as the first plus the number of transactions
+//! on the cursor's own day, which is small in a real ledger. Each page comes
+//! with the [`Revision`] it was read at; a view reloads from the top when
+//! that revision goes stale.
 
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -76,15 +79,31 @@ impl Ledger {
     }
 }
 
-/// Stores `transactions` in `account`, in order, and returns their ids.
+/// Stores `transactions` in `account` and returns their ids, in the same order.
 ///
-/// Composed by write use cases inside [`Ledger::write`]: it takes the write's
-/// transaction, so a failure rolls back everything the write did. Fails with
-/// [`Error::UnknownAccount`] if the account doesn't exist, with
-/// [`Error::TransactionCurrency`] if any amount is in a currency other than
-/// the account's, and with [`Error::DuplicateFingerprint`] if the account
-/// already has a transaction with the same fingerprint, or two of
-/// `transactions` share one.
+/// All or nothing: either every transaction is stored or none is, whatever
+/// the caller does with the error. The inserts run inside a savepoint that is
+/// rolled back on failure, so a caller that handles the error and returns
+/// `Ok` from [`Ledger::write`] still commits nothing from this call. What the
+/// same write stored before the call is kept, unless SQLite abandons the whole
+/// write itself, as it can when the disk is full: then the write commits
+/// nothing at all.
+///
+/// The order of the slice is the order the transactions take within a day,
+/// oldest first. The ledger lists a day's transactions newest first, by id, so
+/// callers insert a day's transactions oldest first: an import uses the
+/// oldest-first view of its statement.
+///
+/// Composed by write use cases inside [`Ledger::write`], so it takes the
+/// write's transaction. It can fail with:
+///
+/// - [`Error::UnknownAccount`] if the account doesn't exist.
+/// - [`Error::TransactionCurrency`] if any amount is in a currency other than
+///   the account's.
+/// - [`Error::EmptyFingerprint`] if any fingerprint is empty.
+/// - [`Error::DuplicateFingerprint`] if the account already has a transaction
+///   with the same fingerprint, or two of `transactions` share one.
+/// - [`Error::Sqlite`] for any other database failure.
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "the import use case (SLI-245) will call it")
@@ -104,6 +123,42 @@ pub(crate) fn insert_transactions(
             transaction: wrong.amount.currency(),
         });
     }
+    if transactions
+        .iter()
+        .any(|t| t.fingerprint.as_str().is_empty())
+    {
+        return Err(Error::EmptyFingerprint);
+    }
+
+    // A savepoint is what makes this call all or nothing. `Transaction::savepoint`
+    // needs `&mut`, which a composed helper doesn't have, so the statements are
+    // issued directly. Savepoints nest, so the caller may have its own.
+    tx.execute_batch("SAVEPOINT insert_transactions")?;
+    match insert_rows(tx, account, transactions) {
+        Ok(ids) => {
+            tx.execute_batch("RELEASE insert_transactions")?;
+            Ok(ids)
+        }
+        Err(error) => {
+            // ROLLBACK TO leaves the savepoint open, so it is released too.
+            match tx.execute_batch("ROLLBACK TO insert_transactions; RELEASE insert_transactions") {
+                Ok(()) => Err(error),
+                // Some failures, such as a full disk, make SQLite roll back
+                // the whole write itself, savepoint included. Nothing is left
+                // to undo, and the insert's error is the one that explains it.
+                Err(_) if tx.is_autocommit() => Err(error),
+                Err(undo) => Err(undo.into()),
+            }
+        }
+    }
+}
+
+/// Inserts the rows one by one. Undoing a partial insert is up to the caller.
+fn insert_rows(
+    tx: &rusqlite::Transaction<'_>,
+    account: AccountId,
+    transactions: &[Transaction],
+) -> Result<Vec<TransactionId>> {
     let mut insert = tx.prepare_cached(
         "INSERT INTO transactions
              (account_id, posted, amount_minor, payee, memo, fingerprint, bank_transaction_id)
@@ -184,7 +239,9 @@ fn page(
 /// The SQL for one page and its parameters. Only the filters that apply are
 /// written into the query, so SQLite can walk `transactions_account_posted`
 /// or `transactions_posted` in order and stop after the page: a page never
-/// scans or sorts the whole table.
+/// scans or sorts the whole table. After a cursor the walk starts with a
+/// seek on `posted`; the `id` half of the cursor is only checked on the rows
+/// of the cursor's own day.
 fn page_query(
     account: Option<AccountId>,
     after: Option<TransactionCursor>,
@@ -256,9 +313,7 @@ fn stored_transaction(row: &Row<'_>) -> rusqlite::Result<StoredTransaction> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
-
-    use stacktite_core::{Account, AccountKind};
+    use stacktite_core::{Account, AccountKind, Statement, StatementAccount, StatementLine};
 
     use super::*;
     use crate::TempLedger;
@@ -441,14 +496,279 @@ mod tests {
         });
         assert!(matches!(raw, Err(Error::Sqlite(_))), "{raw:?}");
 
+        // A well-formed raw row with a new fingerprint is accepted.
+        let fresh = ledger.write(|tx| {
+            Ok(tx.execute(
+                "INSERT INTO transactions (account_id, posted, amount_minor, payee, fingerprint)
+                 VALUES (?1, '2026-01-01', 1, '', 'fresh')",
+                [everyday.0],
+            )?)
+        });
+        assert!(matches!(fresh, Ok(1)), "{fresh:?}");
+
         // The same fingerprint in another account is a different transaction.
         insert(
             &ledger,
             savings,
             &[transaction(day(1), -450, "GBP", "same")],
         );
-        assert_eq!(every_page(&ledger, Some(everyday), 10).len(), 1);
+        assert_eq!(every_page(&ledger, Some(everyday), 10).len(), 2);
         assert_eq!(every_page(&ledger, Some(savings), 10).len(), 1);
+    }
+
+    /// Runs `rows` through the helper in a write that ignores the helper's
+    /// error and commits anyway, after storing `earlier` in the same write.
+    fn insert_ignoring_failure(
+        ledger: &Ledger,
+        account: AccountId,
+        earlier: &[Transaction],
+        rows: &[Transaction],
+    ) -> Error {
+        ledger
+            .write(|tx| {
+                insert_transactions(tx, account, earlier)?;
+                Ok(insert_transactions(tx, account, rows))
+            })
+            .unwrap()
+            .expect_err("the insert should have failed")
+    }
+
+    fn fingerprints(ledger: &Ledger) -> Vec<String> {
+        let mut found: Vec<_> = every_page(ledger, None, 50)
+            .into_iter()
+            .map(|s| s.transaction.fingerprint.as_str().to_owned())
+            .collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn a_handled_duplicate_fingerprint_stores_none_of_the_calls_rows() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let account = create_account(&ledger, "Everyday", "GBP");
+        insert(&ledger, account, &[transaction(day(1), -1, "GBP", "old")]);
+
+        let error = insert_ignoring_failure(
+            &ledger,
+            account,
+            &[transaction(day(2), -1, "GBP", "earlier")],
+            &[
+                transaction(day(3), -1, "GBP", "first"),
+                transaction(day(4), -1, "GBP", "second"),
+                transaction(day(5), -1, "GBP", "old"),
+            ],
+        );
+
+        assert!(
+            matches!(error, Error::DuplicateFingerprint { .. }),
+            "{error:?}"
+        );
+        assert_eq!(fingerprints(&ledger), ["earlier", "old"]);
+    }
+
+    #[test]
+    fn a_handled_duplicate_inside_the_call_stores_none_of_the_calls_rows() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let account = create_account(&ledger, "Everyday", "GBP");
+
+        let error = insert_ignoring_failure(
+            &ledger,
+            account,
+            &[transaction(day(2), -1, "GBP", "earlier")],
+            &[
+                transaction(day(3), -1, "GBP", "twice"),
+                transaction(day(4), -1, "GBP", "twice"),
+            ],
+        );
+
+        assert!(
+            matches!(error, Error::DuplicateFingerprint { .. }),
+            "{error:?}"
+        );
+        assert_eq!(fingerprints(&ledger), ["earlier"]);
+    }
+
+    #[test]
+    fn a_handled_currency_mismatch_stores_none_of_the_calls_rows() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let account = create_account(&ledger, "Everyday", "GBP");
+
+        let error = insert_ignoring_failure(
+            &ledger,
+            account,
+            &[transaction(day(2), -1, "GBP", "earlier")],
+            &[
+                transaction(day(3), -1, "GBP", "first"),
+                transaction(day(4), -1, "EUR", "second"),
+            ],
+        );
+
+        assert!(
+            matches!(error, Error::TransactionCurrency { .. }),
+            "{error:?}"
+        );
+        assert_eq!(fingerprints(&ledger), ["earlier"]);
+    }
+
+    #[test]
+    fn a_handled_unknown_account_stores_nothing() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let account = create_account(&ledger, "Everyday", "GBP");
+        let result = ledger.write(|tx| {
+            insert_transactions(tx, account, &[transaction(day(2), -1, "GBP", "earlier")])?;
+            Ok(insert_transactions(
+                tx,
+                AccountId(42),
+                &[transaction(day(3), -1, "GBP", "first")],
+            ))
+        });
+
+        assert!(
+            matches!(result, Ok(Err(Error::UnknownAccount(AccountId(42))))),
+            "{result:?}"
+        );
+        assert_eq!(fingerprints(&ledger), ["earlier"]);
+    }
+
+    #[test]
+    fn refuses_an_empty_fingerprint_and_stores_nothing() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let account = create_account(&ledger, "Everyday", "GBP");
+
+        let error = insert_ignoring_failure(
+            &ledger,
+            account,
+            &[transaction(day(2), -1, "GBP", "earlier")],
+            &[
+                transaction(day(3), -1, "GBP", "first"),
+                transaction(day(4), -1, "GBP", ""),
+            ],
+        );
+
+        assert!(matches!(error, Error::EmptyFingerprint), "{error:?}");
+        assert_eq!(fingerprints(&ledger), ["earlier"]);
+    }
+
+    #[test]
+    fn a_full_disk_reports_the_insert_error_not_the_lost_savepoint() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let account = create_account(&ledger, "Everyday", "GBP");
+        let rows: Vec<Transaction> = (0..500)
+            .map(|i| Transaction {
+                payee: "x".repeat(4_000),
+                ..transaction(day(1), -1, "GBP", &format!("row {i}"))
+            })
+            .collect();
+
+        let mut inserted = None;
+        let mut whole_write_abandoned = false;
+        let write = ledger.write(|tx| {
+            // Cap the database at its current size, so the inserts fill it.
+            let pages: i64 = tx.pragma_query_value(None, "page_count", |row| row.get(0))?;
+            tx.pragma_update(None, "max_page_count", pages)?;
+            inserted = Some(insert_transactions(tx, account, &rows));
+            whole_write_abandoned = tx.is_autocommit();
+            Ok(())
+        });
+
+        assert!(whole_write_abandoned, "SQLite kept the write open");
+        assert!(
+            matches!(
+                &inserted,
+                Some(Err(Error::Sqlite(rusqlite::Error::SqliteFailure(failure, _))))
+                    if failure.code == rusqlite::ErrorCode::DiskFull
+            ),
+            "{inserted:?}"
+        );
+        assert!(write.is_err(), "{write:?}");
+    }
+
+    #[test]
+    fn a_later_call_in_the_same_write_works_after_a_handled_failure() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let account = create_account(&ledger, "Everyday", "GBP");
+        ledger
+            .write(|tx| {
+                let failed = insert_transactions(
+                    tx,
+                    account,
+                    &[
+                        transaction(day(1), -1, "GBP", "a"),
+                        transaction(day(1), -1, "GBP", "a"),
+                    ],
+                );
+                assert!(failed.is_err());
+                insert_transactions(tx, account, &[transaction(day(2), -1, "GBP", "a")])
+            })
+            .unwrap();
+        assert_eq!(fingerprints(&ledger), ["a"]);
+    }
+
+    /// Imports `lines`, written in that order in a bank file, the way the
+    /// import use case does: oldest first, through the statement's view.
+    fn import_file(ledger: &Ledger, account: AccountId, lines: &[(Date, &str)]) {
+        let lines: Vec<StatementLine> = lines
+            .iter()
+            .map(|&(posted, payee)| StatementLine {
+                posted,
+                amount: Money::from_minor(-100, currency("GBP")),
+                payee: payee.to_owned(),
+                memo: None,
+                bank_transaction_id: None,
+            })
+            .collect();
+        let prints = lines
+            .iter()
+            .map(|line| Fingerprint::from_text(line.payee.clone()))
+            .collect();
+        let statement = Statement::new(StatementAccount::default(), lines, prints).unwrap();
+        let rows: Vec<Transaction> = statement
+            .entries_oldest_first()
+            .map(|(line, print)| Transaction::from_statement_line(line, print))
+            .collect();
+        insert(ledger, account, &rows);
+    }
+
+    #[test]
+    fn a_day_lists_newest_first_whichever_direction_the_file_was_written_in() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let from_newest_first = create_account(&ledger, "Everyday", "GBP");
+        let from_oldest_first = create_account(&ledger, "Savings", "GBP");
+        // Within day 1 the bank saw breakfast, then lunch, then dinner.
+        import_file(
+            &ledger,
+            from_newest_first,
+            &[
+                (day(2), "rent"),
+                (day(1), "dinner"),
+                (day(1), "lunch"),
+                (day(1), "breakfast"),
+                (day(0), "bus"),
+            ],
+        );
+        import_file(
+            &ledger,
+            from_oldest_first,
+            &[
+                (day(0), "bus"),
+                (day(1), "breakfast"),
+                (day(1), "lunch"),
+                (day(1), "dinner"),
+                (day(2), "rent"),
+            ],
+        );
+
+        // A page size of 2 splits day 1 across pages, so the cursor is
+        // exercised inside a day as well as between days.
+        let listed = |account| -> Vec<String> {
+            every_page(&ledger, Some(account), 2)
+                .into_iter()
+                .map(|stored| stored.transaction.payee)
+                .collect()
+        };
+        let expected = ["rent", "dinner", "lunch", "breakfast", "bus"];
+        assert_eq!(listed(from_newest_first), expected);
+        assert_eq!(listed(from_oldest_first), expected);
     }
 
     #[test]
@@ -476,6 +796,19 @@ mod tests {
     fn the_database_refuses_malformed_rows() {
         let ledger = Ledger::open_in_memory().unwrap();
         let id = create_account(&ledger, "Everyday", "GBP").0;
+        // A well-formed row is accepted, so the refusals below can't come
+        // from a column these inserts leave out.
+        let accepted = ledger.write(|tx| {
+            Ok(tx.execute(
+                &format!(
+                    "INSERT INTO transactions \
+                     (account_id, posted, amount_minor, payee, fingerprint) \
+                     VALUES ({id}, '2026-01-01', 1, '', 'good')"
+                ),
+                [],
+            )?)
+        });
+        assert!(matches!(accepted, Ok(1)), "{accepted:?}");
         let bad = [
             (
                 "unknown account",
@@ -509,7 +842,7 @@ mod tests {
                 "{case}: {result:?}"
             );
         }
-        assert!(every_page(&ledger, None, 10).is_empty());
+        assert_eq!(every_page(&ledger, None, 10).len(), 1);
     }
 
     #[test]
@@ -609,7 +942,7 @@ mod tests {
     }
 
     #[test]
-    fn a_page_of_a_large_ledger_uses_an_index_and_loads_quickly() {
+    fn a_page_deep_in_a_large_ledger_seeks_through_an_index() {
         let file = TempLedger::new();
         let ledger = &file.ledger;
         let accounts = [
@@ -623,10 +956,16 @@ mod tests {
             insert(ledger, account, &rows);
         }
 
-        let (_, first) = ledger.list_transactions(None, None, 100).unwrap();
-        let deep = first.next;
+        // Day 49 of 2,500, near the oldest: pages are newest first, so
+        // 98,000 of the 100,000 rows (49,000 of each account's) come before
+        // this cursor. The largest id makes every row on its day count as
+        // older, as a cursor from a page would.
+        let deep = TransactionCursor {
+            posted: day(49),
+            id: i64::MAX,
+        };
         for account in [None, Some(accounts[1])] {
-            for after in [None, deep] {
+            for after in [None, Some(deep)] {
                 let (sql, values) = page_query(account, after, 100);
                 let plan: Vec<String> = ledger
                     .read(|conn| {
@@ -637,25 +976,30 @@ mod tests {
                     })
                     .unwrap();
                 let index = match account {
-                    Some(_) => "INDEX transactions_account_posted",
-                    None => "INDEX transactions_posted",
+                    Some(_) => "transactions_account_posted",
+                    None => "transactions_posted",
                 };
-                assert!(
-                    plan.iter().any(|step| step.contains(index)),
-                    "{account:?} {after:?}: {plan:?}"
-                );
+                let walk = plan
+                    .iter()
+                    .find(|step| step.contains(&format!("USING INDEX {index}")))
+                    .unwrap_or_else(|| panic!("{account:?} {after:?} misses {index}: {plan:?}"));
                 assert!(
                     !plan.iter().any(|step| step.contains("TEMP B-TREE")),
                     "{account:?} {after:?} sorts: {plan:?}"
                 );
+                // After a cursor, SQLite must seek straight to the cursor's
+                // day through the index, not walk from the newest row and
+                // filter. The first page of every account may be an ordered
+                // scan, because it starts at the newest row anyway.
+                if after.is_some() {
+                    assert!(
+                        walk.starts_with("SEARCH") && walk.contains("posted<"),
+                        "{account:?} doesn't seek on posted after a cursor: {plan:?}"
+                    );
+                }
 
-                let started = Instant::now();
                 let (_, page) = ledger.list_transactions(account, after, 100).unwrap();
-                let took = started.elapsed();
                 assert_eq!(page.transactions.len(), 100);
-                // Generous, so a busy machine doesn't fail it; the plan above
-                // is the real guarantee.
-                assert!(took < Duration::from_millis(250), "took {took:?}");
             }
         }
     }
