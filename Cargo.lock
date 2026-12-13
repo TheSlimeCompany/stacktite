@@ -4577,6 +4577,9 @@ dependencies = [
 [[package]]
 name = "stacktite-import"
 version = "0.1.0"
+dependencies = [
+ "stacktite-core",
+]
 
 [[package]]
 name = "stacktite-ledger"
