@@ -16,6 +16,7 @@ struct Demo {
     focus_handle: FocusHandle,
     name: Entity<TextInput>,
     payee: Entity<TextInput>,
+    balance: Entity<TextInput>,
     disabled: Entity<TextInput>,
     status: SharedString,
 }
@@ -28,12 +29,21 @@ impl Demo {
                 .with_placeholder("Payee as it appears on the statement")
                 .with_text("Corner shop · card 4417 · London, a long line that scrolls")
         });
+        let balance = cx.new(|cx| {
+            let mut input = TextInput::new(window, cx).with_text("2,184.36");
+            input.set_invalid(true, cx);
+            input
+        });
         let disabled = cx.new(|cx| {
             let mut input = TextInput::new(window, cx).with_text("Current account");
             input.set_disabled(true, window, cx);
             input
         });
-        for (label, input) in [("Account name", &name), ("Payee", &payee)] {
+        for (label, input) in [
+            ("Account name", &name),
+            ("Payee", &payee),
+            ("Balance", &balance),
+        ] {
             cx.subscribe(input, move |demo, input, event, cx| {
                 demo.status = format!("{label}: {event:?} · {:?}", input.read(cx).text()).into();
                 cx.notify();
@@ -44,6 +54,7 @@ impl Demo {
             focus_handle: cx.focus_handle(),
             name,
             payee,
+            balance,
             disabled,
             status: "Click an input and type.".into(),
         };
@@ -87,6 +98,7 @@ impl Render for Demo {
             .p(theme::SPACING_8)
             .child(labelled("Account name", &self.name))
             .child(labelled("Payee", &self.payee))
+            .child(labelled("Balance (invalid)", &self.balance))
             .child(labelled("Disabled", &self.disabled))
             .child(
                 div()
@@ -103,7 +115,7 @@ fn main() {
             eprintln!("text_input: could not load the embedded fonts: {err:#}");
         }
         stacktite_ui::input::bind_keys(cx);
-        let bounds = Bounds::centered(None, size(px(420.), px(360.)), cx);
+        let bounds = Bounds::centered(None, size(px(420.), px(440.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

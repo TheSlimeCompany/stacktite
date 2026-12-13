@@ -1,6 +1,9 @@
 //! A single-line text input, drawn to the Inputs spec in the Paper design
 //! file: a well with a ground fill and a hairline edge, which lights up with
-//! an accent edge and a soft accent glow when focused.
+//! an accent edge and a soft accent glow when focused. An input the form has
+//! marked invalid keeps a broken edge, focused or not, and its focus glow is
+//! broken-edge instead of accent-soft (the "Inputs · focused with error"
+//! board, option A).
 //!
 //! It handles typing, input-method composition (IME), caret movement by
 //! grapheme and by word, selection with the mouse and the keyboard, copy, cut
@@ -171,12 +174,14 @@ pub enum TextInputEvent {
 ///
 /// It fills the width its parent gives it and is [`theme::SPACING_CONTROL`]
 /// tall. A disabled input shows at [`theme::OPACITY_DISABLED`], cannot take
-/// focus and ignores the mouse and keyboard.
+/// focus and ignores the mouse and keyboard. An invalid input (see
+/// [`TextInput::set_invalid`]) draws a broken edge.
 pub struct TextInput {
     focus_handle: FocusHandle,
     state: EditState,
     placeholder: SharedString,
     disabled: bool,
+    invalid: bool,
     /// How far the text is scrolled left to keep the caret in view.
     scroll_x: Pixels,
     /// The line and where it was painted, from the last frame, for mapping
@@ -210,6 +215,7 @@ impl TextInput {
             state: EditState::default(),
             placeholder: SharedString::default(),
             disabled: false,
+            invalid: false,
             scroll_x: px(0.),
             last_layout: None,
             last_bounds: None,
@@ -253,6 +259,21 @@ impl TextInput {
 
     pub fn is_disabled(&self) -> bool {
         self.disabled
+    }
+
+    pub fn is_invalid(&self) -> bool {
+        self.invalid
+    }
+
+    /// Marks the text as wrong, or right again. An invalid input draws a
+    /// broken edge until it is cleared, whether or not it has focus; focus
+    /// adds a broken-edge glow. The input never sets this itself, and it
+    /// never shows why the text is wrong: the form that validates the text
+    /// calls this and shows the error sentence and icon under the field, so
+    /// colour is never the only cue.
+    pub fn set_invalid(&mut self, invalid: bool, cx: &mut Context<Self>) {
+        self.invalid = invalid;
+        cx.notify();
     }
 
     /// Enables or disables the input. Disabling a focused input blurs it.
@@ -498,30 +519,28 @@ impl TextInput {
             .filter(|line| line.text.as_ref() == self.state.text())
     }
 
-    /// The field's edge: a hairline, or an accent edge with a soft accent
-    /// glow when focused, both drawn as box shadows as in the Paper spec.
-    fn edge(focused: bool) -> Vec<BoxShadow> {
-        let inset = |colour: gpui::Rgba| BoxShadow {
+    /// The field's edge, drawn as box shadows as in the Paper spec: a 1px
+    /// inset edge, plus a 3px glow when focused. The edge is a hairline, or
+    /// accent when focused; an invalid field's edge is broken either way, and
+    /// its glow is broken-edge, so focus never changes the edge's colour.
+    fn edge(focused: bool, invalid: bool) -> Vec<BoxShadow> {
+        let shadow = |colour: gpui::Rgba, spread: f32, inset: bool| BoxShadow {
             color: colour.into(),
             offset: point(px(0.), px(0.)),
             blur_radius: px(0.),
-            spread_radius: px(1.),
-            inset: true,
+            spread_radius: px(spread),
+            inset,
         };
+        let (edge, glow) = match (invalid, focused) {
+            (true, _) => (theme::COLOR_BROKEN, theme::COLOR_BROKEN_EDGE),
+            (false, true) => (theme::COLOR_ACCENT, theme::COLOR_ACCENT_SOFT),
+            (false, false) => (theme::COLOR_HAIRLINE, theme::COLOR_ACCENT_SOFT),
+        };
+        let mut shadows = vec![shadow(edge, 1., true)];
         if focused {
-            vec![
-                inset(theme::COLOR_ACCENT),
-                BoxShadow {
-                    color: theme::COLOR_ACCENT_SOFT.into(),
-                    offset: point(px(0.), px(0.)),
-                    blur_radius: px(0.),
-                    spread_radius: px(3.),
-                    inset: false,
-                },
-            ]
-        } else {
-            vec![inset(theme::COLOR_HAIRLINE)]
+            shadows.push(shadow(glow, 3., false));
         }
+        shadows
     }
 }
 
@@ -650,7 +669,7 @@ impl Render for TextInput {
             .px(theme::SPACING_2_5)
             .bg(theme::COLOR_GROUND)
             .rounded(theme::RADIUS_MD)
-            .shadow(Self::edge(focused))
+            .shadow(Self::edge(focused, self.invalid))
             .font_family(theme::FONT_SANS)
             .font_weight(theme::FONT_WEIGHT_REGULAR)
             .text_size(theme::TEXT_LABEL)
@@ -927,5 +946,42 @@ mod tests {
                 action.name()
             );
         }
+    }
+
+    fn colours(shadows: &[BoxShadow]) -> Vec<(gpui::Hsla, f32, bool)> {
+        shadows
+            .iter()
+            .map(|s| (s.color, f32::from(s.spread_radius), s.inset))
+            .collect()
+    }
+
+    #[test]
+    fn a_valid_input_has_a_hairline_and_an_accent_ring_when_focused() {
+        assert_eq!(
+            colours(&TextInput::edge(false, false)),
+            [(theme::COLOR_HAIRLINE.into(), 1., true)]
+        );
+        assert_eq!(
+            colours(&TextInput::edge(true, false)),
+            [
+                (theme::COLOR_ACCENT.into(), 1., true),
+                (theme::COLOR_ACCENT_SOFT.into(), 3., false)
+            ]
+        );
+    }
+
+    #[test]
+    fn an_invalid_input_keeps_its_broken_edge_and_glows_broken_when_focused() {
+        assert_eq!(
+            colours(&TextInput::edge(false, true)),
+            [(theme::COLOR_BROKEN.into(), 1., true)]
+        );
+        assert_eq!(
+            colours(&TextInput::edge(true, true)),
+            [
+                (theme::COLOR_BROKEN.into(), 1., true),
+                (theme::COLOR_BROKEN_EDGE.into(), 3., false)
+            ]
+        );
     }
 }
