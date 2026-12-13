@@ -4,8 +4,8 @@
 //! `stacktite-import` builds a [`Statement`] from CSV, OFX or QFX bytes, and
 //! `stacktite-ledger` previews and commits it. Each line arrives with the
 //! dedupe [`Fingerprint`] the importer computed for it (ADR-0003), because
-//! the ledger dedupes on it but must not depend on the importer. This module
-//! only holds and checks the data: it parses nothing and computes no
+//! the ledger matches lines on it but must not depend on the importer. This
+//! module only holds and checks the data: it parses nothing and computes no
 //! fingerprints.
 
 use std::fmt;
@@ -45,15 +45,20 @@ pub struct StatementLine {
     /// Any further description the bank gives, such as a reference.
     pub memo: Option<String>,
     /// The bank's own id for the transaction, when the file has one (OFX
-    /// `FITID`). Kept and stored, but not part of the fingerprint (ADR-0003).
+    /// `FITID`). Not part of the fingerprint, but the ledger matches on it
+    /// before the fingerprint when importing (ADR-0003), so it is kept as
+    /// the file wrote it.
     pub bank_transaction_id: Option<String>,
 }
 
 /// The dedupe fingerprint of a statement line: readable canonical text such
 /// as `2026-12-12|-4.50|costa coffee|0`.
 ///
-/// Two lines for the same account with the same fingerprint are the same
-/// transaction, so the ledger imports it once. `stacktite-import` computes
+/// A line whose fingerprint its account already holds is already imported,
+/// unless the line and the stored transaction both have a bank transaction
+/// id and the ids differ: then the ledger imports it as a possible
+/// duplicate. A matching bank transaction id settles it first, whatever the
+/// fingerprint says. `stacktite-import` computes
 /// fingerprints; the format and its guarantees are in ADR-0003. This type
 /// only carries the text, so the ledger can store it and compare it.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
