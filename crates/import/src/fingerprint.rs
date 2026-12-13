@@ -57,15 +57,34 @@ fn content_key(line: &StatementLine) -> String {
     )
 }
 
-/// Trims the payee, collapses each run of Unicode whitespace (including
-/// tabs, line breaks and no-break spaces) to one space, and lowercases it
-/// with Unicode's default lowercase mapping.
+/// Removes invisible characters (see [`is_invisible`]), trims the payee,
+/// collapses each run of Unicode whitespace (including tabs, line breaks and
+/// no-break spaces) to one space, and lowercases it with Unicode's default
+/// lowercase mapping.
+///
+/// Invisible characters go first, so one between a word and a space
+/// doesn't leave a doubled space behind.
 fn tidy_payee(payee: &str) -> String {
     payee
+        .chars()
+        .filter(|&c| !is_invisible(c))
+        .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
+}
+
+/// Whether `c` is on ADR-0003's fixed list of characters removed from the
+/// payee: control characters that are not whitespace, the byte-order mark
+/// (U+FEFF), the zero-width space (U+200B) and the soft hyphen (U+00AD).
+///
+/// The list is fixed, not a Unicode category, so it cannot change between
+/// Unicode versions. Whitespace control characters such as tab and line feed
+/// are left alone, because they separate words: `Costa\tCoffee` must stay two
+/// words.
+fn is_invisible(c: char) -> bool {
+    (c.is_control() && !c.is_whitespace()) || matches!(c, '\u{feff}' | '\u{200b}' | '\u{ad}')
 }
 
 /// Escapes `\` as `\\` and `|` as `\|`, so a `|` in the fingerprint text is
@@ -142,6 +161,26 @@ mod tests {
             (
                 gbp("2026-12-12", "-3.20", "CAFÉ NERO"),
                 "2026-12-12|-3.20|café nero|0",
+            ),
+            (
+                gbp("2026-12-12", "-4.50", "\u{feff}Costa Coffee"),
+                "2026-12-12|-4.50|costa coffee|0",
+            ),
+            (
+                gbp("2026-12-12", "-4.50", "Costa\u{200b} Coffee"),
+                "2026-12-12|-4.50|costa coffee|0",
+            ),
+            (
+                gbp("2026-12-12", "-4.50", "Cos\u{ad}ta Coffee"),
+                "2026-12-12|-4.50|costa coffee|0",
+            ),
+            (
+                gbp("2026-12-12", "-4.50", "Costa\0 Coffee"),
+                "2026-12-12|-4.50|costa coffee|0",
+            ),
+            (
+                gbp("2026-12-12", "0", "\u{feff}\u{200b}\u{ad}\0\u{7f}\u{9f}"),
+                "2026-12-12|0.00||0",
             ),
         ];
         for (line, expected) in cases {
@@ -247,6 +286,53 @@ mod tests {
             "Costa\nCoffee",
             "Costa\u{a0}Coffee",
             "\u{3000}costa coffee\r\n",
+        ] {
+            assert_eq!(
+                one(gbp("2026-12-12", "-4.50", payee)),
+                expected,
+                "{payee:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn invisible_characters_do_not_change_the_fingerprint() {
+        let expected = one(gbp("2026-12-12", "-4.50", "Costa Coffee"));
+        for payee in [
+            "\u{feff}Costa Coffee",
+            "Costa\u{200b} Coffee",
+            "Costa \u{200b}Coffee",
+            "Cos\u{ad}ta Coffee",
+            "Costa\0 Coffee",
+            "Costa\u{1b} Coffee\u{7f}",
+            "\u{200b}\u{feff} Costa Coffee \u{ad}",
+        ] {
+            assert_eq!(
+                one(gbp("2026-12-12", "-4.50", payee)),
+                expected,
+                "{payee:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_payee_of_only_invisible_characters_matches_an_empty_payee() {
+        let empty = one(gbp("2026-12-12", "-4.50", ""));
+        for payee in ["\u{feff}", "\u{200b}\u{ad}", "\0", " \u{feff} \t"] {
+            assert_eq!(one(gbp("2026-12-12", "-4.50", payee)), empty, "{payee:?}");
+        }
+    }
+
+    #[test]
+    fn whitespace_control_characters_still_separate_words() {
+        let expected = one(gbp("2026-12-12", "-4.50", "Costa Coffee"));
+        for payee in [
+            "Costa\tCoffee",
+            "Costa\nCoffee",
+            "Costa\rCoffee",
+            "Costa\u{b}Coffee",
+            "Costa\u{c}Coffee",
+            "Costa\u{85}Coffee",
         ] {
             assert_eq!(
                 one(gbp("2026-12-12", "-4.50", payee)),
