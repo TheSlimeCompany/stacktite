@@ -24,10 +24,13 @@ pub struct Transaction {
     pub payee: String,
     /// Any further description the bank gave, such as a reference.
     pub memo: Option<String>,
-    /// The dedupe fingerprint (ADR-0003). Unique within an account.
+    /// The dedupe fingerprint (ADR-0003). Unique within an account. Usually
+    /// the one the importer computed for the line; for a possible duplicate
+    /// the ledger raises the occurrence index to the next free one.
     pub fingerprint: Fingerprint,
     /// The bank's own id for the transaction, when the file had one (OFX
-    /// `FITID`). Kept for reference; it plays no part in dedupe.
+    /// `FITID`). An import matches lines on it before the fingerprint
+    /// (ADR-0003).
     pub bank_transaction_id: Option<String>,
 }
 

@@ -22,12 +22,16 @@ use stacktite_core::{Fingerprint, StatementLine};
 /// told apart by an occurrence index: the first is `|0`, the next `|1`, and
 /// so on, so two identical coffees on one day are both imported. The index
 /// counts only identical lines, so it doesn't depend on the order of other
-/// lines, and a later file that holds the same day's lines gives them the
-/// same indices.
+/// lines. It does depend on the order of the identical lines themselves: a
+/// later file that lists them in the same order gives them the same
+/// indices, but a newest-first file swaps them. The ledger relies on the
+/// bank's transaction id, where the file has one, to keep such lines apart
+/// (ADR-0003).
 ///
-/// The memo and the bank's transaction id play no part, and neither does the
-/// currency: fingerprints are compared only within one account, which has
-/// one currency.
+/// Neither the memo nor the bank's transaction id is part of the
+/// fingerprint; the ledger matches on the id separately. The currency isn't
+/// either: fingerprints are compared only within one account, which has one
+/// currency.
 pub fn fingerprints(lines: &[StatementLine]) -> Vec<Fingerprint> {
     let mut seen: HashMap<String, usize> = HashMap::with_capacity(lines.len());
     lines
@@ -201,6 +205,8 @@ mod tests {
     #[test]
     fn does_not_depend_on_the_order_of_the_file() {
         // Many CSV exports list the newest line first; OFX lists the oldest first.
+        // This compares sets: identical lines swap indices when the order
+        // flips, which only the bank's transaction id can sort out (ADR-0003).
         let oldest_first = vec![
             gbp("2026-12-02", "-4.50", "Costa Coffee"),
             gbp("2026-12-02", "-20.00", "Tesco"),

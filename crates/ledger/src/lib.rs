@@ -56,8 +56,8 @@ pub enum Error {
         account: stacktite_core::Currency,
         transaction: stacktite_core::Currency,
     },
-    /// The account already has a transaction with this fingerprint
-    /// (ADR-0003), so this one is already stored.
+    /// The account already has a transaction with this fingerprint, which
+    /// must be unique within an account (ADR-0003).
     #[error("the account already has a transaction with fingerprint {fingerprint:?}")]
     DuplicateFingerprint { fingerprint: String },
     #[error(transparent)]
