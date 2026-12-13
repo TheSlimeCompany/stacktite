@@ -9,7 +9,25 @@ use crate::{Error, Result};
 
 /// The schema, one migration per entry. Migration `n` brings the database to
 /// `user_version = n + 1`.
-pub(crate) const MIGRATIONS: &[&str] = &[];
+pub(crate) const MIGRATIONS: &[&str] = &[
+    // 1: accounts. `name_key` is the name lowercased by Rust's
+    // `str::to_lowercase`, which makes names unique ignoring case beyond the
+    // ASCII that SQLite's NOCASE folds. Kind codes are `AccountKind::code`.
+    // An opening balance is in the account's own currency, in minor units,
+    // on a `YYYY-MM-DD` date; it has both parts or neither.
+    "CREATE TABLE accounts (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL CHECK (name <> '' AND name = trim(name)),
+        name_key TEXT NOT NULL UNIQUE,
+        kind TEXT NOT NULL CHECK (kind IN ('current', 'savings', 'credit_card', 'cash')),
+        currency TEXT NOT NULL CHECK (currency GLOB '[A-Z][A-Z][A-Z]'),
+        opening_balance_minor INTEGER,
+        opening_balance_on TEXT CHECK (
+            opening_balance_on GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+        ),
+        CHECK ((opening_balance_minor IS NULL) = (opening_balance_on IS NULL))
+    ) STRICT;",
+];
 
 pub(crate) fn user_version(conn: &Connection) -> Result<usize> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;

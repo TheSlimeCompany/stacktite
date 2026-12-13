@@ -17,3 +17,9 @@ Domain terms as Stacktite uses them. Code, docs and UI copy should use these wor
 **Statement line.** One transaction as a statement gives it: its posted date, its amount (money out is negative), the payee, an optional memo, and the bank's transaction id when the file has one (OFX `FITID`). It is what the bank said, before any matching or categorising; it becomes a transaction in the ledger only when an import is committed.
 
 **Fingerprint.** The text that identifies a statement line for dedupe, such as `2026-12-12|-4.50|costa coffee|0`: the posted date, the canonical amount, the tidied payee (trimmed, whitespace collapsed, lowercased) and an occurrence index that tells identical lines in one file apart. Two lines for the same account with the same fingerprint are the same transaction, so re-importing an overlapping file adds nothing twice. ADR-0003 defines the format; it never changes without a migration.
+
+**Account.** A place money is held, such as a current account, a credit card or a wallet of cash. Every transaction belongs to exactly one account. An account has a name, a kind, one currency and optionally an opening balance; it never mixes currencies. Account names are unique ignoring case, so "Everyday" and "everyday" can't both exist.
+
+**Account kind.** What sort of account it is: current, savings, credit card or cash. There are exactly these four; the ledger refuses any other.
+
+**Opening balance.** What an account held at the end of a given day, before any transaction Stacktite knows about, in the account's own currency. An account's balance is its opening balance plus every transaction after that day. An account may have none, which is not the same as an opening balance of zero: it means no starting point was given.
