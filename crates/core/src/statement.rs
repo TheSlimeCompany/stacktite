@@ -213,6 +213,40 @@ impl Statement {
         self.lines.iter().zip(&self.fingerprints)
     }
 
+    /// Each line with its fingerprint, oldest first, whichever direction the
+    /// file was written in.
+    ///
+    /// The direction is read from the dates: if the first line's posted date
+    /// is later than the last line's, the file is newest first and this
+    /// reverses it; if the first is earlier, the file is oldest first and
+    /// this keeps file order. When the first and last lines are on the same
+    /// day the dates cannot tell, so the file is taken to be newest first, as
+    /// bank exports more often are, and is reversed. This is an assumption to
+    /// revisit if a real bank's file disproves it.
+    ///
+    /// The ledger lists a day's transactions by id, highest first, so it
+    /// inserts a statement's lines in this order for each day to list newest
+    /// first. Each line stays paired with the fingerprint it was given:
+    /// fingerprints are counted in file order (ADR-0003) and are never
+    /// recomputed or reassigned here. An empty statement yields nothing.
+    pub fn entries_oldest_first(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = (&StatementLine, &Fingerprint)> + ExactSizeIterator {
+        let count = self.lines.len();
+        let newest_first = match (self.lines.first(), self.lines.last()) {
+            (Some(first), Some(last)) => first.posted >= last.posted,
+            _ => false,
+        };
+        (0..count).map(move |position| {
+            let index = if newest_first {
+                count - 1 - position
+            } else {
+                position
+            };
+            (&self.lines[index], &self.fingerprints[index])
+        })
+    }
+
     /// The currency every line is in, or the stated currency of a statement
     /// with no lines. `None` only for an empty statement from a file that
     /// states no currency.
@@ -239,6 +273,25 @@ mod tests {
             memo: None,
             bank_transaction_id: None,
         }
+    }
+
+    fn line_on(day: u8, amount_minor: i64) -> StatementLine {
+        StatementLine {
+            posted: Date::new(2026, 12, day).unwrap(),
+            ..line(amount_minor, "GBP")
+        }
+    }
+
+    fn statement_of(lines: Vec<StatementLine>) -> Statement {
+        let count = lines.len();
+        Statement::new(StatementAccount::default(), lines, prints(count)).unwrap()
+    }
+
+    fn amounts_oldest_first(statement: &Statement) -> Vec<(i64, String)> {
+        statement
+            .entries_oldest_first()
+            .map(|(line, print)| (line.amount.minor(), print.to_string()))
+            .collect()
     }
 
     fn prints(n: usize) -> Vec<Fingerprint> {
@@ -340,6 +393,86 @@ mod tests {
         let empty = Statement::new(StatementAccount::default(), Vec::new(), Vec::new()).unwrap();
         assert_eq!(empty.currency(), None);
         assert_eq!(empty.entries().len(), 0);
+    }
+
+    #[test]
+    fn reverses_a_newest_first_file_to_oldest_first() {
+        let statement = statement_of(vec![line_on(12, -3), line_on(11, -2), line_on(10, -1)]);
+        assert_eq!(
+            amounts_oldest_first(&statement),
+            [
+                (-1, "print 2".to_owned()),
+                (-2, "print 1".to_owned()),
+                (-3, "print 0".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn keeps_an_oldest_first_file_as_it_is() {
+        let statement = statement_of(vec![line_on(10, -1), line_on(11, -2), line_on(12, -3)]);
+        assert_eq!(
+            amounts_oldest_first(&statement),
+            [
+                (-1, "print 0".to_owned()),
+                (-2, "print 1".to_owned()),
+                (-3, "print 2".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn yields_the_same_lines_whichever_direction_the_file_was_written_in() {
+        let newest_first = statement_of(vec![line_on(12, -3), line_on(11, -2), line_on(10, -1)]);
+        let oldest_first = statement_of(vec![line_on(10, -1), line_on(11, -2), line_on(12, -3)]);
+        let lines = |statement: &Statement| -> Vec<StatementLine> {
+            statement
+                .entries_oldest_first()
+                .map(|(line, _)| line.clone())
+                .collect()
+        };
+        assert_eq!(lines(&newest_first), lines(&oldest_first));
+    }
+
+    #[test]
+    fn takes_a_one_day_file_to_be_newest_first() {
+        let statement = statement_of(vec![line_on(12, -1), line_on(12, -2), line_on(12, -3)]);
+        assert_eq!(
+            amounts_oldest_first(&statement),
+            [
+                (-3, "print 2".to_owned()),
+                (-2, "print 1".to_owned()),
+                (-1, "print 0".to_owned())
+            ]
+        );
+    }
+
+    #[test]
+    fn reads_direction_from_the_first_and_last_lines_only() {
+        let statement = statement_of(vec![line_on(10, -1), line_on(12, -2), line_on(11, -3)]);
+        let order: Vec<i64> = statement
+            .entries_oldest_first()
+            .map(|(line, _)| line.amount.minor())
+            .collect();
+        assert_eq!(order, [-1, -2, -3]);
+    }
+
+    #[test]
+    fn orders_empty_and_single_line_statements() {
+        let empty = statement_of(Vec::new());
+        assert_eq!(empty.entries_oldest_first().len(), 0);
+
+        let single = statement_of(vec![line_on(12, -1)]);
+        assert_eq!(amounts_oldest_first(&single), [(-1, "print 0".to_owned())]);
+    }
+
+    #[test]
+    fn leaves_the_file_order_accessors_unchanged_when_ordering_oldest_first() {
+        let lines = vec![line_on(12, -2), line_on(11, -1)];
+        let statement = statement_of(lines.clone());
+        let _ = statement.entries_oldest_first().count();
+        assert_eq!(statement.lines(), lines.as_slice());
+        assert_eq!(statement.fingerprints(), prints(2).as_slice());
     }
 
     #[test]
