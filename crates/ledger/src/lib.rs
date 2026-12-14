@@ -47,19 +47,30 @@ pub enum Error {
     #[error("an account named {existing:?} already exists, so {name:?} can't be used")]
     DuplicateAccountName { name: String, existing: String },
     /// No account has this id.
-    #[error("there is no account with id {0:?}")]
+    #[error("there is no account with id {0}")]
     UnknownAccount(AccountId),
     /// An account holds one currency, so every transaction in it must be in
-    /// that currency.
-    #[error("the transaction is in {transaction}, but its account is in {account}")]
+    /// that currency. `index` is the zero-based position, in the slice given
+    /// to `insert_transactions`, of the first transaction in another currency.
+    #[error(
+        "transaction {index} of the batch is in {transaction}, \
+         but its account is in {account}"
+    )]
     TransactionCurrency {
+        index: usize,
         account: stacktite_core::Currency,
         transaction: stacktite_core::Currency,
     },
     /// The account already has a transaction with this fingerprint, which
-    /// must be unique within an account (ADR-0003).
-    #[error("the account already has a transaction with fingerprint {fingerprint:?}")]
-    DuplicateFingerprint { fingerprint: String },
+    /// must be unique within an account (ADR-0003). `index` is the zero-based
+    /// position, in the slice given to `insert_transactions`, of the
+    /// transaction whose insert failed: for a fingerprint repeated within the
+    /// slice, the later of the two.
+    #[error(
+        "transaction {index} of the batch has fingerprint {fingerprint:?}, \
+         which the account already has"
+    )]
+    DuplicateFingerprint { index: usize, fingerprint: String },
     /// A transaction has an empty fingerprint. Every transaction needs one,
     /// because it is what stops a re-imported file from storing it twice.
     #[error("a transaction has an empty fingerprint")]
@@ -425,6 +436,45 @@ mod tests {
     use std::thread;
 
     use super::*;
+
+    #[test]
+    fn error_messages_never_show_rust_type_names() {
+        let currency = stacktite_core::Currency::new("GBP").unwrap();
+        let errors = [
+            Error::CreateDir {
+                path: PathBuf::from("/data"),
+                source: std::io::Error::other("denied"),
+            },
+            Error::SchemaTooNew {
+                found: 9,
+                supported: 2,
+            },
+            Error::NotWal("delete".to_owned()),
+            Error::DuplicateAccountName {
+                name: "everyday".to_owned(),
+                existing: "Everyday".to_owned(),
+            },
+            Error::UnknownAccount(AccountId(42)),
+            Error::TransactionCurrency {
+                index: 3,
+                account: currency,
+                transaction: currency,
+            },
+            Error::DuplicateFingerprint {
+                index: 1,
+                fingerprint: "print".to_owned(),
+            },
+            Error::EmptyFingerprint,
+            Error::Sqlite(rusqlite::Error::QueryReturnedNoRows),
+        ];
+
+        for error in errors {
+            let message = error.to_string();
+            for pattern in ["AccountId(", "Currency(", "TransactionId(", "Some(", "None"] {
+                assert!(!message.contains(pattern), "{message}");
+            }
+        }
+    }
 
     fn create_scratch(ledger: &Ledger) {
         ledger

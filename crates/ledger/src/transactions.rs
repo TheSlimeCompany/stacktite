@@ -65,6 +65,11 @@ impl Ledger {
     /// `after` is the `next` cursor of the previous page, or `None` for the
     /// first page. `page_size` is cut to between 1 and [`MAX_PAGE_SIZE`].
     ///
+    /// An `account` that doesn't exist gives one empty page, not an error: a
+    /// view may still show an account that another process has removed, and
+    /// it should empty and reload. Writes are stricter:
+    /// `insert_transactions` fails with [`Error::UnknownAccount`].
+    ///
     /// Following `next` from the first page visits every transaction exactly
     /// once, provided the revision doesn't change in between. A view that
     /// sees it change reloads from the first page.
@@ -97,12 +102,17 @@ impl Ledger {
 /// Composed by write use cases inside [`Ledger::write`], so it takes the
 /// write's transaction. It can fail with:
 ///
-/// - [`Error::UnknownAccount`] if the account doesn't exist.
+/// - [`Error::UnknownAccount`] if the account doesn't exist. Reading is more
+///   lenient: [`Ledger::list_transactions`] gives an empty page for an
+///   unknown account.
 /// - [`Error::TransactionCurrency`] if any amount is in a currency other than
-///   the account's.
+///   the account's. It names the first such transaction by its index in
+///   `transactions`.
 /// - [`Error::EmptyFingerprint`] if any fingerprint is empty.
 /// - [`Error::DuplicateFingerprint`] if the account already has a transaction
-///   with the same fingerprint, or two of `transactions` share one.
+///   with the same fingerprint, or two of `transactions` share one. It names
+///   the transaction whose insert failed by its index in `transactions`: the
+///   later one of two that share a fingerprint.
 /// - [`Error::Sqlite`] for any other database failure.
 #[cfg_attr(
     not(test),
@@ -114,11 +124,13 @@ pub(crate) fn insert_transactions(
     transactions: &[Transaction],
 ) -> Result<Vec<TransactionId>> {
     let currency = account_currency(tx, account)?;
-    if let Some(wrong) = transactions
+    if let Some((index, wrong)) = transactions
         .iter()
-        .find(|t| t.amount.currency() != currency)
+        .enumerate()
+        .find(|(_, t)| t.amount.currency() != currency)
     {
         return Err(Error::TransactionCurrency {
+            index,
             account: currency,
             transaction: wrong.amount.currency(),
         });
@@ -165,7 +177,7 @@ fn insert_rows(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )?;
     let mut ids = Vec::with_capacity(transactions.len());
-    for transaction in transactions {
+    for (index, transaction) in transactions.iter().enumerate() {
         insert
             .execute(params![
                 account.0,
@@ -176,7 +188,7 @@ fn insert_rows(
                 transaction.fingerprint.as_str(),
                 transaction.bank_transaction_id,
             ])
-            .map_err(|error| duplicate_fingerprint(error, transaction))?;
+            .map_err(|error| duplicate_fingerprint(error, index, transaction))?;
         ids.push(TransactionId(tx.last_insert_rowid()));
     }
     Ok(ids)
@@ -196,15 +208,23 @@ fn account_currency(conn: &Connection, account: AccountId) -> Result<Currency> {
         .map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, Type::Text, e.into()).into())
 }
 
-/// Turns a unique-constraint failure into [`Error::DuplicateFingerprint`].
-/// The fingerprint index is the only unique constraint an insert can break:
-/// ids come from SQLite.
-fn duplicate_fingerprint(error: rusqlite::Error, transaction: &Transaction) -> Error {
+/// Turns a failure of the fingerprint index into
+/// [`Error::DuplicateFingerprint`] for the transaction at `index`. Any other
+/// failure, including a different unique constraint, stays [`Error::Sqlite`].
+///
+/// SQLite names the columns of a unique constraint that failed
+/// ("UNIQUE constraint failed: transactions.account_id,
+/// transactions.fingerprint"), so the message identifies the index without
+/// another query.
+fn duplicate_fingerprint(error: rusqlite::Error, index: usize, transaction: &Transaction) -> Error {
     match &error {
-        rusqlite::Error::SqliteFailure(failure, _)
-            if failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
+        rusqlite::Error::SqliteFailure(failure, Some(message))
+            if failure.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE
+                && message
+                    == "UNIQUE constraint failed: transactions.account_id, transactions.fingerprint" =>
         {
             Error::DuplicateFingerprint {
+                index,
                 fingerprint: transaction.fingerprint.as_str().to_owned(),
             }
         }
@@ -439,8 +459,10 @@ mod tests {
         assert!(
             matches!(
                 result,
-                Err(Error::TransactionCurrency { account, transaction })
-                    if account == currency("GBP") && transaction == currency("EUR")
+                Err(Error::TransactionCurrency { index, account, transaction })
+                    if index == 1
+                        && account == currency("GBP")
+                        && transaction == currency("EUR")
             ),
             "{result:?}"
         );
@@ -457,6 +479,52 @@ mod tests {
             matches!(result, Err(Error::UnknownAccount(id)) if id == missing),
             "{result:?}"
         );
+    }
+
+    #[test]
+    fn the_unknown_account_message_shows_the_bare_id() {
+        assert_eq!(
+            Error::UnknownAccount(AccountId(42)).to_string(),
+            "there is no account with id 42"
+        );
+    }
+
+    #[test]
+    fn listing_an_unknown_account_gives_one_empty_page() {
+        let file = TempLedger::new();
+        for ledger in [file.ledger.clone(), Ledger::open_in_memory().unwrap()] {
+            let account = create_account(&ledger, "Everyday", "GBP");
+            insert(&ledger, account, &[transaction(day(1), -1, "GBP", "a")]);
+
+            let (_, page) = ledger
+                .list_transactions(Some(AccountId(42)), None, 10)
+                .unwrap();
+
+            assert_eq!(
+                page,
+                TransactionPage {
+                    transactions: Vec::new(),
+                    next: None,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn another_unique_index_is_not_reported_as_a_duplicate_fingerprint() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let account = create_account(&ledger, "Everyday", "GBP");
+        let rows = [
+            transaction(day(1), -1, "GBP", "first"),
+            transaction(day(2), -1, "GBP", "second"),
+        ];
+
+        let result = ledger.write(|tx| {
+            tx.execute_batch("CREATE UNIQUE INDEX transactions_payee ON transactions (payee)")?;
+            insert_transactions(tx, account, &rows)
+        });
+
+        assert!(matches!(result, Err(Error::Sqlite(_))), "{result:?}");
     }
 
     #[test]
@@ -482,7 +550,7 @@ mod tests {
             )
         });
         assert!(
-            matches!(&result, Err(Error::DuplicateFingerprint { fingerprint }) if fingerprint == "same"),
+            matches!(&result, Err(Error::DuplicateFingerprint { index: 1, fingerprint }) if fingerprint == "same"),
             "{result:?}"
         );
 
@@ -560,7 +628,7 @@ mod tests {
         );
 
         assert!(
-            matches!(error, Error::DuplicateFingerprint { .. }),
+            matches!(error, Error::DuplicateFingerprint { index: 2, .. }),
             "{error:?}"
         );
         assert_eq!(fingerprints(&ledger), ["earlier", "old"]);
@@ -582,7 +650,7 @@ mod tests {
         );
 
         assert!(
-            matches!(error, Error::DuplicateFingerprint { .. }),
+            matches!(error, Error::DuplicateFingerprint { index: 1, .. }),
             "{error:?}"
         );
         assert_eq!(fingerprints(&ledger), ["earlier"]);
@@ -604,7 +672,7 @@ mod tests {
         );
 
         assert!(
-            matches!(error, Error::TransactionCurrency { .. }),
+            matches!(error, Error::TransactionCurrency { index: 1, .. }),
             "{error:?}"
         );
         assert_eq!(fingerprints(&ledger), ["earlier"]);
@@ -786,7 +854,7 @@ mod tests {
             )
         });
         assert!(
-            matches!(result, Err(Error::DuplicateFingerprint { .. })),
+            matches!(result, Err(Error::DuplicateFingerprint { index: 1, .. })),
             "{result:?}"
         );
         assert!(every_page(&ledger, None, 10).is_empty());
@@ -1009,8 +1077,17 @@ mod tests {
         let ledger = Ledger::open_in_memory().unwrap();
         let account = create_account(&ledger, "Everyday", "GBP");
         insert(&ledger, account, &[transaction(day(1), 1, "GBP", "a")]);
+        // The schema refuses an impossible date, so its checks are switched
+        // off to plant one, standing in for a row a future bug or an older
+        // build might leave behind.
         ledger
-            .write(|tx| Ok(tx.execute("UPDATE transactions SET posted = '2026-02-30'", [])?))
+            .write(|tx| {
+                Ok(tx.execute_batch(
+                    "PRAGMA ignore_check_constraints = ON;
+                     UPDATE transactions SET posted = '2026-02-30';
+                     PRAGMA ignore_check_constraints = OFF;",
+                )?)
+            })
             .unwrap();
 
         let result = ledger.list_transactions(None, None, 10);

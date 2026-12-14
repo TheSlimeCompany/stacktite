@@ -9,6 +9,13 @@
 //! that lost the race waits (up to the busy timeout), then sees the new version
 //! and skips the migration. A database that is already current is recognised
 //! without taking any lock.
+//!
+//! Migrations run with foreign keys off, so a migration can rebuild a table
+//! that others refer to (ADR-0004). Before each commit `PRAGMA
+//! foreign_key_check` must find no broken reference, or the migration rolls
+//! back; afterwards the connection's setting is put back. While a migration
+//! runs, foreign key actions such as `ON DELETE CASCADE` don't fire, so a
+//! migration that relies on one leaves orphans and is rolled back.
 
 use rusqlite::{Connection, TransactionBehavior};
 
@@ -56,6 +63,72 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         ON transactions (account_id, fingerprint);
     CREATE INDEX transactions_account_posted ON transactions (account_id, posted, id);
     CREATE INDEX transactions_posted ON transactions (posted, id);",
+    // 3: ids are never reused, and the date and name checks are tightened.
+    // AUTOINCREMENT makes SQLite remember the highest id each table has ever
+    // used (in `sqlite_sequence`), so a deleted row's id is never handed out
+    // again (ADR-0004). It can't be added to an existing table, so both
+    // tables are rebuilt, keeping every row and id. Each is created under a
+    // temporary name, filled, the old one dropped, and the new one renamed:
+    // renaming the old table aside instead would make SQLite rewrite
+    // `transactions`' foreign key to point at it. The runner runs migrations
+    // with foreign keys off and checks them before committing.
+    //
+    // Dates must be real calendar dates in canonical form, from 0001-01-01
+    // to 9999-12-31: `date(x)` gives NULL for an impossible date such as
+    // 2026-99-99 and moves one such as 2026-02-30 to 2026-03-02, and either
+    // way differs from `x`. `IS` is needed because a CHECK that evaluates to
+    // NULL passes. SQLite accepts year 0000, which the lower bound refuses.
+    // Names must be non-empty and must not start or end with a character
+    // Rust's `str::trim` removes (Unicode White_Space). A row that breaks
+    // these checks fails the migration; no row is dropped.
+    "CREATE TABLE accounts_new (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL CHECK (
+            name <> '' AND name = trim(name, char(
+                9, 10, 11, 12, 13, 32, 133, 160, 5760,
+                8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202,
+                8232, 8233, 8239, 8287, 12288
+            ))
+        ),
+        name_key TEXT NOT NULL UNIQUE,
+        kind TEXT NOT NULL CHECK (kind IN ('current', 'savings', 'credit_card', 'cash')),
+        currency TEXT NOT NULL CHECK (currency GLOB '[A-Z][A-Z][A-Z]'),
+        opening_balance_minor INTEGER,
+        opening_balance_on TEXT CHECK (
+            opening_balance_on IS NULL
+            OR (opening_balance_on IS date(opening_balance_on)
+                AND opening_balance_on >= '0001-01-01')
+        ),
+        CHECK ((opening_balance_minor IS NULL) = (opening_balance_on IS NULL))
+    ) STRICT;
+    INSERT INTO accounts_new
+        (id, name, name_key, kind, currency, opening_balance_minor, opening_balance_on)
+        SELECT id, name, name_key, kind, currency, opening_balance_minor, opening_balance_on
+        FROM accounts;
+    CREATE TABLE transactions_new (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id INTEGER NOT NULL REFERENCES accounts (id),
+        posted TEXT NOT NULL CHECK (
+            posted IS date(posted) AND posted >= '0001-01-01'
+        ),
+        amount_minor INTEGER NOT NULL,
+        payee TEXT NOT NULL,
+        memo TEXT,
+        fingerprint TEXT NOT NULL CHECK (fingerprint <> ''),
+        bank_transaction_id TEXT
+    ) STRICT;
+    INSERT INTO transactions_new
+        (id, account_id, posted, amount_minor, payee, memo, fingerprint, bank_transaction_id)
+        SELECT id, account_id, posted, amount_minor, payee, memo, fingerprint, bank_transaction_id
+        FROM transactions;
+    DROP TABLE transactions;
+    DROP TABLE accounts;
+    ALTER TABLE accounts_new RENAME TO accounts;
+    ALTER TABLE transactions_new RENAME TO transactions;
+    CREATE UNIQUE INDEX transactions_account_fingerprint
+        ON transactions (account_id, fingerprint);
+    CREATE INDEX transactions_account_posted ON transactions (account_id, posted, id);
+    CREATE INDEX transactions_posted ON transactions (posted, id);",
 ];
 
 pub(crate) fn user_version(conn: &Connection) -> Result<usize> {
@@ -73,6 +146,10 @@ pub(crate) fn user_version(conn: &Connection) -> Result<usize> {
 /// the write lock, so no migration runs twice. Refuses a database from a newer
 /// build with [`Error::SchemaTooNew`]. The connection's busy timeout should be set
 /// first, as it bounds the wait for another migrator.
+///
+/// Each migration runs with foreign keys off and must leave no broken
+/// reference, or it rolls back. The connection's `foreign_keys` setting is the
+/// same afterwards as before, whether migrating succeeded or failed.
 pub(crate) fn migrate(conn: &mut Connection, migrations: &[&str]) -> Result<()> {
     migrate_after_unlocked_read(conn, migrations, || {})
 }
@@ -101,6 +178,29 @@ fn migrate_after_unlocked_read(
         return Ok(());
     }
     after_unlocked_read();
+    // A migration may rebuild a table that others refer to, which needs foreign
+    // keys off, and the setting can't change inside a transaction. So they are
+    // off for every migration, checked before each commit, and put back as
+    // they were afterwards, on success and on error alike.
+    let foreign_keys_were_on: bool =
+        conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
+    if foreign_keys_were_on {
+        conn.pragma_update(None, "foreign_keys", false)?;
+    }
+    let result = apply_pending(conn, migrations);
+    if foreign_keys_were_on {
+        let restored = conn.pragma_update(None, "foreign_keys", true);
+        result?;
+        restored?;
+        return Ok(());
+    }
+    result
+}
+
+/// Applies every missing migration, each in its own IMMEDIATE transaction, and
+/// refuses to commit one that leaves a foreign key violation. The connection's
+/// foreign keys must already be off.
+fn apply_pending(conn: &mut Connection, migrations: &[&str]) -> Result<()> {
     loop {
         // IMMEDIATE takes the write lock before the version is read, so the
         // version cannot change under us, and the busy timeout covers the wait.
@@ -116,10 +216,30 @@ fn migrate_after_unlocked_read(
             return Ok(());
         };
         tx.execute_batch(sql)?;
+        refuse_foreign_key_violations(&tx)?;
         let version = i64::try_from(current + 1).expect("migration count fits in i64");
         tx.pragma_update(None, "user_version", version)?;
         tx.commit()?;
     }
+}
+
+/// Fails if any row refers to a row that does not exist, so the migration that
+/// caused it rolls back instead of committing a broken database.
+fn refuse_foreign_key_violations(conn: &Connection) -> Result<()> {
+    let mut check = conn.prepare("PRAGMA foreign_key_check")?;
+    let mut rows = check.query([])?;
+    if let Some(row) = rows.next()? {
+        let table: String = row.get(0)?;
+        let parent: String = row.get(2)?;
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY),
+            Some(format!(
+                "the migration left a row in {table} that refers to a missing row in {parent}"
+            )),
+        )
+        .into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -267,5 +387,452 @@ mod tests {
                 }
             });
         }
+    }
+
+    type AccountRow = (
+        i64,
+        String,
+        String,
+        String,
+        String,
+        Option<i64>,
+        Option<String>,
+    );
+    type TransactionRow = (
+        i64,
+        i64,
+        String,
+        i64,
+        String,
+        Option<String>,
+        String,
+        Option<String>,
+    );
+
+    fn current_ledger() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        migrate(&mut conn, MIGRATIONS).unwrap();
+        conn
+    }
+
+    fn foreign_keys_on(conn: &Connection) -> bool {
+        conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))
+            .unwrap()
+    }
+
+    fn insert_account(conn: &Connection, id: i64, name: &str) -> rusqlite::Result<usize> {
+        conn.execute(
+            "INSERT INTO accounts (id, name, name_key, kind, currency) \
+             VALUES (?1, ?2, ?2, 'cash', 'GBP')",
+            rusqlite::params![id, name],
+        )
+    }
+
+    fn insert_transaction(
+        conn: &Connection,
+        account_id: i64,
+        posted: &str,
+        fingerprint: &str,
+    ) -> rusqlite::Result<usize> {
+        conn.execute(
+            "INSERT INTO transactions (account_id, posted, amount_minor, payee, fingerprint) \
+             VALUES (?1, ?2, -100, 'shop', ?3)",
+            rusqlite::params![account_id, posted, fingerprint],
+        )
+    }
+
+    fn accounts(conn: &Connection) -> Vec<AccountRow> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, name_key, kind, currency, opening_balance_minor, \
+                 opening_balance_on FROM accounts ORDER BY id",
+            )
+            .unwrap();
+        stmt.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+            ))
+        })
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect()
+    }
+
+    fn transactions(conn: &Connection) -> Vec<TransactionRow> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, account_id, posted, amount_minor, payee, memo, fingerprint, \
+                 bank_transaction_id FROM transactions ORDER BY id",
+            )
+            .unwrap();
+        stmt.query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+            ))
+        })
+        .unwrap()
+        .map(|row| row.unwrap())
+        .collect()
+    }
+
+    /// A schema version 2 database with gaps in its ids.
+    fn version_two_ledger() -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", "ON").unwrap();
+        migrate(&mut conn, &MIGRATIONS[..2]).unwrap();
+        conn.execute_batch(
+            "INSERT INTO accounts VALUES
+                (2, 'Current', 'current', 'current', 'GBP', 12345, '2025-12-31'),
+                (5, 'Cash', 'cash', 'cash', 'GBP', NULL, NULL),
+                (9, 'Card', 'card', 'credit_card', 'EUR', -500, '0001-01-01');
+             INSERT INTO transactions VALUES
+                (3, 2, '2026-01-02', -450, 'Costa', 'flat white', 'fp-1', 'BANK-1'),
+                (4, 2, '2026-01-03', 1000, 'Pay', NULL, 'fp-2', NULL),
+                (11, 9, '9999-12-31', -1, 'Shop', NULL, 'fp-1', NULL);",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn an_account_id_is_not_reused_after_the_highest_account_is_deleted() {
+        let conn = current_ledger();
+        insert_account(&conn, 1, "a").unwrap();
+        conn.execute(
+            "INSERT INTO accounts (name, name_key, kind, currency) \
+             VALUES ('b', 'b', 'cash', 'GBP')",
+            [],
+        )
+        .unwrap();
+        let highest = conn.last_insert_rowid();
+        conn.execute("DELETE FROM accounts WHERE id = ?1", [highest])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO accounts (name, name_key, kind, currency) \
+             VALUES ('c', 'c', 'cash', 'GBP')",
+            [],
+        )
+        .unwrap();
+        assert!(conn.last_insert_rowid() > highest);
+    }
+
+    #[test]
+    fn a_transaction_id_is_not_reused_after_the_highest_transaction_is_deleted() {
+        let conn = current_ledger();
+        insert_account(&conn, 1, "a").unwrap();
+        insert_transaction(&conn, 1, "2026-01-01", "x").unwrap();
+        insert_transaction(&conn, 1, "2026-01-01", "y").unwrap();
+        let highest = conn.last_insert_rowid();
+        conn.execute("DELETE FROM transactions WHERE id = ?1", [highest])
+            .unwrap();
+        insert_transaction(&conn, 1, "2026-01-01", "z").unwrap();
+        assert!(conn.last_insert_rowid() > highest);
+    }
+
+    #[test]
+    fn migrating_a_version_two_database_keeps_every_row_and_id() {
+        let mut conn = version_two_ledger();
+        let accounts_before = accounts(&conn);
+        let transactions_before = transactions(&conn);
+        assert_eq!(accounts_before.len(), 3);
+        assert_eq!(transactions_before.len(), 3);
+
+        migrate(&mut conn, MIGRATIONS).unwrap();
+
+        assert_eq!(user_version(&conn).unwrap(), 3);
+        assert_eq!(accounts(&conn), accounts_before);
+        assert_eq!(transactions(&conn), transactions_before);
+        assert!(foreign_keys_on(&conn));
+
+        let indexes: Vec<(String, bool)> = conn
+            .prepare(
+                "SELECT name, \"unique\" FROM pragma_index_list('transactions') \
+                 WHERE origin = 'c' ORDER BY name",
+            )
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        assert_eq!(
+            indexes,
+            [
+                ("transactions_account_fingerprint".to_owned(), true),
+                ("transactions_account_posted".to_owned(), false),
+                ("transactions_posted".to_owned(), false),
+            ]
+        );
+
+        // The copied rows carry each table's highest id into its sequence, so
+        // deleting the highest rows doesn't free their ids, in either table.
+        conn.execute_batch(
+            "DELETE FROM transactions WHERE id = 11;
+             DELETE FROM accounts WHERE id = 9;",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO accounts (name, name_key, kind, currency) \
+             VALUES ('n', 'n', 'cash', 'GBP')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(conn.last_insert_rowid(), 10);
+        insert_transaction(&conn, 2, "2026-02-01", "new").unwrap();
+        assert_eq!(conn.last_insert_rowid(), 12);
+    }
+
+    #[test]
+    fn rebuilding_the_tables_leaves_the_foreign_key_pointing_at_accounts() {
+        let mut conn = version_two_ledger();
+        migrate(&mut conn, MIGRATIONS).unwrap();
+
+        let sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_schema WHERE name = 'transactions'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(sql.contains("REFERENCES accounts (id)"), "{sql}");
+        assert!(!sql.contains("accounts_"), "{sql}");
+
+        let parents: Vec<String> = conn
+            .prepare("SELECT \"table\" FROM pragma_foreign_key_list('transactions')")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        assert_eq!(parents, ["accounts"]);
+
+        // The key is enforced, not just recorded.
+        assert!(insert_transaction(&conn, 404, "2026-01-01", "orphan").is_err());
+        let leftovers: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_schema WHERE name LIKE '%\\_new' ESCAPE '\\' \
+                 OR name LIKE '%\\_old' ESCAPE '\\'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(leftovers, 0);
+    }
+
+    #[test]
+    fn migration_three_refuses_a_row_that_breaks_the_new_checks_and_changes_nothing() {
+        for (case, setup) in [
+            (
+                "impossible transaction date",
+                "UPDATE transactions SET posted = '2026-02-30' WHERE id = 4",
+            ),
+            (
+                "year zero opening balance date",
+                "UPDATE accounts SET opening_balance_on = '0000-01-01' WHERE id = 2",
+            ),
+            (
+                "name ending in a tab",
+                "UPDATE accounts SET name = 'Cash' || char(9) WHERE id = 5",
+            ),
+        ] {
+            let mut conn = version_two_ledger();
+            conn.execute_batch(setup).unwrap();
+            let accounts_before = accounts(&conn);
+            let transactions_before = transactions(&conn);
+
+            assert!(migrate(&mut conn, MIGRATIONS).is_err(), "{case}");
+
+            assert_eq!(user_version(&conn).unwrap(), 2, "{case}");
+            assert_eq!(accounts(&conn), accounts_before, "{case}");
+            assert_eq!(transactions(&conn), transactions_before, "{case}");
+            assert!(foreign_keys_on(&conn), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_migration_that_leaves_a_foreign_key_violation_is_rolled_back() {
+        let migrations = &[
+            "CREATE TABLE p (id INTEGER PRIMARY KEY);
+             CREATE TABLE c (id INTEGER PRIMARY KEY, p INTEGER REFERENCES p (id));",
+            "INSERT INTO c (id, p) VALUES (1, 99);",
+        ];
+        for were_on in [true, false] {
+            let mut conn = Connection::open_in_memory().unwrap();
+            conn.pragma_update(None, "foreign_keys", were_on).unwrap();
+
+            let err = migrate(&mut conn, migrations).unwrap_err();
+
+            assert!(matches!(err, Error::Sqlite(_)), "{err:?}");
+            assert_eq!(user_version(&conn).unwrap(), 1);
+            let rows: i64 = conn
+                .query_row("SELECT count(*) FROM c", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(rows, 0);
+            assert_eq!(foreign_keys_on(&conn), were_on);
+        }
+    }
+
+    #[test]
+    fn the_foreign_keys_setting_is_restored_after_a_successful_migration() {
+        for were_on in [true, false] {
+            let mut conn = Connection::open_in_memory().unwrap();
+            conn.pragma_update(None, "foreign_keys", were_on).unwrap();
+            migrate(&mut conn, SAMPLE).unwrap();
+            assert_eq!(foreign_keys_on(&conn), were_on);
+        }
+    }
+
+    #[test]
+    fn the_foreign_keys_setting_is_restored_after_a_migration_that_errors() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.pragma_update(None, "foreign_keys", true).unwrap();
+        let broken = &[SAMPLE[0], "CREATE TABLE b (; nonsense"];
+        assert!(migrate(&mut conn, broken).is_err());
+        assert!(foreign_keys_on(&conn));
+    }
+
+    #[test]
+    fn the_database_accepts_only_real_calendar_dates_in_range() {
+        use stacktite_core::Date;
+
+        let conn = current_ledger();
+        let min = Date::MIN.to_iso_string();
+        let max = Date::MAX.to_iso_string();
+        let good = [
+            "0001-01-01",
+            "9999-12-31",
+            "2024-02-29",
+            "2000-02-29",
+            min.as_str(),
+            max.as_str(),
+        ];
+        let bad = [
+            "2026-99-99",
+            "2026-02-30",
+            "0000-01-01",
+            "1900-02-29",
+            "2026-1-1",
+            "2026-01-01 00:00",
+            "01/01/2026",
+            "",
+        ];
+        insert_account(&conn, 1, "a").unwrap();
+        let mut next = 0;
+        for date in good {
+            next += 1;
+            insert_transaction(&conn, 1, date, &format!("g{next}"))
+                .unwrap_or_else(|e| panic!("posted {date}: {e}"));
+            insert_account(&conn, 100 + next, &format!("a{next}")).unwrap();
+            conn.execute(
+                "UPDATE accounts SET opening_balance_minor = 1, opening_balance_on = ?1 \
+                 WHERE id = ?2",
+                rusqlite::params![date, 100 + next],
+            )
+            .unwrap_or_else(|e| panic!("opening {date}: {e}"));
+        }
+        for date in bad {
+            next += 1;
+            assert!(
+                insert_transaction(&conn, 1, date, &format!("b{next}")).is_err(),
+                "posted {date:?}"
+            );
+            assert!(
+                conn.execute(
+                    "INSERT INTO accounts (name, name_key, kind, currency, \
+                     opening_balance_minor, opening_balance_on) \
+                     VALUES ('x', 'x', 'cash', 'GBP', 1, ?1)",
+                    [date],
+                )
+                .is_err(),
+                "opening {date:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_database_refuses_names_with_edge_whitespace_or_no_text() {
+        let conn = current_ledger();
+        for name in [
+            "",
+            "\t",
+            " ",
+            "\t\u{a0}\n",
+            "\tCash",
+            "Cash\t",
+            "\nCash",
+            "Cash\n",
+            "\u{a0}Cash",
+            "Cash\u{a0}",
+            "\u{3000}Cash",
+            "Cash\u{2028}",
+            "\u{85}Cash",
+        ] {
+            assert!(insert_account(&conn, 1, name).is_err(), "{name:?}");
+        }
+
+        // Every character Rust's `str::trim` removes, not only a sample, so
+        // the schema's list can't drift from Rust's.
+        for c in (0..=char::MAX as u32)
+            .filter_map(char::from_u32)
+            .filter(|c| c.is_whitespace())
+        {
+            for name in [format!("{c}"), format!("{c}Cash"), format!("Cash{c}")] {
+                assert!(insert_account(&conn, 1, &name).is_err(), "{name:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_database_accepts_names_with_inner_whitespace() {
+        let conn = current_ledger();
+        for (id, name) in [
+            "Everyday current",
+            "Two\tparts and  spaces",
+            "Caf\u{e9} \u{3000} fund",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            insert_account(&conn, id as i64 + 1, name).unwrap_or_else(|e| panic!("{name:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn the_database_accepts_every_name_an_account_can_be_built_with() {
+        use stacktite_core::{Account, AccountKind, Currency};
+
+        let conn = current_ledger();
+        let currency = Currency::new("GBP").unwrap();
+        for (id, raw) in ["\t Padded \u{a0}\n", "\u{85}x\u{2029}", "\u{feff}z"]
+            .into_iter()
+            .enumerate()
+        {
+            let account = Account::new(raw, AccountKind::Cash, currency, None).unwrap();
+            insert_account(&conn, id as i64 + 1, account.name())
+                .unwrap_or_else(|e| panic!("{raw:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn the_unique_fingerprint_index_survives_the_rebuild() {
+        let mut conn = version_two_ledger();
+        migrate(&mut conn, MIGRATIONS).unwrap();
+
+        assert!(insert_transaction(&conn, 2, "2026-03-01", "fp-1").is_err());
+        // The same fingerprint in another account is fine.
+        insert_transaction(&conn, 5, "2026-03-01", "fp-1").unwrap();
     }
 }
