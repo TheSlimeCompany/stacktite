@@ -15,6 +15,14 @@ use crate::{Error, Ledger, Result, Revision};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct AccountId(pub(crate) i64);
 
+/// Prints the bare number, so error messages read "account 42", not
+/// "AccountId(42)".
+impl std::fmt::Display for AccountId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// An account as the ledger stores it: its id and its details.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredAccount {
