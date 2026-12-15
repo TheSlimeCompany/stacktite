@@ -69,6 +69,12 @@ The crate boundaries are deliberate. Don't cross them to save a few lines.
 - When the Paper MCP tools are available, take exact sizes, colours and spacing from the design with them (tokens, `get_computed_styles`, `get_jsx`), not from screenshots.
 - Views get small view models from the ledger. Don't hold rows or connections in views.
 
+## GPUI documentation
+
+- Check the API before writing or changing GPUI code. Don't guess it from memory or from other projects.
+- Use the docs for the exact version pinned here first. `cargo doc -p gpui` builds them into `target/doc/gpui/`, and the source they come from is in `~/.cargo/registry/src/*/gpui-0.3.0/`, where you can search it directly. They always match the code you compile against.
+- Use <https://gpui.rs/docs/> for guides and concepts that the API docs don't explain. It may describe a different release, so when it disagrees with the pinned crate, the crate wins.
+
 ## Privacy and data
 
 - Never commit real financial data. Test fixtures and examples use synthetic accounts, payees and amounts.
