@@ -1,5 +1,5 @@
 //! The sidebar, drawn to the "Nav · four items" board in Paper: the wordmark,
-//! the four places with their shortcuts, and the foot.
+//! the four places and the foot.
 //!
 //! Each place is an item. The current place has the surface-hover fill and a
 //! top highlight, with its label in medium ink: "you are here", not the accent
@@ -20,6 +20,9 @@
 //! The board's window controls draw only on macOS, in a title bar merged into
 //! the window. The app keeps the system title bar on every platform for now,
 //! so the sidebar draws none.
+//!
+//! The items don't print their ⌘1–⌘4 shortcuts: the labels cluttered the nav,
+//! so the shortcuts are left to be discovered. They work all the same.
 //!
 //! This module draws the sidebar and moves focus within it. Which place is
 //! open belongs to the shell: a click or ↵ dispatches the same action as the
@@ -172,7 +175,7 @@ fn wordmark() -> impl IntoElement {
         )
 }
 
-/// One place in the nav: icon, label and shortcut, 32px tall.
+/// One place in the nav: icon and label, 32px tall.
 fn item(place: Place, current: bool, tab_stop: bool, focus: &FocusHandle) -> impl IntoElement {
     let group = SharedString::from(format!("nav-item-{}", place.digit()));
     let icon_colour = if current {
@@ -229,16 +232,6 @@ fn item(place: Place, current: bool, tab_stop: bool, focus: &FocusHandle) -> imp
                 .text_color(label_colour)
                 .group_hover(group, |style| style.text_color(theme::COLOR_INK))
                 .child(place.title()),
-        )
-        .child(
-            div()
-                .flex_none()
-                .min_w(theme::SPACING_6)
-                .text_right()
-                .text_size(theme::TEXT_META)
-                .line_height(theme::LEADING_LABEL)
-                .text_color(theme::COLOR_FAINT)
-                .child(place.shortcut_label()),
         )
 }
 
