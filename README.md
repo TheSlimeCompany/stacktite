@@ -1,19 +1,27 @@
 # Stacktite
 
-A local-first personal finance desktop app. You import your bank's export files, and Stacktite keeps your accounts and transactions in a single SQLite file on your machine. An MCP server lets AI clients (Claude Code, Claude Desktop, Codex, Pi) read the same data, so their answers match what the app shows.
+A lifelong record of your financial life, kept in one SQLite file you own. You import the export files your bank already gives you, and a native desktop app shows your accounts and transactions. An MCP server lets AI clients (Claude Code, Claude Desktop, Codex, Pi) read the same data, so you can check every answer they give against your own records. [VISION.md](VISION.md) says where it is going and why.
 
-> **Status:** early development. The app opens an empty window, and `stacktite mcp` is not implemented yet.
+> **Status:** early development. The app opens an empty window, there are no bank file parsers yet, and `stacktite mcp` is not implemented.
 
 ## Building and running
 
 You need a recent stable Rust toolchain (the workspace uses edition 2024).
 
 ```sh
-cargo run              # open the desktop app
+cargo run              # open the desktop app on your real database
 cargo run -- mcp       # run the MCP server over stdio (not implemented yet)
 cargo run -- help      # show usage
-cargo test             # run the tests
+cargo test --workspace # run every crate's tests
 ```
+
+`cargo run` opens your real `stacktite.db` (see [Where your data lives](#where-your-data-lives)). To try a build you are working on without touching it, point Linux at a throwaway data directory:
+
+```sh
+XDG_DATA_HOME="$(mktemp -d)" cargo run
+```
+
+On macOS and Windows the data directory can't be overridden yet, so a development build there always opens the real file.
 
 ### Linux
 
@@ -47,10 +55,17 @@ The database runs in WAL mode, so the desktop app and several MCP server process
 | Crate | Path | Role |
 | --- | --- | --- |
 | `stacktite` | `src/` | The binary: opens the app, or runs the MCP server with `stacktite mcp` |
-| `stacktite-core` | `crates/core` | Domain types (money, accounts, transactions, categories, rules). No I/O. |
-| `stacktite-import` | `crates/import` | Turns bank exports (CSV, OFX, QFX) into normalised statements. Never touches the database. |
-| `stacktite-ledger` | `crates/ledger` | The SQLite schema, migrations, use cases and reports. The only data API. |
+| `stacktite-core` | `crates/core` | Domain types: money, dates, accounts, transactions and statements. No I/O. |
+| `stacktite-import` | `crates/import` | Builds normalised statements with a dedupe fingerprint per transaction. Its bank file parsers (CSV first, then OFX and QFX) are still to come. Never touches the database. |
+| `stacktite-ledger` | `crates/ledger` | The SQLite schema, migrations and use cases. The only data API. |
 | `stacktite-ui` | `crates/ui` | The GPUI desktop app |
-| `stacktite-mcp` | `crates/mcp` | The MCP server, with its privacy policy and audit log |
+| `stacktite-mcp` | `crates/mcp` | The MCP server, which will also own the privacy policy and the audit log of tool calls. Empty so far. |
 
 The frontends (`ui`, `mcp` and the binary) never run SQL. They call use-case methods on `stacktite_ledger::Ledger`, so the schema can change behind one interface and every frontend reports the same numbers.
+
+## Further reading
+
+- [VISION.md](VISION.md): what Stacktite is for, its principles and milestones.
+- [GLOSSARY.md](GLOSSARY.md): what the domain terms mean.
+- [docs/adr/](docs/adr/): the architecture decisions and why they were made.
+- [AGENTS.md](AGENTS.md): rules for coding agents working in this repository, which are a useful checklist for human contributors too.
