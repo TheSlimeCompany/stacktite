@@ -4,9 +4,12 @@
 //! This crate does no I/O beyond the bytes it is handed, and never touches the
 //! database. `stacktite-ledger` decides what gets stored.
 
+pub mod csv;
 mod fingerprint;
+mod text;
 
 pub use fingerprint::fingerprints;
+pub use text::{DecodeError, TextEncoding};
 
 use stacktite_core::{Statement, StatementAccount, StatementError, StatementLine};
 

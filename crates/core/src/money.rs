@@ -93,7 +93,7 @@ pub enum MoneyError {
 }
 
 /// Why a decimal string could not become [`Money`].
-#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ParseAmountError {
     #[error("{0:?} is not a plain decimal amount such as -1234.56")]
     Malformed(String),

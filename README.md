@@ -56,7 +56,7 @@ The database runs in WAL mode, so the desktop app and several MCP server process
 | --- | --- | --- |
 | `stacktite` | `src/` | The binary: opens the app, or runs the MCP server with `stacktite mcp` |
 | `stacktite-core` | `crates/core` | Domain types: money, dates, accounts, transactions and statements. No I/O. |
-| `stacktite-import` | `crates/import` | Builds normalised statements with a dedupe fingerprint per transaction. Its bank file parsers (CSV first, then OFX and QFX) are still to come. Never touches the database. |
+| `stacktite-import` | `crates/import` | Builds normalised statements with a dedupe fingerprint per transaction. Reads CSV exports with a column mapping; OFX and QFX are still to come. Never touches the database. |
 | `stacktite-ledger` | `crates/ledger` | The SQLite schema, migrations and use cases. The only data API. |
 | `stacktite-ui` | `crates/ui` | The GPUI desktop app |
 | `stacktite-mcp` | `crates/mcp` | The MCP server, which will also own the privacy policy and the audit log of tool calls. Empty so far. |

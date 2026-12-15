@@ -1,0 +1,10 @@
+Kontoauszug;Girokonto
+Kontonummer;DE00 0000 0000 0000 0000 00
+
+Buchungstag;Empfänger;Verwendungszweck;Soll;Haben
+03.12.2026;Bäckerei Müller;Brötchen;3,20;
+02.12.2026;Café Zentral;"Kaffee; Kuchen";12,50;
+01.12.2026;Arbeitgeber GmbH;Gehalt Dezember;;3.150,00
+30.11.2026;Hausverwaltung;"Miete
+Dezember";1.200,00;
+;;Summe;1.215,70;3.150,00
