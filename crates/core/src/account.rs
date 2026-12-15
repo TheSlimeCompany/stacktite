@@ -77,8 +77,19 @@ pub struct OpeningBalance {
 /// Why an [`Account`] could not be built.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum AccountError {
+    /// The name is empty or holds only whitespace, control characters and
+    /// invisible characters, so there is nothing to see.
     #[error("an account needs a name")]
     EmptyName,
+    /// The name holds a character that has no place in a name: a control
+    /// character, a line break or an invisible character (see
+    /// [`Account::new`]). The character is given so the message can say
+    /// which one, since an invisible one can't be seen.
+    #[error(
+        "an account name can't contain U+{:04X}, a control, line break or invisible character",
+        u32::from(*.0)
+    )]
+    HiddenCharacter(char),
     #[error("the opening balance is in {balance}, but the account is in {account}")]
     OpeningBalanceCurrency {
         account: Currency,
@@ -90,8 +101,8 @@ pub enum AccountError {
 /// balance.
 ///
 /// Construction checks them, so every `Account` has a non-blank name with no
-/// surrounding whitespace, and an opening balance (if any) in the account's
-/// own currency. An account holds one currency; it never mixes amounts in
+/// surrounding whitespace and no hidden characters (see [`Account::new`]),
+/// and an opening balance (if any) in the account's own currency. An account holds one currency; it never mixes amounts in
 /// different currencies.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Account {
@@ -102,10 +113,27 @@ pub struct Account {
 }
 
 impl Account {
-    /// Builds an account. Whitespace around `name` is trimmed.
+    /// Builds an account. Whitespace around `name` is trimmed; nothing else
+    /// about the name is changed.
     ///
-    /// Fails if the name is blank, or if the opening balance is in a
-    /// currency other than `currency`.
+    /// Fails with [`AccountError::EmptyName`] if the name holds nothing but
+    /// whitespace and hidden characters, and with
+    /// [`AccountError::HiddenCharacter`] if it holds a hidden character
+    /// anywhere else. Hidden characters are control characters (Unicode
+    /// category Cc, such as NUL, or a tab or line feed inside the name), the
+    /// line and paragraph separators (U+2028, U+2029), and the invisible
+    /// characters U+00AD soft hyphen, U+200B zero-width space, U+2060 word
+    /// joiner and U+FEFF byte-order mark. They are refused rather than
+    /// removed, so the stored name is what the user typed, and two names
+    /// that look the same can't differ by one.
+    ///
+    /// Other format characters are allowed, because some writing relies on
+    /// them: the zero-width joiner and non-joiner (U+200D, U+200C) join
+    /// emoji and shape Persian and Indic text, and the bidirectional marks
+    /// order mixed Arabic, Hebrew and Latin text.
+    ///
+    /// Also fails if the opening balance is in a currency other than
+    /// `currency`.
     pub fn new(
         name: &str,
         kind: AccountKind,
@@ -113,8 +141,11 @@ impl Account {
         opening_balance: Option<OpeningBalance>,
     ) -> Result<Self, AccountError> {
         let name = name.trim();
-        if name.is_empty() {
+        if name.chars().all(|c| c.is_whitespace() || is_hidden(c)) {
             return Err(AccountError::EmptyName);
+        }
+        if let Some(hidden) = name.chars().find(|&c| is_hidden(c)) {
+            return Err(AccountError::HiddenCharacter(hidden));
         }
         if let Some(balance) = opening_balance
             && balance.amount.currency() != currency
@@ -152,6 +183,20 @@ impl Account {
     }
 }
 
+/// Whether `c` is refused in an account name (see [`Account::new`]).
+///
+/// The import fingerprint has a similar list of invisible characters, but
+/// the two are kept apart on purpose: the fingerprint's list is fixed by
+/// ADR-0003 and removes characters, while names refuse them and also refuse
+/// U+2060 and line breaks.
+fn is_hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{ad}' | '\u{200b}' | '\u{2028}' | '\u{2029}' | '\u{2060}' | '\u{feff}'
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,12 +231,85 @@ mod tests {
 
     #[test]
     fn refuses_a_blank_name() {
-        for name in ["", "   ", "\t\n"] {
+        for name in [
+            "",
+            "   ",
+            "\t\n",
+            "\u{200b}",
+            "\u{feff}",
+            "\u{2060}",
+            " \u{200b}\u{feff}\u{2060}\u{ad} ",
+            "\0",
+            "\u{a0}\u{3000}\u{2028}",
+        ] {
             assert_eq!(
                 Account::new(name, AccountKind::Cash, gbp(), None),
                 Err(AccountError::EmptyName),
                 "{name:?}"
             );
+        }
+    }
+
+    #[test]
+    fn refuses_a_name_holding_a_control_character() {
+        for (name, hidden) in [
+            ("Every\nday", '\n'),
+            ("Every\0day", '\0'),
+            ("Every\tday", '\t'),
+            ("Every\rday", '\r'),
+            ("Wallet\0", '\0'),
+            ("\u{7f}Wallet", '\u{7f}'),
+            ("Every\u{85}day", '\u{85}'),
+            ("Every\u{2028}day", '\u{2028}'),
+            ("Every\u{2029}day", '\u{2029}'),
+        ] {
+            assert_eq!(
+                Account::new(name, AccountKind::Cash, gbp(), None),
+                Err(AccountError::HiddenCharacter(hidden)),
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_a_name_holding_an_invisible_character() {
+        for (name, hidden) in [
+            ("Every\u{200b}day", '\u{200b}'),
+            ("\u{feff}Everyday", '\u{feff}'),
+            ("Everyday\u{2060}", '\u{2060}'),
+            ("Every\u{ad}day", '\u{ad}'),
+        ] {
+            assert_eq!(
+                Account::new(name, AccountKind::Cash, gbp(), None),
+                Err(AccountError::HiddenCharacter(hidden)),
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_hidden_character_error_names_the_character() {
+        assert_eq!(
+            AccountError::HiddenCharacter('\u{200b}').to_string(),
+            "an account name can't contain U+200B, a control, line break or invisible character"
+        );
+        assert_eq!(
+            AccountError::HiddenCharacter('\0').to_string(),
+            "an account name can't contain U+0000, a control, line break or invisible character"
+        );
+    }
+
+    #[test]
+    fn keeps_joiners_and_spaces_inside_a_name() {
+        for name in [
+            "Family \u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+            "\u{645}\u{6cc}\u{200c}\u{62e}\u{648}\u{627}\u{647}\u{645}",
+            "My\u{a0}Account",
+            "Two  spaces",
+            "Caf\u{65}\u{301}",
+        ] {
+            let account = Account::new(name, AccountKind::Cash, gbp(), None).unwrap();
+            assert_eq!(account.name(), name);
         }
     }
 

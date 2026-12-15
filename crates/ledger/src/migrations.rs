@@ -24,9 +24,11 @@ use crate::{Error, Result};
 /// The schema, one migration per entry. Migration `n` brings the database to
 /// `user_version = n + 1`.
 pub(crate) const MIGRATIONS: &[&str] = &[
-    // 1: accounts. `name_key` is the name lowercased by Rust's
-    // `str::to_lowercase`, which makes names unique ignoring case beyond the
-    // ASCII that SQLite's NOCASE folds. Kind codes are `AccountKind::code`.
+    // 1: accounts. `name_key` is the text that must be unique among names,
+    // built in Rust because SQLite can't fold case beyond ASCII. The rule is
+    // `accounts::name_key`'s (normalised, case-folded, whitespace collapsed);
+    // this table was first written with `str::to_lowercase` as the key, and
+    // development rows from then keep it. Kind codes are `AccountKind::code`.
     // An opening balance is in the account's own currency, in minor units,
     // on a `YYYY-MM-DD` date; it has both parts or neither.
     "CREATE TABLE accounts (
@@ -816,9 +818,13 @@ mod tests {
 
         let conn = current_ledger();
         let currency = Currency::new("GBP").unwrap();
-        for (id, raw) in ["\t Padded \u{a0}\n", "\u{85}x\u{2029}", "\u{feff}z"]
-            .into_iter()
-            .enumerate()
+        for (id, raw) in [
+            "\t Padded \u{a0}\n",
+            "\u{85}x\u{2029}",
+            "\u{3000}Caf\u{e9}\u{a0} Fund\u{2028}",
+        ]
+        .into_iter()
+        .enumerate()
         {
             let account = Account::new(raw, AccountKind::Cash, currency, None).unwrap();
             insert_account(&conn, id as i64 + 1, account.name())

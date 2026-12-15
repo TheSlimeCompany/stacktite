@@ -42,8 +42,9 @@ pub enum Error {
     SchemaTooNew { found: usize, supported: usize },
     #[error("SQLite could not switch to WAL mode (journal mode is {0:?})")]
     NotWal(String),
-    /// Account names are unique ignoring case. `existing` is the stored
-    /// account's name as it was typed.
+    /// Account names are unique ignoring case, accent encoding, compatibility
+    /// forms and whitespace (see `Ledger::create_account`). `existing` is the
+    /// stored account's name as it was typed.
     #[error("an account named {existing:?} already exists, so {name:?} can't be used")]
     DuplicateAccountName { name: String, existing: String },
     /// No account has this id.
