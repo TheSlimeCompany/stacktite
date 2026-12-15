@@ -7,6 +7,7 @@
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use stacktite_core::{Account, AccountKind, Currency, Date, Money, OpeningBalance};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::{Error, Ledger, Result, Revision};
 
@@ -33,9 +34,11 @@ pub struct StoredAccount {
 impl Ledger {
     /// Stores a new account and returns its id.
     ///
-    /// Account names are unique ignoring case, so this fails with
-    /// [`Error::DuplicateAccountName`] if any stored account's name differs
-    /// from this one only in case.
+    /// Account names are unique, ignoring case, accents written in composed or
+    /// decomposed form, compatibility forms such as ligatures, and the kind
+    /// and amount of whitespace between words. This fails with
+    /// [`Error::DuplicateAccountName`] if a stored account's name is the same
+    /// as this one in that sense; `name_key` says exactly what counts.
     pub fn create_account(&self, account: &Account) -> Result<AccountId> {
         let key = name_key(account.name());
         let opening = account.opening_balance();
@@ -87,10 +90,57 @@ impl Ledger {
     }
 }
 
-/// The text that must be unique among account names: the name lowercased.
-/// Stored in `name_key`, so changing it would need a migration.
+/// The text that must be unique among account names. Two names are the
+/// same name when their keys are equal. Stored in `name_key`.
+///
+/// The key is built in four steps:
+///
+/// 1. NFKC normalisation. This makes a composed accent (`é`, U+00E9) and a
+///    decomposed one (`e` then U+0301) the same, and also folds
+///    compatibility forms: the ligature `ﬁ` becomes `fi`, full-width `Ａ`
+///    becomes `A`, and a no-break space becomes a space. NFKC rather than
+///    NFC because the key only has to decide whether two names would be
+///    mistaken for each other, and these would be. The stored name keeps
+///    what the user typed.
+/// 2. Lowercasing, uppercasing, then lowercasing again, with Unicode's
+///    default case mappings. Lowercasing alone leaves `ß` and `SS` apart;
+///    the round trip through uppercase turns `ß` into `ss`, and makes final
+///    and medial sigma (`ς`, `σ`) and dotless `ı` and `i` the same. The
+///    first lowercasing is for capital sharp s (`ẞ`), which uppercases to
+///    itself.
+/// 3. NFKC again, because a case mapping can leave text unnormalised.
+/// 4. Each run of whitespace is collapsed to one space. `Account` has
+///    already trimmed the ends.
+///
+/// `Account::new` refuses control and invisible characters, so the key
+/// never has to drop them.
+///
+/// Still told apart:
+///
+/// - Turkish dotted capital `İ` and plain `I`: `İ` lowercases to `i` plus a
+///   combining dot, so `İzmir` and `Izmir` differ. Being right for Turkish
+///   and for every other language at once needs to know the language, which
+///   the ledger doesn't.
+/// - Names that differ by a zero-width joiner or non-joiner, a variation
+///   selector or a bidirectional mark, which `Account` allows.
+/// - Letters that only look alike, such as Latin `a` and Cyrillic `а`.
+/// - Accented and unaccented letters: `Café` and `Cafe` are two names.
+///
+/// The key depends on the Unicode tables of the Rust toolchain and of the
+/// `unicode-normalization` crate, so it lives only here: every process
+/// built from one commit agrees on it. Rows stored by an earlier build keep
+/// the key that build gave them; no migration re-keys them.
 fn name_key(name: &str) -> String {
-    name.to_lowercase()
+    name.nfkc()
+        .collect::<String>()
+        .to_lowercase()
+        .to_uppercase()
+        .to_lowercase()
+        .nfkc()
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The stored name of the account whose key is `key`, if there is one.
@@ -359,6 +409,149 @@ mod tests {
             .create_account(&account("ÉPARGNE", AccountKind::Savings, "EUR"))
             .unwrap_err();
         assert!(matches!(err, Error::DuplicateAccountName { .. }), "{err:?}");
+    }
+
+    /// Asserts that `second` is refused as a duplicate of `first`, in
+    /// either order.
+    fn assert_same_name(first: &str, second: &str) {
+        for (stored, new) in [(first, second), (second, first)] {
+            let ledger = Ledger::open_in_memory().unwrap();
+            ledger
+                .create_account(&account(stored, AccountKind::Current, "GBP"))
+                .unwrap();
+            let err = ledger
+                .create_account(&account(new, AccountKind::Current, "GBP"))
+                .unwrap_err();
+            assert!(
+                matches!(
+                    &err,
+                    Error::DuplicateAccountName { name, existing }
+                        if name == new && existing == stored
+                ),
+                "{stored:?} then {new:?}: {err:?}"
+            );
+            assert_eq!(listed(&ledger).len(), 1);
+        }
+    }
+
+    /// Asserts that `first` and `second` can both be stored.
+    fn assert_different_names(first: &str, second: &str) {
+        let ledger = Ledger::open_in_memory().unwrap();
+        for name in [first, second] {
+            ledger
+                .create_account(&account(name, AccountKind::Current, "GBP"))
+                .unwrap_or_else(|e| panic!("{first:?} and {second:?}: {e}"));
+        }
+    }
+
+    #[test]
+    fn sharp_s_and_double_s_are_the_same_name() {
+        assert_same_name("Straße", "STRASSE");
+        assert_same_name("Straße", "strasse");
+        assert_same_name("STRAẞE", "strasse");
+    }
+
+    #[test]
+    fn a_ligature_and_its_letters_are_the_same_name() {
+        assert_same_name("\u{fb01}nance", "FINANCE");
+        assert_same_name("O\u{fb00}shore", "offshore");
+    }
+
+    #[test]
+    fn full_width_letters_are_the_same_name_as_ordinary_ones() {
+        assert_same_name("\u{ff21}\u{ff22}\u{ff23}", "abc");
+    }
+
+    #[test]
+    fn composed_and_decomposed_accents_are_the_same_name() {
+        assert_same_name("Caf\u{e9}", "Cafe\u{301}");
+        assert_same_name("CAF\u{c9}", "cafe\u{301}");
+        assert_same_name("\u{c5}ngstr\u{f6}m", "A\u{30a}ngstro\u{308}m");
+    }
+
+    #[test]
+    fn the_kind_and_amount_of_whitespace_does_not_matter() {
+        assert_same_name("My Account", "My\u{a0}Account");
+        assert_same_name("My Account", "My   Account");
+        assert_same_name("My Account", "My \u{3000} Account");
+        assert_same_name("My Account", "My\u{2003}Account");
+        // Whitespace still separates words.
+        assert_different_names("My Account", "MyAccount");
+    }
+
+    #[test]
+    fn final_and_medial_sigma_are_the_same_name() {
+        assert_same_name("\u{3a3}\u{391}\u{3a3}", "\u{3c3}\u{3b1}\u{3c2}");
+        assert_same_name("\u{3c3}\u{3b1}\u{3c3}", "\u{3c3}\u{3b1}\u{3c2}");
+    }
+
+    #[test]
+    fn turkish_names_match_when_cased_the_same_way() {
+        assert_same_name("\u{130}\u{15f} Bankas\u{131}", "\u{130}\u{15e} BANKASI");
+        // Dotless and dotted small i are the same name...
+        assert_same_name("Bankas\u{131}", "Bankasi");
+    }
+
+    #[test]
+    fn dotted_capital_i_is_still_told_apart_from_plain_i() {
+        // A known limit: see `name_key`.
+        assert_different_names("\u{130}zmir", "Izmir");
+    }
+
+    #[test]
+    fn names_that_differ_by_a_zero_width_character_cannot_both_exist() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        ledger
+            .create_account(&account("Everyday", AccountKind::Current, "GBP"))
+            .unwrap();
+        for name in ["Every\u{200b}day", "\u{feff}Everyday", "Every\u{2060}day"] {
+            assert!(
+                Account::new(name, AccountKind::Current, currency("GBP"), None).is_err(),
+                "{name:?}"
+            );
+        }
+        assert_eq!(listed(&ledger).len(), 1);
+    }
+
+    #[test]
+    fn accented_and_unaccented_letters_are_different_names() {
+        assert_different_names("Caf\u{e9}", "Cafe");
+    }
+
+    #[test]
+    fn the_stored_name_keeps_what_the_user_typed() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        for name in [
+            "\u{fb01}nance",
+            "Cafe\u{301}",
+            "My\u{a0}  Account",
+            "Straße",
+        ] {
+            ledger
+                .create_account(&account(name, AccountKind::Current, "GBP"))
+                .unwrap();
+        }
+        let mut names: Vec<String> = listed(&ledger)
+            .iter()
+            .map(|account| account.name().to_owned())
+            .collect();
+        names.sort();
+        let mut expected = [
+            "\u{fb01}nance",
+            "Cafe\u{301}",
+            "My\u{a0}  Account",
+            "Straße",
+        ];
+        expected.sort();
+        assert_eq!(names, expected);
+    }
+
+    #[test]
+    fn name_keys_are_normalised_case_folded_and_collapsed() {
+        assert_eq!(name_key("Stra\u{df}e"), "strasse");
+        assert_eq!(name_key("Cafe\u{301}  Fund"), "caf\u{e9} fund");
+        assert_eq!(name_key("\u{fb01}nance\u{a0}Pot"), "finance pot");
+        assert_eq!(name_key("\u{130}zmir"), "i\u{307}zmir");
     }
 
     #[test]

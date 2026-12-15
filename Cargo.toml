@@ -21,6 +21,8 @@ gpui_platform = { version = "=0.3.0", features = ["wayland"] }
 rusqlite = { version = "0.40", features = ["bundled"] }
 tempfile = "3"
 thiserror = "2"
+# NFKC for account name keys, so composed and decomposed accents match.
+unicode-normalization = "0.1"
 # Grapheme and word boundaries for the text input.
 unicode-segmentation = "1"
 
