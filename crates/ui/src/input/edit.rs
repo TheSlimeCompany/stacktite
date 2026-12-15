@@ -352,9 +352,30 @@ pub fn scroll_to_show(
     scroll.clamp(0.0, max_scroll)
 }
 
+/// How far right to move a line of right-aligned text, `content_width` wide,
+/// so that it and the caret (`caret_width` after it) end at the right edge of
+/// a box `visible_width` wide. Text too wide to fit isn't moved: it scrolls
+/// instead, as left-aligned text does.
+pub fn right_align_offset(content_width: f32, caret_width: f32, visible_width: f32) -> f32 {
+    (visible_width - content_width - caret_width).max(0.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn right_aligned_text_ends_against_the_caret_at_the_right_edge() {
+        assert_eq!(right_align_offset(40.0, 1.0, 100.0), 59.0);
+        // An empty field puts its caret at the right edge.
+        assert_eq!(right_align_offset(0.0, 1.0, 100.0), 99.0);
+    }
+
+    #[test]
+    fn right_aligned_text_too_wide_to_fit_is_not_moved() {
+        assert_eq!(right_align_offset(99.0, 1.0, 100.0), 0.0);
+        assert_eq!(right_align_offset(250.0, 1.0, 100.0), 0.0);
+    }
 
     /// A state holding `text` with `selection` selected, caret at its end.
     fn state(text: &str, selection: Range<usize>) -> EditState {

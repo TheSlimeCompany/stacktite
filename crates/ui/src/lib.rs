@@ -7,21 +7,25 @@
 //! on the background executor and comes back as small view models. Every colour,
 //! size, space and font comes from [`theme`], which mirrors the Paper tokens.
 
+pub mod button;
 pub mod empty_state;
 pub mod icon;
 pub mod input;
+pub mod money;
 pub mod places;
+pub mod segmented;
 pub mod sidebar;
 pub mod theme;
 
 use gpui::{
-    App, Bounds, Context, FocusHandle, KeyBinding, Window, WindowBounds, WindowOptions, actions,
-    div, prelude::*, px, size,
+    AnyElement, App, Bounds, Context, Entity, FocusHandle, KeyBinding, Subscription, Window,
+    WindowBounds, WindowOptions, actions, div, prelude::*, px, size,
 };
 use stacktite_ledger::Ledger;
 
 use empty_state::EmptyState;
 use icon::Icon;
+use places::accounts::AccountsView;
 use places::{OpenAccounts, OpenHome, OpenLedger, OpenTrends, Place};
 use sidebar::Sidebar;
 
@@ -44,7 +48,10 @@ pub fn run(ledger: Ledger) {
         }
         bind_keys(cx);
         input::bind_keys(cx);
+        button::bind_keys(cx);
+        segmented::bind_keys(cx);
         places::bind_keys(cx);
+        places::accounts::bind_keys(cx);
         sidebar::bind_keys(cx);
         let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
         cx.open_window(
@@ -70,24 +77,34 @@ fn bind_keys(cx: &mut App) {
 /// The root view: the sidebar beside the open place. It sets the theme's
 /// ground, ink, face and tabular figures, which every child inherits.
 struct Shell {
-    _ledger: Ledger,
+    /// The Accounts place. It lives as long as the shell, so it keeps its
+    /// data and any half-filled form while another place is open.
+    accounts: Entity<AccountsView>,
     /// Holds focus when nothing inside has it, so the shortcuts and Tab
     /// still reach the shell.
     focus: FocusHandle,
     /// One per sidebar item, in [`Place::ALL`] order.
     nav_focus: [FocusHandle; 4],
     current: Place,
+    /// Takes focus back when the focused element leaves the window, such as
+    /// a field in a place that has just closed. Without it keys would start
+    /// from no element, and the shortcuts and Tab would stop working.
+    _refocus: Subscription,
 }
 
 impl Shell {
     fn new(ledger: Ledger, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
+        let refocus = cx.on_focus_lost(window, |shell: &mut Shell, window, cx| {
+            window.focus(&shell.focus, cx)
+        });
         Shell {
-            _ledger: ledger,
+            accounts: cx.new(|cx| AccountsView::new(ledger, cx)),
             focus,
             nav_focus: std::array::from_fn(|_| cx.focus_handle()),
             current: Place::FIRST,
+            _refocus: refocus,
         }
     }
 
@@ -141,12 +158,12 @@ impl Render for Shell {
             .text_size(theme::TEXT_BODY)
             .line_height(theme::LEADING_BODY)
             .child(Sidebar::new(self.current, self.nav_focus.clone()))
-            .child(main(self.current))
+            .child(main(self.current, content(self.current, &self.accounts)))
     }
 }
 
 /// The open place: its title area, then its content.
-fn main(place: Place) -> impl IntoElement {
+fn main(place: Place, content: AnyElement) -> impl IntoElement {
     div()
         .flex_1()
         .min_w_0()
@@ -166,13 +183,22 @@ fn main(place: Place) -> impl IntoElement {
                 .font_weight(theme::FONT_WEIGHT_MEDIUM)
                 .child(place.title()),
         )
-        .child(content(place))
+        .child(content)
 }
 
-/// What a place shows below its title. Home and Trends show the empty state
-/// until their reports exist; the Ledger and Accounts are filled by their own
-/// work, so they show nothing yet.
-fn content(place: Place) -> impl IntoElement {
+/// What a place shows below its title. Accounts is its own view. Home and
+/// Trends show the empty state until their reports exist; the Ledger is
+/// filled by its own work, so it shows nothing yet.
+fn content(place: Place, accounts: &Entity<AccountsView>) -> AnyElement {
+    if place == Place::Accounts {
+        return div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(accounts.clone())
+            .into_any_element();
+    }
     let empty = match place {
         Place::Home => Some(EmptyState::new(
             Icon::Import,
@@ -198,4 +224,5 @@ fn content(place: Place) -> impl IntoElement {
         .justify_center()
         .pb(theme::SPACING_TITLE_AREA)
         .children(empty)
+        .into_any_element()
 }

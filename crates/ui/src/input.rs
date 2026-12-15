@@ -37,7 +37,7 @@ use gpui::{
 };
 
 use crate::theme;
-use edit::{EditState, scroll_to_show};
+use edit::{EditState, right_align_offset, scroll_to_show};
 
 /// The key context the input's shortcuts are bound in.
 pub const KEY_CONTEXT: &str = "TextInput";
@@ -175,15 +175,26 @@ pub enum TextInputEvent {
 /// It fills the width its parent gives it and is [`theme::SPACING_CONTROL`]
 /// tall. A disabled input shows at [`theme::OPACITY_DISABLED`], cannot take
 /// focus and ignores the mouse and keyboard. An invalid input (see
-/// [`TextInput::set_invalid`]) draws a broken edge.
+/// [`TextInput::set_invalid`]) draws a broken edge. An enabled input is a
+/// tab stop.
+///
+/// For money, the Inputs board's labelled field puts the currency symbol
+/// before the text as a faint prefix ([`TextInput::with_prefix`]) and
+/// right-aligns the figure ([`TextInput::align_right`]).
 pub struct TextInput {
     focus_handle: FocusHandle,
     state: EditState,
     placeholder: SharedString,
+    /// Faint text before the field's text, such as a currency symbol.
+    prefix: Option<SharedString>,
+    /// Whether the text sits against the right edge, as money does.
+    align_right: bool,
     disabled: bool,
     invalid: bool,
     /// How far the text is scrolled left to keep the caret in view.
     scroll_x: Pixels,
+    /// How far right-aligned text that fits is moved right, from the last frame.
+    align_x: Pixels,
     /// The line and where it was painted, from the last frame, for mapping
     /// pointer positions and input-method queries to offsets.
     last_layout: Option<ShapedLine>,
@@ -214,9 +225,12 @@ impl TextInput {
             focus_handle,
             state: EditState::default(),
             placeholder: SharedString::default(),
+            prefix: None,
+            align_right: false,
             disabled: false,
             invalid: false,
             scroll_x: px(0.),
+            align_x: px(0.),
             last_layout: None,
             last_bounds: None,
             is_selecting: false,
@@ -228,6 +242,21 @@ impl TextInput {
     /// says what goes there ("Account name"), never "Enter value".
     pub fn with_placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
         self.placeholder = placeholder.into();
+        self
+    }
+
+    /// Sets faint text shown before the field's text, such as "£". It is
+    /// not part of the text.
+    pub fn with_prefix(mut self, prefix: impl Into<SharedString>) -> Self {
+        self.prefix = Some(prefix.into());
+        self
+    }
+
+    /// Sets the text, the placeholder and the caret against the right edge,
+    /// as money is on the Inputs board. Text too long for the field scrolls
+    /// as it does when left-aligned.
+    pub fn align_right(mut self) -> Self {
+        self.align_right = true;
         self
     }
 
@@ -254,6 +283,12 @@ impl TextInput {
         cx: &mut Context<Self>,
     ) {
         self.placeholder = placeholder.into();
+        cx.notify();
+    }
+
+    /// Replaces the prefix, or removes it with `None`.
+    pub fn set_prefix(&mut self, prefix: Option<SharedString>, cx: &mut Context<Self>) {
+        self.prefix = prefix;
         cx.notify();
     }
 
@@ -509,7 +544,13 @@ impl TextInput {
         if self.state.text().is_empty() || line.text.as_ref() != self.state.text() {
             return 0;
         }
-        line.closest_index_for_x(position.x - bounds.left() + self.scroll_x)
+        line.closest_index_for_x(position.x - bounds.left() + self.line_shift())
+    }
+
+    /// How far left of the text area's left edge the line starts: the scroll,
+    /// less the room right-aligned text leaves before it.
+    fn line_shift(&self) -> Pixels {
+        self.scroll_x - self.align_x
     }
 
     /// The last painted line, if it still shows the current text (not the placeholder).
@@ -637,7 +678,7 @@ impl EntityInputHandler for TextInput {
     ) -> Option<Bounds<Pixels>> {
         let line = self.current_layout()?;
         let range = self.state.range_from_utf16(&range_utf16);
-        let left = bounds.left() - self.scroll_x;
+        let left = bounds.left() - self.line_shift();
         Some(Bounds::from_corners(
             point(left + line.x_for_index(range.start), bounds.top()),
             point(left + line.x_for_index(range.end), bounds.bottom()),
@@ -652,7 +693,7 @@ impl EntityInputHandler for TextInput {
     ) -> Option<usize> {
         let local = self.last_bounds?.localize(&point)?;
         let line = self.current_layout()?;
-        let offset = line.closest_index_for_x(local.x + self.scroll_x);
+        let offset = line.closest_index_for_x(local.x + self.line_shift());
         Some(self.state.offset_to_utf16(offset))
     }
 }
@@ -675,6 +716,14 @@ impl Render for TextInput {
             .text_size(theme::TEXT_LABEL)
             .line_height(theme::LEADING_LABEL)
             .text_color(theme::COLOR_INK)
+            .when_some(self.prefix.clone(), |field, prefix| {
+                field.gap(theme::SPACING_1_5).child(
+                    div()
+                        .flex_none()
+                        .text_color(theme::COLOR_FAINT)
+                        .child(prefix),
+                )
+            })
             .child(TextElement {
                 input: cx.entity(),
                 focused,
@@ -685,6 +734,7 @@ impl Render for TextInput {
         }
         field
             .track_focus(&self.focus_handle)
+            .tab_index(0)
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
@@ -715,8 +765,9 @@ impl Render for TextInput {
 }
 
 /// The line of text inside the field, with its selection and caret. It is
-/// one line tall and as wide as the field's content box, and registers the
-/// input as the window's text input handler while it is painted.
+/// one line tall and takes the width the field's content box has left after
+/// any prefix, and registers the input as the window's text input handler
+/// while it is painted.
 struct TextElement {
     input: Entity<TextInput>,
     focused: bool,
@@ -749,8 +800,13 @@ impl Element for TextElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let mut style = Style::default();
-        style.size.width = relative(1.).into();
+        let mut style = Style {
+            flex_grow: 1.,
+            flex_shrink: 1.,
+            flex_basis: relative(0.).into(),
+            ..Style::default()
+        };
+        style.min_size.width = px(0.).into();
         style.size.height = window.line_height().into();
         (window.request_layout(style, [], cx), ())
     }
@@ -825,7 +881,28 @@ impl Element for TextElement {
             f32::from(text_width),
             f32::from(bounds.size.width),
         ));
-        let left = bounds.left() - scroll_x;
+        // Right-aligned text that fits sits against the right edge, leaving
+        // room for the caret after it. An empty field's caret sits there too.
+        let align = |width: Pixels| {
+            px(right_align_offset(
+                f32::from(width),
+                f32::from(CARET_WIDTH),
+                f32::from(bounds.size.width),
+            ))
+        };
+        let align_x = if input.align_right {
+            align(text_width)
+        } else {
+            px(0.)
+        };
+        let left = bounds.left() - scroll_x + align_x;
+        // The placeholder isn't the text, so it lines up on its own: against
+        // the caret on the right, or at the start on the left.
+        let line_left = if state.text().is_empty() && input.align_right {
+            bounds.left() + align(line.width)
+        } else {
+            left
+        };
 
         let selection_quad = (self.focused && !selection.is_empty()).then(|| {
             fill(
@@ -849,10 +926,13 @@ impl Element for TextElement {
             )
         });
 
-        self.input.update(cx, |input, _| input.scroll_x = scroll_x);
+        self.input.update(cx, |input, _| {
+            input.scroll_x = scroll_x;
+            input.align_x = align_x;
+        });
         PrepaintState {
             line,
-            origin: point(left, bounds.top()),
+            origin: point(line_left, bounds.top()),
             selection: selection_quad,
             caret,
         }
