@@ -3,5 +3,8 @@ name = "stacktite-import"
 version.workspace = true
 edition.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 stacktite-core.workspace = true

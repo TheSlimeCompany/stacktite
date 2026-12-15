@@ -3,6 +3,9 @@ name = "stacktite-ledger"
 version.workspace = true
 edition.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 stacktite-core.workspace = true
 rusqlite.workspace = true
