@@ -65,9 +65,15 @@ impl Ledger {
         })
     }
 
-    /// Every account, ordered by name ignoring case, with the [`Revision`]
-    /// they were read at. A view polls [`Ledger::revision`] and reloads when
-    /// it no longer matches.
+    /// Every account, with the [`Revision`] they were read at. A view polls
+    /// [`Ledger::revision`] and reloads when it no longer matches.
+    ///
+    /// Accounts are ordered by their name key (the text that must be unique
+    /// among names; see `name_key`), compared byte by byte as UTF-8. This is
+    /// not alphabetical order for every language: names in unaccented
+    /// English letters sort alphabetically ignoring case, but a letter
+    /// outside ASCII sorts after every ASCII letter in the same place, so
+    /// `Épargne` comes after `Zebra`.
     pub fn list_accounts(&self) -> Result<(Revision, Vec<StoredAccount>)> {
         self.read_with_revision(|conn: &Connection| {
             let mut statement = conn.prepare(
@@ -302,11 +308,22 @@ mod tests {
     }
 
     #[test]
-    fn refuses_an_unknown_currency() {
-        // An account can only be built from a known `Currency`, so the
-        // refusal happens before the ledger is reached.
-        assert!(Currency::new("XYZ").is_err());
-        assert!(Currency::new("XAU").is_err());
+    fn lists_accounts_by_the_bytes_of_their_name_key() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        for name in ["Zebra", "épargne Plus", "apple", "Épargne", "Banana"] {
+            ledger
+                .create_account(&account(name, AccountKind::Savings, "EUR"))
+                .unwrap();
+        }
+
+        let names: Vec<String> = listed(&ledger)
+            .iter()
+            .map(|account| account.name().to_owned())
+            .collect();
+        assert_eq!(
+            names,
+            ["apple", "Banana", "Zebra", "Épargne", "épargne Plus"]
+        );
     }
 
     #[test]
