@@ -131,6 +131,35 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         ON transactions (account_id, fingerprint);
     CREATE INDEX transactions_account_posted ON transactions (account_id, posted, id);
     CREATE INDEX transactions_posted ON transactions (posted, id);",
+    // 4: imports. One row per committed import of a statement into an
+    // account: when (UTC, to the second), the file's name, and how many of
+    // its lines were added and how many skipped. Its id leaves the ledger
+    // (an import is what a later undo names), so it never reuses one
+    // (ADR-0004). Each transaction an import adds points back at it;
+    // transactions stored before this migration, or not by an import, have
+    // none, and that index leaves them out.
+    //
+    // Matching an import looks a line up by its bank transaction id in its
+    // account (ADR-0003 rule 1). Only lines from files with ids have one, so
+    // that index is partial too; a lookup by `bank_transaction_id = ?` can
+    // use it, because `=` never matches NULL.
+    "CREATE TABLE imports (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id INTEGER NOT NULL REFERENCES accounts (id),
+        imported_at TEXT NOT NULL CHECK (
+            imported_at GLOB
+                '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z'
+        ),
+        file_name TEXT NOT NULL,
+        added INTEGER NOT NULL CHECK (added >= 0),
+        skipped INTEGER NOT NULL CHECK (skipped >= 0)
+    ) STRICT;
+    ALTER TABLE transactions ADD COLUMN import_id INTEGER REFERENCES imports (id);
+    CREATE INDEX transactions_import ON transactions (import_id)
+        WHERE import_id IS NOT NULL;
+    CREATE INDEX transactions_account_bank_transaction_id
+        ON transactions (account_id, bank_transaction_id)
+        WHERE bank_transaction_id IS NOT NULL;",
 ];
 
 pub(crate) fn user_version(conn: &Connection) -> Result<usize> {
@@ -555,7 +584,7 @@ mod tests {
 
         migrate(&mut conn, MIGRATIONS).unwrap();
 
-        assert_eq!(user_version(&conn).unwrap(), 3);
+        assert_eq!(user_version(&conn).unwrap(), MIGRATIONS.len());
         assert_eq!(accounts(&conn), accounts_before);
         assert_eq!(transactions(&conn), transactions_before);
         assert!(foreign_keys_on(&conn));
@@ -573,8 +602,10 @@ mod tests {
         assert_eq!(
             indexes,
             [
+                ("transactions_account_bank_transaction_id".to_owned(), false),
                 ("transactions_account_fingerprint".to_owned(), true),
                 ("transactions_account_posted".to_owned(), false),
+                ("transactions_import".to_owned(), false),
                 ("transactions_posted".to_owned(), false),
             ]
         );
@@ -613,13 +644,16 @@ mod tests {
         assert!(!sql.contains("accounts_"), "{sql}");
 
         let parents: Vec<String> = conn
-            .prepare("SELECT \"table\" FROM pragma_foreign_key_list('transactions')")
+            .prepare(
+                "SELECT \"table\" FROM pragma_foreign_key_list('transactions') ORDER BY \"table\"",
+            )
             .unwrap()
             .query_map([], |row| row.get(0))
             .unwrap()
             .map(|row| row.unwrap())
             .collect();
-        assert_eq!(parents, ["accounts"]);
+        // `imports` is migration 4's.
+        assert_eq!(parents, ["accounts", "imports"]);
 
         // The key is enforced, not just recorded.
         assert!(insert_transaction(&conn, 404, "2026-01-01", "orphan").is_err());
@@ -830,6 +864,62 @@ mod tests {
             insert_account(&conn, id as i64 + 1, account.name())
                 .unwrap_or_else(|e| panic!("{raw:?}: {e}"));
         }
+    }
+
+    #[test]
+    fn migration_four_leaves_earlier_transactions_without_an_import() {
+        let mut conn = version_two_ledger();
+        migrate(&mut conn, &MIGRATIONS[..3]).unwrap();
+        let before = transactions(&conn);
+
+        migrate(&mut conn, MIGRATIONS).unwrap();
+
+        assert_eq!(transactions(&conn), before);
+        let unlinked: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM transactions WHERE import_id IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(unlinked, 3);
+        assert!(foreign_keys_on(&conn));
+    }
+
+    #[test]
+    fn the_database_refuses_a_malformed_import_or_a_link_to_a_missing_one() {
+        let conn = current_ledger();
+        insert_account(&conn, 1, "a").unwrap();
+        let import = |values: &str| {
+            conn.execute(
+                &format!(
+                    "INSERT INTO imports (account_id, imported_at, file_name, added, skipped) \
+                     VALUES ({values})"
+                ),
+                [],
+            )
+        };
+        import("1, '2026-12-15T13:50:08Z', 'march.csv', 2, 0").unwrap();
+        for (case, values) in [
+            ("unknown account", "9, '2026-12-15T13:50:08Z', 'f', 0, 0"),
+            ("date without a time", "1, '2026-12-15', 'f', 0, 0"),
+            (
+                "time not in UTC",
+                "1, '2026-12-15T13:50:08+01:00', 'f', 0, 0",
+            ),
+            ("negative added", "1, '2026-12-15T13:50:08Z', 'f', -1, 0"),
+            ("negative skipped", "1, '2026-12-15T13:50:08Z', 'f', 0, -1"),
+        ] {
+            assert!(import(values).is_err(), "{case}");
+        }
+
+        insert_transaction(&conn, 1, "2026-01-01", "linked").unwrap();
+        conn.execute("UPDATE transactions SET import_id = 1", [])
+            .unwrap();
+        assert!(
+            conn.execute("UPDATE transactions SET import_id = 2", [])
+                .is_err()
+        );
     }
 
     #[test]

@@ -18,7 +18,7 @@ use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use stacktite_core::{Currency, Date, Fingerprint, Money, Transaction};
 
-use crate::{AccountId, Error, Ledger, Result, Revision};
+use crate::{AccountId, Error, ImportId, Ledger, Result, Revision};
 
 /// The most transactions one page holds. Larger requests are cut to this, so
 /// a single read stays short.
@@ -27,7 +27,7 @@ pub const MAX_PAGE_SIZE: usize = 500;
 /// The ledger's id for a transaction. Ids are only ever handed out by the
 /// ledger, so one always names a transaction that was stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct TransactionId(i64);
+pub struct TransactionId(pub(crate) i64);
 
 /// A transaction as the ledger stores it: its id, the account it belongs to
 /// and its details.
@@ -99,6 +99,9 @@ impl Ledger {
 /// callers insert a day's transactions oldest first: an import uses the
 /// oldest-first view of its statement.
 ///
+/// `import` is the import that adds the transactions, if one does; each
+/// stored row points back at it.
+///
 /// Composed by write use cases inside [`Ledger::write`], so it takes the
 /// write's transaction. It can fail with:
 ///
@@ -114,13 +117,10 @@ impl Ledger {
 ///   the transaction whose insert failed by its index in `transactions`: the
 ///   later one of two that share a fingerprint.
 /// - [`Error::Sqlite`] for any other database failure.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the import use case (SLI-245) will call it")
-)]
 pub(crate) fn insert_transactions(
     tx: &rusqlite::Transaction<'_>,
     account: AccountId,
+    import: Option<ImportId>,
     transactions: &[Transaction],
 ) -> Result<Vec<TransactionId>> {
     let currency = account_currency(tx, account)?;
@@ -146,7 +146,7 @@ pub(crate) fn insert_transactions(
     // needs `&mut`, which a composed helper doesn't have, so the statements are
     // issued directly. Savepoints nest, so the caller may have its own.
     tx.execute_batch("SAVEPOINT insert_transactions")?;
-    match insert_rows(tx, account, transactions) {
+    match insert_rows(tx, account, import, transactions) {
         Ok(ids) => {
             tx.execute_batch("RELEASE insert_transactions")?;
             Ok(ids)
@@ -169,13 +169,16 @@ pub(crate) fn insert_transactions(
 fn insert_rows(
     tx: &rusqlite::Transaction<'_>,
     account: AccountId,
+    import: Option<ImportId>,
     transactions: &[Transaction],
 ) -> Result<Vec<TransactionId>> {
     let mut insert = tx.prepare_cached(
         "INSERT INTO transactions
-             (account_id, posted, amount_minor, payee, memo, fingerprint, bank_transaction_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             (account_id, posted, amount_minor, payee, memo, fingerprint, bank_transaction_id,
+              import_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
     )?;
+    let import = import.map(|import| import.0);
     let mut ids = Vec::with_capacity(transactions.len());
     for (index, transaction) in transactions.iter().enumerate() {
         insert
@@ -187,6 +190,7 @@ fn insert_rows(
                 transaction.memo,
                 transaction.fingerprint.as_str(),
                 transaction.bank_transaction_id,
+                import,
             ])
             .map_err(|error| duplicate_fingerprint(error, index, transaction))?;
         ids.push(TransactionId(tx.last_insert_rowid()));
@@ -195,7 +199,7 @@ fn insert_rows(
 }
 
 /// The currency of `account`, or [`Error::UnknownAccount`].
-fn account_currency(conn: &Connection, account: AccountId) -> Result<Currency> {
+pub(crate) fn account_currency(conn: &Connection, account: AccountId) -> Result<Currency> {
     let code: String = conn
         .query_row(
             "SELECT currency FROM accounts WHERE id = ?1",
@@ -368,7 +372,7 @@ mod tests {
 
     fn insert(ledger: &Ledger, account: AccountId, rows: &[Transaction]) -> Vec<TransactionId> {
         ledger
-            .write(|tx| insert_transactions(tx, account, rows))
+            .write(|tx| insert_transactions(tx, account, None, rows))
             .unwrap()
     }
 
@@ -454,7 +458,7 @@ mod tests {
             transaction(day(2), -100, "EUR", "b"),
         ];
 
-        let result = ledger.write(|tx| insert_transactions(tx, account, &rows));
+        let result = ledger.write(|tx| insert_transactions(tx, account, None, &rows));
 
         assert!(
             matches!(
@@ -473,8 +477,9 @@ mod tests {
     fn refuses_an_account_that_does_not_exist() {
         let ledger = Ledger::open_in_memory().unwrap();
         let missing = AccountId(42);
-        let result = ledger
-            .write(|tx| insert_transactions(tx, missing, &[transaction(day(1), 1, "GBP", "a")]));
+        let result = ledger.write(|tx| {
+            insert_transactions(tx, missing, None, &[transaction(day(1), 1, "GBP", "a")])
+        });
         assert!(
             matches!(result, Err(Error::UnknownAccount(id)) if id == missing),
             "{result:?}"
@@ -521,7 +526,7 @@ mod tests {
 
         let result = ledger.write(|tx| {
             tx.execute_batch("CREATE UNIQUE INDEX transactions_payee ON transactions (payee)")?;
-            insert_transactions(tx, account, &rows)
+            insert_transactions(tx, account, None, &rows)
         });
 
         assert!(matches!(result, Err(Error::Sqlite(_))), "{result:?}");
@@ -543,6 +548,7 @@ mod tests {
             insert_transactions(
                 tx,
                 everyday,
+                None,
                 &[
                     transaction(day(2), -100, "GBP", "new"),
                     transaction(day(3), -999, "GBP", "same"),
@@ -594,8 +600,8 @@ mod tests {
     ) -> Error {
         ledger
             .write(|tx| {
-                insert_transactions(tx, account, earlier)?;
-                Ok(insert_transactions(tx, account, rows))
+                insert_transactions(tx, account, None, earlier)?;
+                Ok(insert_transactions(tx, account, None, rows))
             })
             .unwrap()
             .expect_err("the insert should have failed")
@@ -683,10 +689,16 @@ mod tests {
         let ledger = Ledger::open_in_memory().unwrap();
         let account = create_account(&ledger, "Everyday", "GBP");
         let result = ledger.write(|tx| {
-            insert_transactions(tx, account, &[transaction(day(2), -1, "GBP", "earlier")])?;
+            insert_transactions(
+                tx,
+                account,
+                None,
+                &[transaction(day(2), -1, "GBP", "earlier")],
+            )?;
             Ok(insert_transactions(
                 tx,
                 AccountId(42),
+                None,
                 &[transaction(day(3), -1, "GBP", "first")],
             ))
         });
@@ -734,7 +746,7 @@ mod tests {
             // Cap the database at its current size, so the inserts fill it.
             let pages: i64 = tx.pragma_query_value(None, "page_count", |row| row.get(0))?;
             tx.pragma_update(None, "max_page_count", pages)?;
-            inserted = Some(insert_transactions(tx, account, &rows));
+            inserted = Some(insert_transactions(tx, account, None, &rows));
             whole_write_abandoned = tx.is_autocommit();
             Ok(())
         });
@@ -760,13 +772,14 @@ mod tests {
                 let failed = insert_transactions(
                     tx,
                     account,
+                    None,
                     &[
                         transaction(day(1), -1, "GBP", "a"),
                         transaction(day(1), -1, "GBP", "a"),
                     ],
                 );
                 assert!(failed.is_err());
-                insert_transactions(tx, account, &[transaction(day(2), -1, "GBP", "a")])
+                insert_transactions(tx, account, None, &[transaction(day(2), -1, "GBP", "a")])
             })
             .unwrap();
         assert_eq!(fingerprints(&ledger), ["a"]);
@@ -847,6 +860,7 @@ mod tests {
             insert_transactions(
                 tx,
                 account,
+                None,
                 &[
                     transaction(day(1), -1, "GBP", "twice"),
                     transaction(day(1), -1, "GBP", "twice"),
