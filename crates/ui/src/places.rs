@@ -9,7 +9,7 @@
 //! This module holds what a place is and how the keyboard reaches it. It must
 //! not draw anything: the sidebar and the shell do that.
 
-use gpui::{Action, KeyBinding, SharedString, actions};
+use gpui::{Action, KeyBinding, actions};
 
 use crate::icon::Icon;
 
@@ -87,11 +87,6 @@ impl Place {
         Place::ALL[self.index().saturating_sub(1)]
     }
 
-    /// The shortcut as the sidebar shows it: "⌘1" on macOS, "Ctrl+1" elsewhere.
-    pub fn shortcut_label(self) -> SharedString {
-        shortcut_label(self, cfg!(target_os = "macos"))
-    }
-
     /// The action that opens this place.
     pub fn open_action(self) -> Box<dyn Action> {
         match self {
@@ -100,15 +95,6 @@ impl Place {
             Place::Trends => Box::new(OpenTrends),
             Place::Accounts => Box::new(OpenAccounts),
         }
-    }
-}
-
-/// The shortcut label for `place`, on macOS or off it.
-fn shortcut_label(place: Place, macos: bool) -> SharedString {
-    if macos {
-        format!("⌘{}", place.digit()).into()
-    } else {
-        format!("Ctrl+{}", place.digit()).into()
     }
 }
 
@@ -154,14 +140,6 @@ mod tests {
     fn shortcut_digits_follow_sidebar_order() {
         let digits: Vec<_> = Place::ALL.iter().map(|place| place.digit()).collect();
         assert_eq!(digits, [1, 2, 3, 4]);
-    }
-
-    #[test]
-    fn shortcuts_read_as_command_on_macos_and_ctrl_elsewhere() {
-        assert_eq!(shortcut_label(Place::Home, true), "⌘1");
-        assert_eq!(shortcut_label(Place::Accounts, true), "⌘4");
-        assert_eq!(shortcut_label(Place::Ledger, false), "Ctrl+2");
-        assert_eq!(shortcut_label(Place::Trends, false), "Ctrl+3");
     }
 
     #[test]
