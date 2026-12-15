@@ -10,10 +10,12 @@
 //! never choose a concurrency policy of their own.
 
 mod accounts;
+mod import;
 mod migrations;
 mod transactions;
 
 pub use accounts::{AccountId, StoredAccount};
+pub use import::{ImportId, ImportOutcome, ImportPreview, LineMatch, LineOutcome};
 pub use transactions::{
     MAX_PAGE_SIZE, StoredTransaction, TransactionCursor, TransactionId, TransactionPage,
 };
@@ -76,6 +78,27 @@ pub enum Error {
     /// because it is what stops a re-imported file from storing it twice.
     #[error("a transaction has an empty fingerprint")]
     EmptyFingerprint,
+    /// A statement can only be imported into an account in its own
+    /// currency. Nothing is converted.
+    #[error("the statement is in {statement}, but its account is in {account}")]
+    StatementCurrency {
+        account: stacktite_core::Currency,
+        statement: stacktite_core::Currency,
+    },
+    /// Only a line the preview marked as a possible duplicate can be left out
+    /// of an import. `line` is the line's zero-based position in the file.
+    #[error("line {line} of the statement is not a possible duplicate, so it can't be left out")]
+    NotAPossibleDuplicate { line: usize },
+    /// Since the import was previewed, a line has come to match the account's
+    /// transactions differently, other than by being imported meanwhile.
+    /// Nothing was written; preview the import again so the user sees it as
+    /// it now stands.
+    #[error("the account changed after this import was previewed; preview it again")]
+    ImportPreviewOutdated,
+    /// A possible duplicate's fingerprint doesn't end in an occurrence index
+    /// (ADR-0003), so it can't be given the next free one.
+    #[error("fingerprint {fingerprint:?} does not end in an occurrence index")]
+    MalformedFingerprint { fingerprint: String },
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
 }
@@ -466,6 +489,15 @@ mod tests {
                 fingerprint: "print".to_owned(),
             },
             Error::EmptyFingerprint,
+            Error::StatementCurrency {
+                account: currency,
+                statement: currency,
+            },
+            Error::NotAPossibleDuplicate { line: 3 },
+            Error::ImportPreviewOutdated,
+            Error::MalformedFingerprint {
+                fingerprint: "print".to_owned(),
+            },
             Error::Sqlite(rusqlite::Error::QueryReturnedNoRows),
         ];
 

@@ -232,18 +232,27 @@ impl Statement {
     pub fn entries_oldest_first(
         &self,
     ) -> impl DoubleEndedIterator<Item = (&StatementLine, &Fingerprint)> + ExactSizeIterator {
+        self.indices_oldest_first()
+            .map(|index| (&self.lines[index], &self.fingerprints[index]))
+    }
+
+    /// The file-order index of each line, oldest first: the order
+    /// [`Statement::entries_oldest_first`] yields the lines in, for a caller
+    /// that also needs to know where each line sits in the file.
+    pub fn indices_oldest_first(
+        &self,
+    ) -> impl DoubleEndedIterator<Item = usize> + ExactSizeIterator + use<> {
         let count = self.lines.len();
         let newest_first = match (self.lines.first(), self.lines.last()) {
             (Some(first), Some(last)) => first.posted >= last.posted,
             _ => false,
         };
         (0..count).map(move |position| {
-            let index = if newest_first {
+            if newest_first {
                 count - 1 - position
             } else {
                 position
-            };
-            (&self.lines[index], &self.fingerprints[index])
+            }
         })
     }
 
@@ -455,6 +464,21 @@ mod tests {
             .map(|(line, _)| line.amount.minor())
             .collect();
         assert_eq!(order, [-1, -2, -3]);
+    }
+
+    #[test]
+    fn gives_the_file_index_of_each_line_oldest_first() {
+        let newest_first = statement_of(vec![line_on(12, -3), line_on(11, -2), line_on(10, -1)]);
+        let oldest_first = statement_of(vec![line_on(10, -1), line_on(11, -2), line_on(12, -3)]);
+        assert_eq!(
+            newest_first.indices_oldest_first().collect::<Vec<_>>(),
+            [2, 1, 0]
+        );
+        assert_eq!(
+            oldest_first.indices_oldest_first().collect::<Vec<_>>(),
+            [0, 1, 2]
+        );
+        assert_eq!(statement_of(Vec::new()).indices_oldest_first().len(), 0);
     }
 
     #[test]
