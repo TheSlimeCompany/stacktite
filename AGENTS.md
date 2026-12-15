@@ -87,6 +87,8 @@ The crate boundaries are deliberate. Don't cross them to save a few lines.
 
 - Imperative summary line under about 60 characters, such as `Add Ledger::read_with_revision`. Add a body when the reason isn't obvious; it explains why, not what.
 - One logical change per commit. Don't commit, push or rewrite history unless asked.
+- Name the Linear tickets a change completes with `Fixes SLI-123` (one line per ticket) in the commit body and the PR description. `Refs` only links a ticket; Linear won't close it.
+- Whoever merges work into `main` moves every ticket it completes to Done in Linear in the same step. Linear only closes tickets on merged PRs, so a branch merged locally closes none, and a PR whose branch names several tickets may close none either. Check each ticket's "Done when" list first, and leave a ticket open if any item isn't met.
 
 ## Decisions and local files
 
