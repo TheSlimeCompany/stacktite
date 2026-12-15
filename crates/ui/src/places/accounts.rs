@@ -16,19 +16,18 @@
 //! button opens the form.
 //!
 //! The view loads on the background executor and keeps only a small view
-//! model. It polls [`Ledger::revision`] and reloads when another process (or
-//! this one) has written, so an account added anywhere shows up here.
+//! model. It observes the app's [`LedgerWatch`] and reloads when another
+//! process (or this one) has written, so an account added anywhere shows up
+//! here. It adds accounts through the watch, so the list reloads at once.
 
 pub mod form;
 
-use std::time::Duration;
-
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, IntoElement, KeyBinding, ScrollHandle,
-    SharedString, Subscription, Task, Window, actions, div, prelude::*,
+    SharedString, Subscription, Window, actions, div, prelude::*,
 };
 use stacktite_core::{AccountKind, Currency};
-use stacktite_ledger::{AccountBalances, Ledger, Revision};
+use stacktite_ledger::AccountBalances;
 
 use crate::button::Button;
 use crate::empty_state::EmptyState;
@@ -37,13 +36,10 @@ use crate::input::{TextInput, TextInputEvent};
 use crate::money;
 use crate::segmented::Segmented;
 use crate::theme;
+use crate::watch::{Freshness, LedgerWatch};
 
 /// The key context the form's own keys live in.
 pub const FORM_KEY_CONTEXT: &str = "AccountForm";
-
-/// How often the view asks the ledger whether anything has changed. Asking
-/// is cheap, and the view only reloads and redraws when it has.
-const POLL: Duration = Duration::from_millis(500);
 
 actions!(
     accounts,
@@ -185,12 +181,10 @@ struct AccountForm {
 
 /// The Accounts place.
 pub struct AccountsView {
-    ledger: Ledger,
+    watch: Entity<LedgerWatch>,
     load: Load,
-    /// The revision the shown data was read at.
-    revision: Option<Revision>,
-    /// True while a load is running, so polls don't start a second.
-    loading: bool,
+    /// When to load again.
+    freshness: Freshness,
     form: Option<AccountForm>,
     /// The id the next form opened gets.
     next_form_id: u64,
@@ -202,38 +196,22 @@ pub struct AccountsView {
     /// The scroll position of the list and form, so an opened form can be
     /// brought into view.
     scroll: ScrollHandle,
-    _poll: Task<()>,
+    _watch: Subscription,
 }
 
 impl AccountsView {
-    pub fn new(ledger: Ledger, cx: &mut Context<Self>) -> Self {
-        let poll = cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(POLL).await;
-                let Ok(ledger) = this.read_with(cx, |view, _| view.ledger.clone()) else {
-                    break;
-                };
-                let revision = cx
-                    .background_executor()
-                    .spawn(async move { ledger.revision() })
-                    .await;
-                // A failed poll changes nothing; the next one tries again.
-                let Ok(revision) = revision else { continue };
-                let updated = this.update(cx, |view, cx| {
-                    if view.revision != Some(revision) {
-                        view.reload(cx);
-                    }
-                });
-                if updated.is_err() {
-                    break;
-                }
+    pub fn new(watch: Entity<LedgerWatch>, cx: &mut Context<Self>) -> Self {
+        let subscription = cx.observe(&watch, |view: &mut Self, watch, cx| {
+            if let Some(latest) = watch.read(cx).revision()
+                && view.freshness.changed(latest)
+            {
+                view.load(cx);
             }
         });
         let mut view = AccountsView {
-            ledger,
+            watch,
             load: Load::Loading,
-            revision: None,
-            loading: false,
+            freshness: Freshness::default(),
             form: None,
             next_form_id: 0,
             add_focus: cx.focus_handle(),
@@ -241,45 +219,46 @@ impl AccountsView {
             submit_focus: cx.focus_handle(),
             cancel_focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
-            _poll: poll,
+            _watch: subscription,
         };
-        view.reload(cx);
+        if view.freshness.start() {
+            view.load(cx);
+        }
         view
     }
 
     /// Reads every account and its balance on the background executor, then
-    /// shows them. Does nothing if a read is already running; the next poll
-    /// catches anything it missed.
-    fn reload(&mut self, cx: &mut Context<Self>) {
-        if self.loading {
-            return;
-        }
-        self.loading = true;
-        let ledger = self.ledger.clone();
+    /// shows them. Call it only when [`Freshness`] says to, so one load runs
+    /// at a time.
+    fn load(&mut self, cx: &mut Context<Self>) {
+        let ledger = self.watch.read(cx).ledger().clone();
         cx.spawn(async move |this, cx| {
             let (before, result) = cx
-                .background_executor()
-                .spawn(async move { (ledger.revision().ok(), ledger.list_account_balances()) })
+                .background_spawn(async move {
+                    (ledger.revision().ok(), ledger.list_account_balances())
+                })
                 .await;
             this.update(cx, |view, cx| {
-                view.loading = false;
-                match result {
+                let (read_at, load) = match result {
                     Ok((revision, balances)) => {
-                        view.revision = Some(revision);
-                        view.load = Load::Loaded(Model::new(&balances));
+                        (Some(revision), Load::Loaded(Model::new(&balances)))
                     }
-                    Err(error) => {
-                        // Polls try again once the data moves on from the
-                        // revision that failed, not every time they look.
-                        view.revision = before;
-                        let message = SharedString::from(error.to_string());
-                        if matches!(&view.load, Load::Failed(shown) if *shown == message) {
-                            return;
-                        }
-                        view.load = Load::Failed(message);
-                    }
+                    // Tried again once the data moves on from the revision
+                    // that failed, not every time the watch looks.
+                    Err(error) => (before, Load::Failed(error.to_string().into())),
+                };
+                let again = view.freshness.loaded(read_at);
+                let same_failure = matches!(
+                    (&view.load, &load),
+                    (Load::Failed(shown), Load::Failed(message)) if shown == message
+                );
+                if !same_failure {
+                    view.load = load;
+                    cx.notify();
                 }
-                cx.notify();
+                if again {
+                    view.load(cx);
+                }
             })
             .ok();
         })
@@ -471,12 +450,13 @@ impl AccountsView {
         form.errors = form::Errors::default();
         self.show_errors(cx);
 
-        let ledger = self.ledger.clone();
+        // Through the watch, which checks the revision straight after, so the
+        // new account is listed without waiting for the next check.
+        let write = self.watch.update(cx, |watch, cx| {
+            watch.write(move |ledger| ledger.create_account(&account), cx)
+        });
         cx.spawn_in(window, async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { ledger.create_account(&account) })
-                .await;
+            let result = write.await;
             this.update_in(cx, |view, window, cx| {
                 match result {
                     // Cancel waits for the write, so the form that started
@@ -485,7 +465,6 @@ impl AccountsView {
                         if view.form.as_ref().is_some_and(|form| form.id == id) {
                             view.close_form(window, cx);
                         }
-                        view.reload(cx);
                     }
                     Err(error) => {
                         let Some(form) = view.form.as_mut().filter(|form| form.id == id) else {
@@ -917,6 +896,7 @@ fn figure(text: SharedString) -> impl IntoElement {
 mod tests {
     use super::*;
     use stacktite_core::{Account, Date, Money, OpeningBalance};
+    use stacktite_ledger::Ledger;
 
     fn ledger_with(accounts: &[(&str, AccountKind, &str, Option<i64>)]) -> Ledger {
         let ledger = Ledger::open_in_memory().unwrap();
