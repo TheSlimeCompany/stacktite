@@ -7,11 +7,33 @@
 //! on the background executor and comes back as small view models. Every colour,
 //! size, space and font comes from [`theme`], which mirrors the Paper tokens.
 
+pub mod empty_state;
+pub mod icon;
 pub mod input;
+pub mod places;
+pub mod sidebar;
 pub mod theme;
 
-use gpui::{App, Bounds, Context, Window, WindowBounds, WindowOptions, div, prelude::*, px, size};
+use gpui::{
+    App, Bounds, Context, FocusHandle, KeyBinding, Window, WindowBounds, WindowOptions, actions,
+    div, prelude::*, px, size,
+};
 use stacktite_ledger::Ledger;
+
+use empty_state::EmptyState;
+use icon::Icon;
+use places::{OpenAccounts, OpenHome, OpenLedger, OpenTrends, Place};
+use sidebar::Sidebar;
+
+actions!(
+    shell,
+    [
+        /// Moves keyboard focus to the next control (Tab).
+        FocusNext,
+        /// Moves keyboard focus to the previous control (Shift-Tab).
+        FocusPrevious,
+    ]
+);
 
 /// Opens the main window and runs the app until it quits.
 pub fn run(ledger: Ledger) {
@@ -20,30 +42,97 @@ pub fn run(ledger: Ledger) {
         if let Err(err) = theme::load_fonts(cx) {
             eprintln!("stacktite: could not load the embedded fonts: {err:#}");
         }
+        bind_keys(cx);
         input::bind_keys(cx);
+        places::bind_keys(cx);
+        sidebar::bind_keys(cx);
         let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |_, cx| cx.new(|_| Shell { _ledger: ledger }),
+            |window, cx| cx.new(|cx| Shell::new(ledger, window, cx)),
         )
         .detach_and_log_err(cx);
         cx.activate(true);
     });
 }
 
-/// The root view. It sets the theme's ground, ink, face and tabular figures,
-/// which every child inherits. Page navigation comes next.
+/// Tab and Shift-Tab, which GPUI leaves to the app.
+fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("tab", FocusNext, None),
+        KeyBinding::new("shift-tab", FocusPrevious, None),
+    ]);
+}
+
+/// The root view: the sidebar beside the open place. It sets the theme's
+/// ground, ink, face and tabular figures, which every child inherits.
 struct Shell {
     _ledger: Ledger,
+    /// Holds focus when nothing inside has it, so the shortcuts and Tab
+    /// still reach the shell.
+    focus: FocusHandle,
+    /// One per sidebar item, in [`Place::ALL`] order.
+    nav_focus: [FocusHandle; 4],
+    current: Place,
+}
+
+impl Shell {
+    fn new(ledger: Ledger, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        Shell {
+            _ledger: ledger,
+            focus,
+            nav_focus: std::array::from_fn(|_| cx.focus_handle()),
+            current: Place::FIRST,
+        }
+    }
+
+    /// Opens `place`, from its shortcut, a click on its sidebar item or ↵ on
+    /// it. If a sidebar item has focus, focus moves to the opened place's item,
+    /// so a shortcut never leaves the ring on the place just left.
+    fn open(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+        if self
+            .nav_focus
+            .iter()
+            .any(|handle| handle.is_focused(window))
+        {
+            window.focus(&self.nav_focus[place.index()], cx);
+        }
+        if self.current != place {
+            self.current = place;
+            cx.notify();
+        }
+    }
 }
 
 impl Render for Shell {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .track_focus(&self.focus)
+            .on_action(
+                cx.listener(|this, _: &OpenHome, window, cx| this.open(Place::Home, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &OpenLedger, window, cx| {
+                    this.open(Place::Ledger, window, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &OpenTrends, window, cx| {
+                    this.open(Place::Trends, window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &OpenAccounts, window, cx| {
+                this.open(Place::Accounts, window, cx)
+            }))
+            .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
+            .on_action(|_: &FocusPrevious, window, cx| window.focus_prev(cx))
             .size_full()
+            .flex()
             .bg(theme::COLOR_GROUND)
             .text_color(theme::COLOR_INK)
             .font_family(theme::FONT_SANS)
@@ -51,9 +140,62 @@ impl Render for Shell {
             .font_features(theme::font_features())
             .text_size(theme::TEXT_BODY)
             .line_height(theme::LEADING_BODY)
-            .flex()
-            .items_center()
-            .justify_center()
-            .child("Stacktite")
+            .child(Sidebar::new(self.current, self.nav_focus.clone()))
+            .child(main(self.current))
     }
+}
+
+/// The open place: its title area, then its content.
+fn main(place: Place) -> impl IntoElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .flex()
+        .flex_col()
+        .px(theme::SPACING_8)
+        .overflow_hidden()
+        .child(
+            div()
+                .h(theme::SPACING_TITLE_AREA)
+                .flex_none()
+                .flex()
+                .items_center()
+                .text_size(theme::TEXT_FIGURE)
+                .line_height(theme::LEADING_FIGURE)
+                .font_weight(theme::FONT_WEIGHT_MEDIUM)
+                .child(place.title()),
+        )
+        .child(content(place))
+}
+
+/// What a place shows below its title. Home and Trends show the empty state
+/// until their reports exist; the Ledger and Accounts are filled by their own
+/// work, so they show nothing yet.
+fn content(place: Place) -> impl IntoElement {
+    let empty = match place {
+        Place::Home => Some(EmptyState::new(
+            Icon::Import,
+            "No transactions yet",
+            "Home sums up each month once your bank’s transactions are in Stacktite.",
+        )),
+        Place::Trends => Some(EmptyState::new(
+            Icon::Import,
+            "No transactions yet",
+            "Trends compares your months once your bank’s transactions are in Stacktite.",
+        )),
+        Place::Ledger | Place::Accounts => None,
+    };
+    // Bottom padding the height of the title area, so the empty state sits
+    // in the middle of the window rather than of the space under the title,
+    // as on the First run screen.
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .pb(theme::SPACING_TITLE_AREA)
+        .children(empty)
 }

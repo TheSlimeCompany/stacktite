@@ -2,7 +2,7 @@
 
 A lifelong record of your financial life, kept in one SQLite file you own. You import the export files your bank already gives you, and a native desktop app shows your accounts and transactions. An MCP server lets AI clients (Claude Code, Claude Desktop, Codex, Pi) read the same data, so you can check every answer they give against your own records. [VISION.md](VISION.md) says where it is going and why.
 
-> **Status:** early development. The app opens an empty window, there are no bank file parsers yet, and `stacktite mcp` is not implemented.
+> **Status:** early development. The app opens on a sidebar with its four places, which have no content yet; there are no bank file parsers yet, and `stacktite mcp` is not implemented.
 
 ## Building and running
 
