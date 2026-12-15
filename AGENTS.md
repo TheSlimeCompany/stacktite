@@ -33,6 +33,7 @@ XDG_DATA_HOME="$(mktemp -d)" cargo run -- mcp  # MCP server over stdio (not impl
 cargo test --workspace                         # all tests
 cargo test -p stacktite-ledger                 # one crate's tests
 cargo run -p stacktite-ui --example text_input # one component in a window; opens no database
+cargo run -p stacktite-ledger --example synthetic_ledger -- "$dir/stacktite/stacktite.db" 50000  # fills a new database for XDG_DATA_HOME="$dir"
 cargo fmt --check                              # formatting
 cargo clippy --workspace --all-targets -- -D warnings
 ```

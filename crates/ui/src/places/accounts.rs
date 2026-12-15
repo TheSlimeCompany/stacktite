@@ -735,8 +735,8 @@ fn field(text: &'static str, input: Entity<TextInput>, error: &Option<String>) -
 }
 
 /// The error under a field: the broken icon and a sentence in broken 12,
-/// so colour is never the only cue.
-fn error_line(message: impl Into<SharedString>) -> impl IntoElement {
+/// so colour is never the only cue. The Ledger uses it too.
+pub(super) fn error_line(message: impl Into<SharedString>) -> impl IntoElement {
     div()
         .flex()
         .items_start()
@@ -756,7 +756,8 @@ fn error_line(message: impl Into<SharedString>) -> impl IntoElement {
 /// `element` in the middle of the place, as the First run screen centres
 /// its empty state: the bottom padding matches the title area, so it sits
 /// in the middle of the window rather than of the space under the title.
-fn centred(element: impl IntoElement) -> impl IntoElement {
+/// The Ledger uses it too.
+pub(super) fn centred(element: impl IntoElement) -> impl IntoElement {
     div()
         .flex_1()
         .min_h_0()
