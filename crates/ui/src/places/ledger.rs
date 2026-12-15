@@ -62,7 +62,7 @@ const DATE_COLUMN: Pixels = px(88.);
 const SORT_ICON: Pixels = px(10.);
 
 /// Short month names, as dates are written in the Ledger.
-const MONTHS: [&str; 12] = [
+pub(crate) const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
@@ -99,7 +99,7 @@ impl Row {
 /// `date` as the Ledger writes it: day and short month (`12 Dec`), and the
 /// year as well when it isn't `this_year` (`12 Dec 2025`). Month names rule
 /// out reading the day and month the wrong way round.
-fn date_label(date: Date, this_year: u16) -> String {
+pub(crate) fn date_label(date: Date, this_year: u16) -> String {
     let month = MONTHS[usize::from(date.month() - 1)];
     if date.year() == this_year {
         format!("{} {month}", date.day())
@@ -110,7 +110,7 @@ fn date_label(date: Date, this_year: u16) -> String {
 
 /// What the Description column shows: who was paid or who paid, as the bank
 /// wrote it, or the bank's further description when it gave no payee.
-fn description(transaction: &Transaction) -> SharedString {
+pub(crate) fn description(transaction: &Transaction) -> SharedString {
     if transaction.payee.trim().is_empty() {
         transaction.memo.clone().unwrap_or_default().into()
     } else {
@@ -121,7 +121,7 @@ fn description(transaction: &Transaction) -> SharedString {
 /// The current year, from the system clock in UTC. Only the year is needed,
 /// to decide whether a date shows its year, so the hours around New Year
 /// when UTC and local time are in different years make no other difference.
-fn current_year() -> u16 {
+pub(crate) fn current_year() -> u16 {
     let days = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_secs() / 86_400);

@@ -69,7 +69,7 @@ pub fn kind_name(kind: AccountKind) -> &'static str {
 }
 
 /// A kind's label in the form's segmented control, where space is short.
-fn kind_label(kind: AccountKind) -> &'static str {
+pub(crate) fn kind_label(kind: AccountKind) -> &'static str {
     match kind {
         AccountKind::Current => "Current",
         AccountKind::Savings => "Savings",
@@ -736,7 +736,7 @@ fn field(text: &'static str, input: Entity<TextInput>, error: &Option<String>) -
 
 /// The error under a field: the broken icon and a sentence in broken 12,
 /// so colour is never the only cue. The Ledger uses it too.
-pub(super) fn error_line(message: impl Into<SharedString>) -> impl IntoElement {
+pub(crate) fn error_line(message: impl Into<SharedString>) -> impl IntoElement {
     div()
         .flex()
         .items_start()

@@ -4626,6 +4626,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "stacktite-core",
+ "stacktite-import",
  "stacktite-ledger",
  "unicode-segmentation",
 ]

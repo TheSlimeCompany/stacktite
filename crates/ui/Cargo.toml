@@ -8,6 +8,7 @@ workspace = true
 
 [dependencies]
 stacktite-core.workspace = true
+stacktite-import.workspace = true
 stacktite-ledger.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true

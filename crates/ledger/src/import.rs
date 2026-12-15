@@ -2,7 +2,8 @@
 //! then committing it.
 //!
 //! The `imports` table belongs to this module. Its rows are only written
-//! here, by [`Ledger::commit_import`], one per committed import.
+//! here, one per committed import, by [`Ledger::commit_import`] or, for an
+//! import that creates its account, [`Ledger::import_into_new_account`].
 //!
 //! Lines are matched against the account's stored transactions by the three
 //! rules of ADR-0003, in SQL against indexes, one line at a time: by the
@@ -14,8 +15,9 @@
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
-use stacktite_core::{Fingerprint, Statement, StatementLine, Transaction};
+use stacktite_core::{Account, Fingerprint, Statement, StatementLine, Transaction};
 
+use crate::accounts::NewAccount;
 use crate::transactions::{account_currency, insert_transactions};
 use crate::{AccountId, Error, Ledger, Result, Revision, TransactionId};
 
@@ -274,12 +276,94 @@ impl Ledger {
     pub fn commit_import(&self, preview: &ImportPreview, file_name: &str) -> Result<ImportOutcome> {
         let account = preview.account;
         let statement = &preview.statement;
-        let stems: Vec<Option<(&str, u64)>> = statement
+        let prepared = Prepared::new(statement);
+        self.write(move |tx| {
+            check_currency(tx, account, statement)?;
+            commit_lines(
+                tx,
+                account,
+                statement,
+                &preview.matches,
+                &preview.left_out,
+                prepared,
+                file_name,
+            )
+        })
+    }
+
+    /// Stores `account` and imports every line of `statement` into it, in one
+    /// write, and returns the new account's id with what the import did.
+    ///
+    /// This is how an import creates the account it goes into: nothing is
+    /// stored until the user commits, so abandoning the import leaves no
+    /// account behind. A new account holds no transactions, so every line is
+    /// new and nothing needs previewing first. The account is stored by the
+    /// same rules as [`Ledger::create_account`], and the lines as
+    /// [`Ledger::commit_import`] stores them.
+    ///
+    /// Fails with [`Error::DuplicateAccountName`] if the name is taken, and
+    /// with [`Error::StatementCurrency`] if the statement is in a currency
+    /// other than the account's. Either way nothing is written.
+    pub fn import_into_new_account(
+        &self,
+        account: &Account,
+        statement: &Statement,
+        file_name: &str,
+    ) -> Result<(AccountId, ImportOutcome)> {
+        if let Some(found) = statement.currency()
+            && found != account.currency()
+        {
+            return Err(Error::StatementCurrency {
+                account: account.currency(),
+                statement: found,
+            });
+        }
+        let row = NewAccount::new(account);
+        let prepared = Prepared::new(statement);
+        let expected = vec![LineMatch::New; statement.lines().len()];
+        let left_out = vec![false; expected.len()];
+        self.write(move |tx| {
+            let id = row.insert(tx)?;
+            let outcome =
+                commit_lines(tx, id, statement, &expected, &left_out, prepared, file_name)?;
+            Ok((id, outcome))
+        })
+    }
+
+    /// The account the most recent import went into, so the import sheet
+    /// can offer it again. `None` before the first import.
+    pub fn last_imported_account(&self) -> Result<Option<AccountId>> {
+        self.read(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT account_id FROM imports ORDER BY id DESC LIMIT 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .map(AccountId))
+        })
+    }
+}
+
+/// What a commit works out from its statement before its write starts, so
+/// the write holds the lock only to match, number and insert.
+struct Prepared<'a> {
+    /// Each fingerprint split into its stem and occurrence index.
+    stems: Vec<Option<(&'a str, u64)>>,
+    /// Each line, by its position in the file, as the transaction it would
+    /// be stored as, oldest first.
+    oldest_first: Vec<(usize, Transaction)>,
+}
+
+impl<'a> Prepared<'a> {
+    fn new(statement: &'a Statement) -> Self {
+        let stems = statement
             .fingerprints()
             .iter()
             .map(split_occurrence)
             .collect();
-        let oldest_first: Vec<(usize, Transaction)> = statement
+        let oldest_first = statement
             .indices_oldest_first()
             .map(|index| {
                 let line = &statement.lines()[index];
@@ -287,65 +371,79 @@ impl Ledger {
                 (index, Transaction::from_statement_line(line, print))
             })
             .collect();
-
-        self.write(move |tx| {
-            check_currency(tx, account, statement)?;
-            let found = match_lines(tx, account, statement)?;
-            let changed = found.iter().zip(&preview.matches).any(|(now, then)| {
-                !now.same_kind(*then) && !matches!(now, LineMatch::AlreadyImported(_))
-            });
-            if changed {
-                return Err(Error::ImportPreviewOutdated);
-            }
-            let kept: Vec<bool> = found
-                .iter()
-                .zip(&preview.left_out)
-                .map(|(found, &left_out)| match found {
-                    LineMatch::New => true,
-                    LineMatch::PossibleDuplicate(_) => !left_out,
-                    LineMatch::AlreadyImported(_) => false,
-                })
-                .collect();
-            let mut renumbered = renumber_possible_duplicates(
-                tx,
-                account,
-                &found,
-                &kept,
-                statement.fingerprints(),
-                &stems,
-            )?;
-
-            let added = kept.iter().filter(|&&kept| kept).count();
-            let import = record_import(tx, account, file_name, added, found.len() - added)?;
-            let (indices, rows): (Vec<usize>, Vec<Transaction>) = oldest_first
-                .into_iter()
-                .filter(|(index, _)| kept[*index])
-                .map(|(index, mut row)| {
-                    if let Some(print) = renumbered.remove(&index) {
-                        row.fingerprint = print;
-                    }
-                    (index, row)
-                })
-                .unzip();
-            let ids = insert_transactions(tx, account, Some(import), &rows)?;
-
-            let mut stored = vec![None; found.len()];
-            for (index, id) in indices.into_iter().zip(ids) {
-                stored[index] = Some(id);
-            }
-            let lines = found
-                .iter()
-                .zip(stored)
-                .map(|(found, stored)| match (found, stored) {
-                    (_, Some(id)) => LineOutcome::Added(id),
-                    (LineMatch::AlreadyImported(id), None) => LineOutcome::AlreadyImported(*id),
-                    (LineMatch::PossibleDuplicate(id), None) => LineOutcome::LeftOut(*id),
-                    (LineMatch::New, None) => unreachable!("every new line is kept and stored"),
-                })
-                .collect();
-            Ok(ImportOutcome { import, lines })
-        })
+        Prepared {
+            stems,
+            oldest_first,
+        }
     }
+}
+
+/// The body of a commit, inside its write: matches the lines again, checks
+/// each still matches as `expected` (the matches the user saw), and stores
+/// the kept lines and the import. See [`Ledger::commit_import`] for the
+/// rules.
+fn commit_lines(
+    tx: &rusqlite::Transaction<'_>,
+    account: AccountId,
+    statement: &Statement,
+    expected: &[LineMatch],
+    left_out: &[bool],
+    prepared: Prepared<'_>,
+    file_name: &str,
+) -> Result<ImportOutcome> {
+    let Prepared {
+        stems,
+        oldest_first,
+    } = prepared;
+    let found = match_lines(tx, account, statement)?;
+    let changed = found
+        .iter()
+        .zip(expected)
+        .any(|(now, then)| !now.same_kind(*then) && !matches!(now, LineMatch::AlreadyImported(_)));
+    if changed {
+        return Err(Error::ImportPreviewOutdated);
+    }
+    let kept: Vec<bool> = found
+        .iter()
+        .zip(left_out)
+        .map(|(found, &left_out)| match found {
+            LineMatch::New => true,
+            LineMatch::PossibleDuplicate(_) => !left_out,
+            LineMatch::AlreadyImported(_) => false,
+        })
+        .collect();
+    let mut renumbered =
+        renumber_possible_duplicates(tx, account, &found, &kept, statement.fingerprints(), &stems)?;
+
+    let added = kept.iter().filter(|&&kept| kept).count();
+    let import = record_import(tx, account, file_name, added, found.len() - added)?;
+    let (indices, rows): (Vec<usize>, Vec<Transaction>) = oldest_first
+        .into_iter()
+        .filter(|(index, _)| kept[*index])
+        .map(|(index, mut row)| {
+            if let Some(print) = renumbered.remove(&index) {
+                row.fingerprint = print;
+            }
+            (index, row)
+        })
+        .unzip();
+    let ids = insert_transactions(tx, account, Some(import), &rows)?;
+
+    let mut stored = vec![None; found.len()];
+    for (index, id) in indices.into_iter().zip(ids) {
+        stored[index] = Some(id);
+    }
+    let lines = found
+        .iter()
+        .zip(stored)
+        .map(|(found, stored)| match (found, stored) {
+            (_, Some(id)) => LineOutcome::Added(id),
+            (LineMatch::AlreadyImported(id), None) => LineOutcome::AlreadyImported(*id),
+            (LineMatch::PossibleDuplicate(id), None) => LineOutcome::LeftOut(*id),
+            (LineMatch::New, None) => unreachable!("every new line is kept and stored"),
+        })
+        .collect();
+    Ok(ImportOutcome { import, lines })
 }
 
 /// Fails with [`Error::StatementCurrency`] if `statement` is in a currency
@@ -1274,6 +1372,117 @@ mod tests {
         assert_eq!(ledger.revision().unwrap(), before);
         assert!(stored(&ledger, account).is_empty());
         assert_eq!(import_rows(&ledger), 0);
+    }
+
+    fn account(name: &str, code: &str) -> Account {
+        Account::new(name, AccountKind::Current, currency(code), None).unwrap()
+    }
+
+    #[test]
+    fn importing_into_a_new_account_stores_the_account_and_every_line_in_one_write() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let lines = vec![
+            line(2, -450, "Costa", None),
+            line(1, -450, "Costa", None),
+            line(1, -450, "Costa", None),
+        ];
+
+        let (id, outcome) = ledger
+            .import_into_new_account(
+                &account("Everyday", "GBP"),
+                &statement(lines.clone()),
+                "nov.csv",
+            )
+            .unwrap();
+
+        assert_eq!(outcomes(&outcome), ["added", "added", "added"]);
+        let (_, accounts) = ledger.list_accounts().unwrap();
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].id, id);
+        assert_eq!(accounts[0].account.name(), "Everyday");
+        assert_eq!(stored(&ledger, id).len(), 3);
+        assert_eq!(import_rows(&ledger), 1);
+        assert_eq!(ledger.last_imported_account().unwrap(), Some(id));
+
+        // The account now holds the lines, so the same file adds nothing.
+        let again = import(&ledger, id, lines);
+        assert_eq!(outcomes(&again), ["already", "already", "already"]);
+    }
+
+    #[test]
+    fn importing_into_a_new_account_with_a_taken_name_writes_nothing() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        create_account(&ledger, "Everyday", "GBP");
+        let before = ledger.revision().unwrap();
+
+        let result = ledger.import_into_new_account(
+            &account("EVERYDAY", "GBP"),
+            &statement(vec![line(1, -450, "Costa", None)]),
+            "nov.csv",
+        );
+
+        assert!(
+            matches!(result, Err(Error::DuplicateAccountName { ref existing, .. }) if existing == "Everyday"),
+            "{result:?}"
+        );
+        assert_eq!(ledger.revision().unwrap(), before);
+        assert_eq!(ledger.list_accounts().unwrap().1.len(), 1);
+        assert_eq!(import_rows(&ledger), 0);
+    }
+
+    #[test]
+    fn importing_into_a_new_account_in_another_currency_writes_nothing() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let before = ledger.revision().unwrap();
+
+        let result = ledger.import_into_new_account(
+            &account("Euro", "EUR"),
+            &statement(vec![line(1, -450, "Costa", None)]),
+            "nov.csv",
+        );
+
+        assert!(
+            matches!(
+                result,
+                Err(Error::StatementCurrency { account, statement })
+                    if account == currency("EUR") && statement == currency("GBP")
+            ),
+            "{result:?}"
+        );
+        assert_eq!(ledger.revision().unwrap(), before);
+        assert!(ledger.list_accounts().unwrap().1.is_empty());
+    }
+
+    #[test]
+    fn an_empty_file_can_create_its_account() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let (id, outcome) = ledger
+            .import_into_new_account(
+                &account("Everyday", "JPY"),
+                &statement(Vec::new()),
+                "empty.csv",
+            )
+            .unwrap();
+        assert!(outcome.lines.is_empty());
+        assert_eq!(ledger.last_imported_account().unwrap(), Some(id));
+    }
+
+    #[test]
+    fn the_last_imported_account_is_the_one_the_newest_import_went_into() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        assert_eq!(ledger.last_imported_account().unwrap(), None);
+        let first = create_account(&ledger, "First", "GBP");
+        let second = create_account(&ledger, "Second", "GBP");
+        // Creating an account is not importing into it.
+        assert_eq!(ledger.last_imported_account().unwrap(), None);
+
+        import(&ledger, second, vec![line(1, -450, "Costa", None)]);
+        import(&ledger, first, vec![line(2, -450, "Costa", None)]);
+        assert_eq!(ledger.last_imported_account().unwrap(), Some(first));
+
+        // An import that adds nothing is still the latest.
+        import(&ledger, second, vec![line(1, -450, "Costa", None)]);
+        assert_eq!(ledger.last_imported_account().unwrap(), Some(second));
     }
 
     #[test]

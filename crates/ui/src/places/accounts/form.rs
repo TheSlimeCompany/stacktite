@@ -7,7 +7,7 @@
 //! free), belong to the view.
 
 use stacktite_core::{Account, AccountError, AccountKind, Currency, CurrencyError, Date, Money};
-use stacktite_ledger::{AccountBalances, Error as LedgerError};
+use stacktite_ledger::{AccountBalances, Error as LedgerError, StoredAccount};
 
 use crate::money;
 
@@ -205,6 +205,16 @@ fn first_currency() -> Currency {
 pub fn starting_currency(balances: &AccountBalances) -> Currency {
     balances
         .accounts
+        .iter()
+        .max_by_key(|account| account.id)
+        .map_or_else(first_currency, |account| account.account.currency())
+}
+
+/// The same choice from a plain list of accounts: the newest account's
+/// currency, or GBP when there are none. The import sheet's new account
+/// starts with it.
+pub fn newest_currency(accounts: &[StoredAccount]) -> Currency {
+    accounts
         .iter()
         .max_by_key(|account| account.id)
         .map_or_else(first_currency, |account| account.account.currency())
@@ -453,6 +463,11 @@ mod tests {
         }
         // "Apple" lists first but was added last.
         assert_eq!(currency(&ledger), "JPY");
+        assert_eq!(
+            newest_currency(&ledger.list_accounts().unwrap().1).code(),
+            "JPY"
+        );
+        assert_eq!(newest_currency(&[]).code(), "GBP");
     }
 
     #[test]

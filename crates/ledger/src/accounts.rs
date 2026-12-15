@@ -76,32 +76,8 @@ impl Ledger {
     /// [`Error::DuplicateAccountName`] if a stored account's name is the same
     /// as this one in that sense; `name_key` says exactly what counts.
     pub fn create_account(&self, account: &Account) -> Result<AccountId> {
-        let key = name_key(account.name());
-        let opening = account.opening_balance();
-        let minor = opening.map(|balance| balance.amount.minor());
-        let on = opening.map(|balance| balance.on.to_iso_string());
-        self.write(|tx| {
-            if let Some(existing) = name_taken(tx, &key)? {
-                return Err(Error::DuplicateAccountName {
-                    name: account.name().to_owned(),
-                    existing,
-                });
-            }
-            tx.execute(
-                "INSERT INTO accounts
-                     (name, name_key, kind, currency, opening_balance_minor, opening_balance_on)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![
-                    account.name(),
-                    key,
-                    account.kind().code(),
-                    account.currency().code(),
-                    minor,
-                    on,
-                ],
-            )?;
-            Ok(AccountId(tx.last_insert_rowid()))
-        })
+        let row = NewAccount::new(account);
+        self.write(|tx| row.insert(tx))
     }
 
     /// Every account, with the [`Revision`] they were read at. A view polls
@@ -209,6 +185,55 @@ fn totals(accounts: &[AccountBalance]) -> Result<Vec<CurrencyTotal>> {
     }
     totals.sort_by(|a, b| a.total.currency().code().cmp(b.total.currency().code()));
     Ok(totals)
+}
+
+/// An account ready to be stored: everything [`Ledger::create_account`]
+/// works out before its write starts, so the write itself only checks the
+/// name and inserts. Shared with importing into a new account, so both store
+/// an account by the same rules.
+pub(crate) struct NewAccount<'a> {
+    account: &'a Account,
+    key: String,
+    opening_minor: Option<i64>,
+    opening_on: Option<String>,
+}
+
+impl<'a> NewAccount<'a> {
+    pub(crate) fn new(account: &'a Account) -> Self {
+        let opening = account.opening_balance();
+        NewAccount {
+            account,
+            key: name_key(account.name()),
+            opening_minor: opening.map(|balance| balance.amount.minor()),
+            opening_on: opening.map(|balance| balance.on.to_iso_string()),
+        }
+    }
+
+    /// Stores the account inside `tx` and returns its id, or fails with
+    /// [`Error::DuplicateAccountName`] as [`Ledger::create_account`] does.
+    pub(crate) fn insert(&self, tx: &Transaction<'_>) -> Result<AccountId> {
+        let account = self.account;
+        if let Some(existing) = name_taken(tx, &self.key)? {
+            return Err(Error::DuplicateAccountName {
+                name: account.name().to_owned(),
+                existing,
+            });
+        }
+        tx.execute(
+            "INSERT INTO accounts
+                 (name, name_key, kind, currency, opening_balance_minor, opening_balance_on)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                account.name(),
+                self.key,
+                account.kind().code(),
+                account.currency().code(),
+                self.opening_minor,
+                self.opening_on,
+            ],
+        )?;
+        Ok(AccountId(tx.last_insert_rowid()))
+    }
 }
 
 /// The text that must be unique among account names. Two names are the

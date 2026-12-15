@@ -12,10 +12,12 @@
 pub mod button;
 pub mod empty_state;
 pub mod icon;
+pub mod import_sheet;
 pub mod input;
 pub mod money;
 pub mod places;
 pub mod segmented;
+pub mod select;
 pub mod sidebar;
 pub mod theme;
 pub mod watch;
@@ -51,13 +53,7 @@ pub fn run(ledger: Ledger) {
         if let Err(err) = theme::load_fonts(cx) {
             eprintln!("stacktite: could not load the embedded fonts: {err:#}");
         }
-        bind_keys(cx);
-        input::bind_keys(cx);
-        button::bind_keys(cx);
-        segmented::bind_keys(cx);
-        places::bind_keys(cx);
-        places::accounts::bind_keys(cx);
-        sidebar::bind_keys(cx);
+        bind_all_keys(cx);
         let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
         cx.open_window(
             WindowOptions {
@@ -69,6 +65,21 @@ pub fn run(ledger: Ledger) {
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+
+/// Registers every key binding in the app: the shell's and each component's.
+/// [`run`] calls it once at start-up; examples that show a component in a
+/// window of their own call it too.
+pub fn bind_all_keys(cx: &mut App) {
+    bind_keys(cx);
+    input::bind_keys(cx);
+    button::bind_keys(cx);
+    segmented::bind_keys(cx);
+    select::bind_keys(cx);
+    places::bind_keys(cx);
+    places::accounts::bind_keys(cx);
+    sidebar::bind_keys(cx);
+    import_sheet::bind_keys(cx);
 }
 
 /// Tab and Shift-Tab, which GPUI leaves to the app.
