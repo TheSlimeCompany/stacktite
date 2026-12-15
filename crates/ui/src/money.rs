@@ -61,7 +61,7 @@ pub fn format(money: Money) -> String {
 }
 
 /// `whole`, a run of ASCII digits, with a comma between each group of three.
-fn group(whole: &str) -> String {
+pub(crate) fn group(whole: &str) -> String {
     let mut grouped = String::with_capacity(whole.len() + whole.len() / 3);
     for (index, digit) in whole.chars().enumerate() {
         if index > 0 && (whole.len() - index).is_multiple_of(3) {

@@ -8,6 +8,7 @@ edition = "2024"
 
 [workspace.dependencies]
 stacktite-core = { path = "crates/core" }
+stacktite-import = { path = "crates/import" }
 stacktite-ledger = { path = "crates/ledger" }
 stacktite-ui = { path = "crates/ui" }
 
