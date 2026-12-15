@@ -17,12 +17,12 @@ Domain terms (statement, fingerprint, posted date and so on) are defined in [GLO
 
 These mistakes do lasting damage or are hard to notice. Most are covered in more detail below.
 
-1. **Touching the real database.** `cargo run` and `cargo run -- mcp` open `$XDG_DATA_HOME/stacktite/stacktite.db`, which is the user's real financial data. Always run the binary with a throwaway data directory, as the Commands section shows. On macOS and Windows the path can't be overridden yet, so don't run the binary there. Never read, copy or modify the real file, not even to look at it; tests use `Ledger::open_in_memory()` or a `tempfile` directory.
+1. **Touching the real database.** `cargo run` opens `$XDG_DATA_HOME/stacktite/stacktite.db`, which is the user's real financial data, and `cargo run -- mcp` will too once the server exists. Always run the binary with a throwaway data directory, as the Commands section shows. On macOS and Windows the path can't be overridden yet, so don't run the binary there. Never read, copy or modify the real file, not even to look at it; tests use `Ledger::open_in_memory()` or a `tempfile` directory.
 2. **Killing by pattern.** Never `pkill`, `killall` or `kill` a PID you found by matching a name or path such as `stacktite`. The user's own app may be running against their real database, perhaps in the middle of a write, and other agents and worktrees may be running their own copies. Kill only a PID you captured when you started the process.
 3. **Editing a committed migration.** Migrations are forward-only. A user's database may already have run the old one, and it will never run your edit.
 4. **Adding a network call.** No telemetry, analytics, crash reporting or fetches of any kind. The app must work fully offline.
 5. **Printing to stdout from `stacktite mcp` code.** stdout carries the MCP protocol, and a stray line breaks every AI client connected to it.
-6. **Calling `read` or `write` inside a `read` or `write` closure.** It panics by design, because it would otherwise deadlock.
+6. **Calling `read` or `write` inside a `read` or `write` closure** when writing a use case in `ledger`. It panics by design, because it would otherwise deadlock.
 
 ## Commands
 
@@ -32,9 +32,12 @@ XDG_DATA_HOME="$(mktemp -d)" cargo run         # open the desktop app on a throw
 XDG_DATA_HOME="$(mktemp -d)" cargo run -- mcp  # MCP server over stdio (not implemented yet)
 cargo test --workspace                         # all tests
 cargo test -p stacktite-ledger                 # one crate's tests
+cargo run -p stacktite-ui --example text_input # one component in a window; opens no database
 cargo fmt --check                              # formatting
 cargo clippy --workspace --all-targets -- -D warnings
 ```
+
+On Linux every one of these needs the system libraries listed under [Linux](README.md#linux) in the README, or the build fails in `yeslogic-fontconfig-sys`. On NixOS, run them inside the `nix-shell` given there.
 
 Before you call a change done, run `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`, and make sure all three pass. Run the smallest relevant test first while iterating.
 
@@ -50,7 +53,7 @@ The most likely defect is a change that works on the path you tested and is miss
 - **Money.** More than one currency, negative and zero amounts, and currencies with no or three decimal places (JPY, KWD).
 - **Importers.** A change to statements, statement lines or fingerprints needs a decision for every bank format we parse.
 - **Reverse states.** Every way in needs a way out and a way to see it: what the user can add, they can remove; what an AI client proposes, the user can accept or reject. A one-way door is a bug unless the design says otherwise.
-- **Docs.** Check whether the change makes this file, the README, `GLOSSARY.md` or an ADR inaccurate. See [Keeping docs accurate](#keeping-docs-accurate).
+- **Docs.** Check whether the change makes this file, the README, `VISION.md`, `GLOSSARY.md` or an ADR inaccurate. See [Keeping docs accurate](#keeping-docs-accurate).
 
 ## Architecture rules
 
@@ -61,19 +64,20 @@ The crate boundaries are deliberate. Don't cross them to save a few lines.
 | `stacktite-core` | nothing but small utility crates | do any I/O |
 | `stacktite-import` | `core` | touch the database or the filesystem; it parses the bytes it is handed |
 | `stacktite-ledger` | `core` | know about the UI or MCP |
-| `stacktite-ui`, `stacktite-mcp`, `stacktite` (binary) | `ledger`, `core`, `import` | run SQL or open the database themselves |
+| `stacktite-ui`, `stacktite-mcp` | `ledger`, `core`, `import` | run SQL or open the database themselves |
+| `stacktite` (binary) | `ui`, `mcp`, `ledger` | do more than pick the frontend, open the `Ledger` and hand it over |
 
-- **The ledger is the only data API** (ADR-0002). Frontends call use-case methods on `stacktite_ledger::Ledger`, such as `spending_summary` or `commit_import`. If a frontend needs a new query or report, add a use case to `ledger`, even if only one frontend uses it. This keeps the app and the MCP server reporting the same numbers.
+- **The ledger is the only data API** (ADR-0002). Frontends call use-case methods on `stacktite_ledger::Ledger`, such as `list_accounts` or `list_transactions`. If a frontend needs a new query or report, add a use case to `ledger`, even if only one frontend uses it. This keeps the app and the MCP server reporting the same numbers.
 - **One SQLite file, shared by several processes** (ADR-0001). The app and one `stacktite mcp` process per AI client open the same WAL-mode database with no daemon between them. Don't add a server, a lock file or IPC.
 
 ## Working in `ledger`
 
 - Writes happen only inside `Ledger::write`, whose closure is synchronous. Keep write transactions short: another process may be waiting on the lock (busy timeout 5 s). Never do I/O, parsing or anything slow inside a write closure; prepare the data first.
-- Never call `read` or `write` on any `Ledger` from inside a `read` or `write` closure. It panics by design, because it would otherwise deadlock. Helpers that a use case composes take `&Connection` or `&Transaction`, never `&Ledger`.
+- Helpers that a use case composes take `&Connection` or `&Transaction`, never `&Ledger`, so they can't nest a `read` or `write`.
 - Use cases that load data for a view return the `Revision` they read at (see `read_with_revision`), so the view can poll `Ledger::revision()` and reload when it changes.
 - `Ledger` calls block on SQLite. The UI must call them from the background executor, never the main thread.
-- **Migrations are forward-only.** Append a new entry to `MIGRATIONS` in `crates/ledger/src/migrations.rs`. Never edit, reorder or delete a migration that has been committed: a user's database may already have run it.
-- **Ids are never reused** ([ADR-0004](docs/adr/0004-ids-are-never-reused.md)). A table whose ids leave the ledger declares its key as `INTEGER PRIMARY KEY AUTOINCREMENT`.
+- **To change the schema, append a new entry to `MIGRATIONS`** in `crates/ledger/src/migrations.rs`. Foreign key actions such as `ON DELETE CASCADE` don't fire while a migration runs ([ADR-0004](docs/adr/0004-ids-are-never-reused.md)), so a migration that deletes parent rows must delete their children itself.
+- **Ids are never reused** (ADR-0004). A table whose ids leave the ledger declares its key as `INTEGER PRIMARY KEY AUTOINCREMENT`.
 - Aggregations for charts and reports belong in SQL, not in Rust loops over every row.
 
 ## Money
@@ -89,7 +93,7 @@ The crate boundaries are deliberate. Don't cross them to save a few lines.
 
 ## The MCP server
 
-- stdout carries the MCP protocol. Never print to stdout from `stacktite mcp` code paths; logs and diagnostics go to stderr.
+- Logs and diagnostics go to stderr, because stdout carries the MCP protocol.
 - Tools are read-only by default and expose curated reports and views, never raw tables. A free-form query tool must use a separate read-only connection against curated views.
 - Respect the privacy policy and record every tool call in the audit log, once those exist. A tool that bypasses either is a bug.
 - An AI client can only propose changes. Proposals go to the app's Review queue and change nothing until the user accepts them.
@@ -98,15 +102,17 @@ The crate boundaries are deliberate. Don't cross them to save a few lines.
 
 ## The desktop app
 
-- The UI is built on raw GPUI, pinned exactly (`gpui = "=0.3.0"`) because its API still moves. Don't change the version without being asked, and when you do, fix every break in the same change.
-- Don't add GPUI Kit or `gpui-component`; their styling fights the design. If a behaviour such as text input with IME or a combobox is needed, check whether a `gpui-base` release built on official `gpui` exists, and ask first.
+- The UI is built on raw GPUI, pinned exactly (`gpui` and `gpui_platform` at `=0.3.0`) because its API still moves. Don't change the version without being asked, and when you do, fix every break in the same change.
+- On Linux only the Wayland backend builds. The root `Cargo.toml` says why `x11` is off; don't try to turn it on.
+- Don't add GPUI Kit or `gpui-component`; their styling fights the design. The text input, with IME, is our own (`crates/ui/src/input.rs`): extend it, don't replace it. If another behaviour of that size, such as a combobox, is needed, check whether a `gpui-base` release built on official `gpui` exists, and ask first.
 - The design reference is the **stacktite** Paper file, page "Design system": <https://app.paper.design/file/01M9KXSZTZJCSFPMXKHQN434RN/p-1-0>. It holds the foundations and design tokens (colours, type scale, spacing, radii, column widths; Inter and JetBrains Mono) and a spec board for each component and screen. Each spec board ends with its rules; follow them.
-- The app has exactly four places in the nav: Home, Ledger, Trends and Accounts (⌘1–⌘4). Review is a sheet that opens over any place, MCP settings live in Settings, and Review, Import and Settings are actions at the foot of the sidebar, not places. Adding a fifth place is a design change, not a code decision.
+- The app has exactly four places in the nav: Home, Ledger, Trends and Accounts (⌘1–⌘4). Review is a sheet that opens over any place, MCP settings live in Settings, and Review, Import and Settings are actions at the foot of the sidebar, not places. Adding a fifth place is a design change, not a code decision. Shortcuts written with ⌘ use Ctrl off macOS, as the input's key bindings do.
 - When the Paper MCP tools are available, take exact sizes, colours and spacing from the design with them (tokens, `get_computed_styles`, `get_jsx`), not from screenshots.
 - Views get small view models from the ledger. Don't hold rows or connections in views.
 - Draw only when something has changed. Don't call `cx.notify()` or `window.request_animation_frame()` on a timer or every frame: GPUI renders on the GPU, and an animation that never stops keeps it busy and drains the battery. An animation that runs only while something happens, such as a short transition, is fine. Polling `Ledger::revision()` is fine too, as long as the view reloads and notifies only when the revision has moved.
 - Long lists, such as an account's transactions, render only the rows on screen. Use GPUI's `uniform_list` for rows of one height or `list` for rows of varying height, rather than building an element for every row.
-- Before you hand back a change the user can see, run the app on a throwaway database (see Commands) and use the feature as someone would. Compare layout, spacing, type and every state with its spec board, and fix what is off. Put only synthetic data in that database. If you can't run the app, for example because there is no display, say so in your handoff rather than skipping the check without a word.
+- Before you hand back a change the user can see, run the app on a throwaway database (see Commands) and use the feature as someone would. Compare layout, spacing, type and every state with its spec board, and fix what is off. Put only synthetic data in that database. If you can't run the app or can't see its window, for example because there is no display or the desktop refuses scripted screenshots (GNOME does), say so in your handoff and list what the developer should check by eye, rather than skipping the check without a word.
+- Keep UI logic testable without a window, as `crates/ui/src/input/edit.rs` does. GPUI's own test harness (`TestAppContext`) is not available here: its `test-support` feature turns on `x11`.
 
 ## GPUI documentation
 
@@ -117,8 +123,7 @@ The crate boundaries are deliberate. Don't cross them to save a few lines.
 ## Privacy and data
 
 - Never commit real financial data. Test fixtures and examples use synthetic accounts, payees and amounts.
-- Never add telemetry, analytics, crash reporting or any network call. The app must work fully offline.
-- Never read, copy or modify the user's real database (`~/.local/share/stacktite/stacktite.db` on Linux) while developing. Use `Ledger::open_in_memory()` or a `tempfile` directory in tests, and a throwaway `XDG_DATA_HOME` when you run the binary.
+- The rules on the real database and on network calls are in [Ways to hurt yourself](#ways-to-hurt-yourself).
 
 ## Code style
 
@@ -133,15 +138,16 @@ The crate boundaries are deliberate. Don't cross them to save a few lines.
 
 - Imperative summary line under about 60 characters, such as `Add Ledger::read_with_revision`. Add a body when the reason isn't obvious; it explains why, not what.
 - One logical change per commit. Don't commit, push or rewrite history unless asked.
+- Stacktite's tickets live in its own project in Linear (team Slime). The team's other projects belong to a different product and share the `SLI-` prefix, so check a ticket's project before you cite or close it.
 - Name the Linear tickets a change completes with `Fixes SLI-123` (one line per ticket) in the commit body and the PR description. `Refs` only links a ticket; Linear won't close it.
 - Whoever merges work into `main` moves every ticket it completes to Done in Linear in the same step. Linear only closes tickets on merged PRs, so a branch merged locally closes none, and a PR whose branch names several tickets may close none either. Check each ticket's "Done when" list first, and leave a ticket open if any item isn't met.
 
 ## Decisions and local files
 
 - `docs/adr/` holds the architecture decision records. Read the ones that touch your change before changing storage, crate boundaries, import matching or ids. When you make a decision that is hard to reverse, propose a new ADR.
-- `.agents/skills/` holds locally installed agent skills (domain modelling, codebase design, Rust best practices). It is gitignored, so it may be missing from a fresh clone.
+- `.agents/skills/` holds locally installed agent skills. It is gitignored, so it may be missing from a fresh clone.
 
-If you settle on a domain term (for example, what counts as a "transfer" or a "pending" transaction), record it in `GLOSSARY.md` at the root, creating the file if it doesn't exist yet.
+If you settle on a domain term (for example, what counts as a "transfer"), record it in [GLOSSARY.md](GLOSSARY.md).
 
 ## Keeping docs accurate
 
