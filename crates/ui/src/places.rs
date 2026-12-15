@@ -6,8 +6,11 @@
 //! and the tests hold it to four. Review is a sheet that opens over any place,
 //! and Import and Settings are actions, so none of them is a place.
 //!
-//! This module holds what a place is and how the keyboard reaches it. It must
-//! not draw anything: the sidebar and the shell do that.
+//! This module holds what a place is and how the keyboard reaches it, and
+//! nothing here draws: the sidebar and the shell do that. A place that has
+//! its own view keeps it in a submodule, such as [`accounts`].
+
+pub mod accounts;
 
 use gpui::{Action, KeyBinding, actions};
 

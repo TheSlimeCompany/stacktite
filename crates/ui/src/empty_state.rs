@@ -2,14 +2,16 @@
 //! in a well, one plain sentence of fact as the title, and one sentence under
 //! it. It sits on ground, where the content would be.
 //!
-//! The board allows at most one primary button under the text. None is drawn
-//! yet, because no action that fills a place works yet, and the app never
-//! shows a button that does nothing. Add it here when one does.
+//! The board allows at most one primary button under the text, in the large
+//! size, 8px further down than the gap ([`EmptyState::action`]). Give one
+//! only when its action works: the app never shows a button that does
+//! nothing.
 //!
 //! This module draws only; the view that uses it decides when it shows.
 
 use gpui::{App, IntoElement, Pixels, RenderOnce, SharedString, Window, div, prelude::*, px};
 
+use crate::button::Button;
 use crate::icon::Icon;
 use crate::theme;
 
@@ -26,6 +28,7 @@ pub struct EmptyState {
     icon: Icon,
     title: SharedString,
     body: SharedString,
+    action: Option<Button>,
 }
 
 impl EmptyState {
@@ -36,7 +39,14 @@ impl EmptyState {
             icon,
             title: title.into(),
             body: body.into(),
+            action: None,
         }
+    }
+
+    /// The one way to fill the place: a primary button, drawn large.
+    pub fn action(mut self, button: Button) -> Self {
+        self.action = Some(button.large());
+        self
     }
 }
 
@@ -81,6 +91,10 @@ impl RenderOnce for EmptyState {
                             .text_center()
                             .child(self.body),
                     ),
+            )
+            .children(
+                self.action
+                    .map(|button| div().pt(theme::SPACING_2).child(button)),
             )
     }
 }

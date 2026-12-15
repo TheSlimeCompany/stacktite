@@ -14,7 +14,7 @@ mod import;
 mod migrations;
 mod transactions;
 
-pub use accounts::{AccountId, StoredAccount};
+pub use accounts::{AccountBalance, AccountBalances, AccountId, CurrencyTotal, StoredAccount};
 pub use import::{ImportId, ImportOutcome, ImportPreview, LineMatch, LineOutcome};
 pub use transactions::{
     MAX_PAGE_SIZE, StoredTransaction, TransactionCursor, TransactionId, TransactionPage,
@@ -52,6 +52,10 @@ pub enum Error {
     /// No account has this id.
     #[error("there is no account with id {0}")]
     UnknownAccount(AccountId),
+    /// An account's balance, or the total of every account in one currency,
+    /// is too large to hold in minor units.
+    #[error("a balance in {0} is too large to hold")]
+    BalanceOverflow(stacktite_core::Currency),
     /// An account holds one currency, so every transaction in it must be in
     /// that currency. `index` is the zero-based position, in the slice given
     /// to `insert_transactions`, of the first transaction in another currency.

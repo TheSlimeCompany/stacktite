@@ -28,12 +28,16 @@ pub enum Icon {
     Storage,
     /// A file coming in, in the "nothing yet" empty state. 24 px grid, 2 stroke.
     Import,
+    /// Add, in a quiet button such as "Add an account". 24 px grid, 1.75 stroke.
+    Plus,
+    /// A field's error, before the sentence under it. 24 px grid, 2 stroke.
+    Error,
 }
 
 impl Icon {
     /// Every icon, so the tests can check each one parses.
     #[cfg(test)]
-    const ALL: [Icon; 7] = [
+    const ALL: [Icon; 9] = [
         Icon::Mark,
         Icon::Home,
         Icon::Ledger,
@@ -41,6 +45,8 @@ impl Icon {
         Icon::Accounts,
         Icon::Storage,
         Icon::Import,
+        Icon::Plus,
+        Icon::Error,
     ];
 
     /// The SVG source.
@@ -53,6 +59,8 @@ impl Icon {
             Icon::Accounts => include_bytes!("../assets/icons/accounts.svg"),
             Icon::Storage => include_bytes!("../assets/icons/storage.svg"),
             Icon::Import => include_bytes!("../assets/icons/import.svg"),
+            Icon::Plus => include_bytes!("../assets/icons/plus.svg"),
+            Icon::Error => include_bytes!("../assets/icons/error.svg"),
         }
     }
 

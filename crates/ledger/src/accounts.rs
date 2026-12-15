@@ -1,8 +1,10 @@
-//! Use cases for accounts: creating one and listing them.
+//! Use cases for accounts: creating one, listing them, and listing them with
+//! their balances.
 //!
 //! The `accounts` table belongs to this module. Its rows are only read and
 //! written here, and only through [`Ledger::write`] and
-//! [`Ledger::read_with_revision`].
+//! [`Ledger::read_with_revision`]. Balances read the `transactions` table
+//! too, but only to sum it.
 
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
@@ -29,6 +31,40 @@ impl std::fmt::Display for AccountId {
 pub struct StoredAccount {
     pub id: AccountId,
     pub account: Account,
+}
+
+/// A stored account with its balance, from [`Ledger::list_account_balances`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountBalance {
+    pub id: AccountId,
+    pub account: Account,
+    /// The opening balance plus every transaction posted after its day, or,
+    /// when the account has no opening balance, the sum of all its
+    /// transactions (see [`OpeningBalance`]). Always in the account's own
+    /// currency. Whether the account has a starting point is
+    /// `account.opening_balance().is_some()`, so a view can say when the
+    /// figure is only a running total.
+    pub balance: Money,
+}
+
+/// The balances of every account in one currency, added up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CurrencyTotal {
+    /// How many accounts are in this currency.
+    pub accounts: usize,
+    /// Their balances added together, in this currency.
+    pub total: Money,
+}
+
+/// Every account with its balance, and the balances totalled per currency.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AccountBalances {
+    /// In the order of [`Ledger::list_accounts`].
+    pub accounts: Vec<AccountBalance>,
+    /// One total for each currency that has an account, ordered by currency
+    /// code. Amounts in different currencies are never added together, so
+    /// there is no grand total.
+    pub totals: Vec<CurrencyTotal>,
 }
 
 impl Ledger {
@@ -88,6 +124,91 @@ impl Ledger {
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
+
+    /// Every account with its balance, in the order of
+    /// [`list_accounts`](Self::list_accounts), plus one total per currency,
+    /// with the [`Revision`] they were read at.
+    ///
+    /// SQL sums each account's transactions, using the index on
+    /// `(account_id, posted)`, so no transaction is loaded. An account's
+    /// balance is its opening balance plus the transactions posted after the
+    /// opening day; transactions on or before that day are already in the
+    /// opening balance. Without an opening balance it is the sum of all its
+    /// transactions.
+    ///
+    /// Fails with [`Error::BalanceOverflow`] if a balance or a currency's
+    /// total doesn't fit in an `i64` of minor units. SQLite reports a sum of
+    /// transactions that overflows on its own as [`Error::Sqlite`].
+    pub fn list_account_balances(&self) -> Result<(Revision, AccountBalances)> {
+        self.read_with_revision(|conn: &Connection| {
+            let mut statement = conn.prepare(
+                "SELECT a.id, a.name, a.kind, a.currency,
+                        a.opening_balance_minor, a.opening_balance_on,
+                        (SELECT SUM(t.amount_minor)
+                         FROM transactions t
+                         WHERE t.account_id = a.id
+                           AND (a.opening_balance_on IS NULL
+                                OR t.posted > a.opening_balance_on))
+                 FROM accounts a
+                 ORDER BY a.name_key, a.id",
+            )?;
+            let rows = statement.query_map([], |row| {
+                Ok((stored_account(row)?, row.get::<_, Option<i64>>(6)?))
+            })?;
+            let mut accounts = Vec::new();
+            for row in rows {
+                let (stored, sum) = row?;
+                accounts.push(with_balance(stored, sum.unwrap_or(0))?);
+            }
+            let totals = totals(&accounts)?;
+            Ok(AccountBalances { accounts, totals })
+        })
+    }
+}
+
+/// `stored` with its balance: its opening balance, if any, plus `sum`, the
+/// minor units of the transactions that count towards it.
+fn with_balance(stored: StoredAccount, sum: i64) -> Result<AccountBalance> {
+    let currency = stored.account.currency();
+    let opening = stored
+        .account
+        .opening_balance()
+        .map_or(0, |opening| opening.amount.minor());
+    let minor = opening
+        .checked_add(sum)
+        .ok_or(Error::BalanceOverflow(currency))?;
+    Ok(AccountBalance {
+        id: stored.id,
+        account: stored.account,
+        balance: Money::from_minor(minor, currency),
+    })
+}
+
+/// The balances of `accounts` added up per currency, ordered by currency
+/// code. Each total only ever adds amounts in its own currency.
+fn totals(accounts: &[AccountBalance]) -> Result<Vec<CurrencyTotal>> {
+    let mut totals: Vec<CurrencyTotal> = Vec::new();
+    for account in accounts {
+        let currency = account.balance.currency();
+        match totals
+            .iter_mut()
+            .find(|total| total.total.currency() == currency)
+        {
+            Some(total) => {
+                total.accounts += 1;
+                total.total = total
+                    .total
+                    .checked_add(account.balance)
+                    .map_err(|_| Error::BalanceOverflow(currency))?;
+            }
+            None => totals.push(CurrencyTotal {
+                accounts: 1,
+                total: account.balance,
+            }),
+        }
+    }
+    totals.sort_by(|a, b| a.total.currency().code().cmp(b.total.currency().code()));
+    Ok(totals)
 }
 
 /// The text that must be unique among account names. Two names are the
@@ -639,6 +760,233 @@ mod tests {
             );
         }
         assert!(listed(&ledger).is_empty());
+    }
+
+    /// A transaction of `minor` units of `code` on `posted`, with a
+    /// fingerprint made unique by `n`.
+    fn transaction(posted: &str, minor: i64, code: &str, n: usize) -> stacktite_core::Transaction {
+        stacktite_core::Transaction {
+            posted: Date::from_iso(posted).unwrap(),
+            amount: Money::from_minor(minor, currency(code)),
+            payee: "Shop".to_owned(),
+            memo: None,
+            fingerprint: stacktite_core::Fingerprint::from_text(format!("{posted}|{minor}|{n}")),
+            bank_transaction_id: None,
+        }
+    }
+
+    /// Stores `account` with `transactions`, given as (posted, minor units).
+    fn account_with(ledger: &Ledger, account: &Account, transactions: &[(&str, i64)]) -> AccountId {
+        let id = ledger.create_account(account).unwrap();
+        let code = account.currency().code().to_owned();
+        let transactions: Vec<_> = transactions
+            .iter()
+            .enumerate()
+            .map(|(n, &(posted, minor))| transaction(posted, minor, &code, n))
+            .collect();
+        ledger
+            .write(|tx| crate::transactions::insert_transactions(tx, id, None, &transactions))
+            .unwrap();
+        id
+    }
+
+    fn with_opening(name: &str, code: &str, minor: i64, on: &str) -> Account {
+        let c = currency(code);
+        let opening = OpeningBalance {
+            amount: Money::from_minor(minor, c),
+            on: Date::from_iso(on).unwrap(),
+        };
+        Account::new(name, AccountKind::Current, c, Some(opening)).unwrap()
+    }
+
+    fn balances(ledger: &Ledger) -> AccountBalances {
+        ledger.list_account_balances().unwrap().1
+    }
+
+    #[test]
+    fn no_accounts_have_no_balances_and_no_totals() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        assert_eq!(balances(&ledger), AccountBalances::default());
+    }
+
+    #[test]
+    fn a_balance_is_the_opening_balance_plus_transactions_after_its_day() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let id = account_with(
+            &ledger,
+            &with_opening("Everyday", "GBP", 100_000, "2026-11-30"),
+            &[
+                ("2026-11-29", -5_000), // before the opening day: already counted
+                ("2026-11-30", -2_500), // on the opening day: already counted
+                ("2026-12-01", -1_250),
+                ("2026-12-02", 300),
+            ],
+        );
+
+        let listed = balances(&ledger);
+        assert_eq!(listed.accounts.len(), 1);
+        assert_eq!(listed.accounts[0].id, id);
+        assert_eq!(
+            listed.accounts[0].balance,
+            Money::from_minor(100_000 - 1_250 + 300, currency("GBP"))
+        );
+    }
+
+    #[test]
+    fn without_an_opening_balance_the_balance_sums_every_transaction() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        account_with(
+            &ledger,
+            &account("Wallet", AccountKind::Cash, "GBP"),
+            &[("1999-01-01", -100), ("2026-12-01", 2_000)],
+        );
+        let listed = balances(&ledger);
+        assert_eq!(listed.accounts[0].account.opening_balance(), None);
+        assert_eq!(
+            listed.accounts[0].balance,
+            Money::from_minor(1_900, currency("GBP"))
+        );
+    }
+
+    #[test]
+    fn an_account_with_no_transactions_has_its_opening_balance_or_zero() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        ledger
+            .create_account(&with_opening("Card", "GBP", -12_345, "2026-12-01"))
+            .unwrap();
+        ledger
+            .create_account(&account("Wallet", AccountKind::Cash, "GBP"))
+            .unwrap();
+        let listed = balances(&ledger);
+        let figures: Vec<i64> = listed.accounts.iter().map(|a| a.balance.minor()).collect();
+        assert_eq!(figures, [-12_345, 0]);
+    }
+
+    #[test]
+    fn balances_keep_each_accounts_currency_and_exponent() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        account_with(
+            &ledger,
+            &with_opening("A yen", "JPY", 1_000, "2026-01-01"),
+            &[("2026-02-01", -1)],
+        );
+        account_with(
+            &ledger,
+            &with_opening("B dinar", "KWD", 1_000, "2026-01-01"),
+            &[("2026-02-01", -1)],
+        );
+        let listed = balances(&ledger);
+        let figures: Vec<String> = listed
+            .accounts
+            .iter()
+            .map(|a| format!("{} {}", a.balance.currency(), a.balance.to_decimal_string()))
+            .collect();
+        assert_eq!(figures, ["JPY 999", "KWD 0.999"]);
+    }
+
+    #[test]
+    fn totals_add_up_each_currency_apart_from_the_others() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        account_with(
+            &ledger,
+            &with_opening("Current", "GBP", 200_000, "2026-11-30"),
+            &[("2026-12-01", -50_000)],
+        );
+        account_with(
+            &ledger,
+            &with_opening("Card", "GBP", -30_000, "2026-11-30"),
+            &[],
+        );
+        account_with(
+            &ledger,
+            &with_opening("Euro", "EUR", 1_000, "2026-11-30"),
+            &[],
+        );
+
+        let listed = balances(&ledger);
+        assert_eq!(
+            listed.totals,
+            [
+                CurrencyTotal {
+                    accounts: 1,
+                    total: Money::from_minor(1_000, currency("EUR")),
+                },
+                CurrencyTotal {
+                    accounts: 2,
+                    total: Money::from_minor(120_000, currency("GBP")),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_balance_too_large_to_hold_is_an_error_not_a_wrong_figure() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        account_with(
+            &ledger,
+            &with_opening("Huge", "GBP", i64::MAX, "2026-01-01"),
+            &[("2026-02-01", 1)],
+        );
+        let result = ledger.list_account_balances();
+        assert!(
+            matches!(result, Err(Error::BalanceOverflow(c)) if c == currency("GBP")),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn a_total_too_large_to_hold_is_an_error_not_a_wrong_figure() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        for name in ["A", "B"] {
+            ledger
+                .create_account(&with_opening(name, "GBP", i64::MAX, "2026-01-01"))
+                .unwrap();
+        }
+        let result = ledger.list_account_balances();
+        assert!(
+            matches!(result, Err(Error::BalanceOverflow(_))),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn balances_are_listed_in_account_order_with_the_revision_read_at() {
+        let file = TempLedger::new();
+        for ledger in [file.ledger.clone(), Ledger::open_in_memory().unwrap()] {
+            for name in ["Zebra", "apple", "Banana"] {
+                ledger
+                    .create_account(&account(name, AccountKind::Savings, "EUR"))
+                    .unwrap();
+            }
+            let (revision, listed) = ledger.list_account_balances().unwrap();
+            assert_eq!(revision, ledger.revision().unwrap());
+            let names: Vec<&str> = listed.accounts.iter().map(|a| a.account.name()).collect();
+            assert_eq!(names, ["apple", "Banana", "Zebra"]);
+        }
+    }
+
+    #[test]
+    fn balances_see_transactions_added_by_another_process() {
+        let app = TempLedger::new();
+        let id = app
+            .ledger
+            .create_account(&account("Everyday", AccountKind::Current, "GBP"))
+            .unwrap();
+        let (before, _) = app.ledger.list_account_balances().unwrap();
+
+        let mcp = Ledger::open(&app.path).unwrap();
+        mcp.write(|tx| {
+            crate::transactions::insert_transactions(
+                tx,
+                id,
+                None,
+                &[transaction("2026-12-01", -450, "GBP", 0)],
+            )
+        })
+        .unwrap();
+
+        assert_ne!(app.ledger.revision().unwrap(), before);
+        assert_eq!(balances(&app.ledger).accounts[0].balance.minor(), -450);
     }
 
     #[test]
