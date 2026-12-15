@@ -26,6 +26,10 @@ unicode-normalization = "0.1"
 # Grapheme and word boundaries for the text input.
 unicode-segmentation = "1"
 
+# No unsafe code in any crate of ours; `forbid` cannot be overridden by `allow` further down.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
 [package]
 name = "stacktite"
 version.workspace = true
@@ -36,3 +40,6 @@ stacktite-ledger.workspace = true
 stacktite-ui.workspace = true
 anyhow.workspace = true
 directories.workspace = true
+
+[lints]
+workspace = true

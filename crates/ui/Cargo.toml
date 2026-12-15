@@ -3,6 +3,9 @@ name = "stacktite-ui"
 version.workspace = true
 edition.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 stacktite-ledger.workspace = true
 gpui.workspace = true
