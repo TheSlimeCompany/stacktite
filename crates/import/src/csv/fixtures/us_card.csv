@@ -1,0 +1,9 @@
+﻿Status,Transaction Date,Reference,Description,Amount,Memo
+Pending,12/14/2026,,CORNER DELI,8.75,
+Posted,12/13/2026,REF-1003,"GROCER, INC.",54.10,Weekly shop
+Posted,12/12/2026,REF-1002,ONLINE PAYMENT THANK YOU,-500.00,
+Posted,12/12/2026,REF-1001,CAFÉ NOIR,4.50,"Line one
+line two"
+Posted,12/11/2026,REF-1001,CAFÉ NOIR,4.50,
+Posted,12/10/2026,  ,PARKING,2.00,
+Total,,,,-430.65,

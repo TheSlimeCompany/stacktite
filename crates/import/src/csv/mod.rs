@@ -1,0 +1,462 @@
+//! Reads bank CSV exports with a [`CsvMapping`] that says which column is
+//! which.
+//!
+//! [`preview`] shows a file's first rows before there is a mapping, so the
+//! import sheet can ask the user which column holds what. [`parse`] then
+//! reads the whole file with that mapping into a [`Statement`].
+//!
+//! Bank files are untrusted, so nothing here panics on bad input. A row that
+//! doesn't fit the mapping, such as a footer total or a line of junk, is
+//! returned as an [`UnreadableRow`] beside the good lines, with its line
+//! number, and the rest of the file is still read. Nothing is dropped
+//! without a word except blank rows and the header rows the mapping skips.
+//!
+//! What this hands to the statement is part of the fingerprint format
+//! (ADR-0003): which column is the payee and how it is decoded decides the
+//! fingerprint. `produces_the_recorded_fingerprints` in the tests holds the
+//! recorded output; never change its expected values.
+
+mod amount;
+mod date;
+
+use std::collections::HashMap;
+
+use stacktite_core::{
+    AmountColumns, CsvDelimiter, CsvMapping, Currency, Money, MoneyOut, ParseAmountError,
+    Statement, StatementAccount, StatementError, StatementLine,
+};
+
+pub use amount::AmountError;
+
+use crate::build_statement;
+use crate::text::{DecodeError, TextEncoding, decode};
+
+/// What [`parse`] read from a CSV file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedCsv {
+    /// The posted lines that fit the mapping, in file order. CSV files don't
+    /// state the account's details, so its account is empty.
+    pub statement: Statement,
+    /// The rows that didn't fit the mapping, in file order. None of them is
+    /// in the statement.
+    pub unreadable_rows: Vec<UnreadableRow>,
+    /// How many lines the file marked as pending. They are not in the
+    /// statement: Stacktite imports posted lines only.
+    pub pending_skipped: usize,
+}
+
+/// A row of a CSV file that couldn't be read as a transaction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreadableRow {
+    /// The line of the file the row starts on, counting from 1. A row with a
+    /// line break inside a quoted field spans more than one line.
+    pub line: u64,
+    /// The row's fields as the file holds them, for the preview to show.
+    pub fields: Vec<String>,
+    /// Why the row couldn't be read.
+    pub problem: RowProblem,
+}
+
+/// Why a row of a CSV file couldn't be read as a transaction.
+#[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
+pub enum RowProblem {
+    /// The row is too short for a column the mapping reads.
+    #[error("the row has {columns} columns, but column {} is mapped", .column + 1)]
+    MissingColumn {
+        /// The mapped column, counted from 0.
+        column: usize,
+        /// How many columns the row has.
+        columns: usize,
+    },
+    /// The date column doesn't hold a date in the mapped order.
+    #[error("{0:?} is not a date in the mapped order")]
+    Date(String),
+    /// An amount column doesn't hold an amount the mapping can read.
+    #[error(transparent)]
+    Amount(#[from] AmountError),
+    /// With money in and money out in separate columns, both are blank.
+    #[error("both the money-in and the money-out columns are blank")]
+    NoAmount,
+    /// With money in and money out in separate columns, both hold an amount
+    /// other than zero, so the row's amount is ambiguous.
+    #[error("both the money-in and the money-out columns hold an amount")]
+    BothAmounts,
+    /// An earlier row of the file has the same transaction id. Only the
+    /// first is kept: the ledger would otherwise take this one as already
+    /// imported (ADR-0003, rule 1) without a word.
+    #[error("transaction id {id:?} is also on line {first_line}")]
+    RepeatedTransactionId {
+        /// The repeated id.
+        id: String,
+        /// The line of the row that was kept.
+        first_line: u64,
+    },
+}
+
+/// Why a CSV file couldn't be read at all.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum CsvError {
+    /// The file's bytes aren't text in a supported encoding.
+    #[error(transparent)]
+    Decode(#[from] DecodeError),
+    /// The mapping contradicts itself.
+    #[error("the mapping uses column {} for both money in and money out", .0 + 1)]
+    SameAmountColumns(usize),
+    /// The CSV reader failed. It reads from memory, so this is not expected.
+    #[error("the file couldn't be read as CSV: {0}")]
+    Read(String),
+    /// The lines couldn't form a statement. Lines read with one currency
+    /// always can, so this is not expected.
+    #[error(transparent)]
+    Statement(#[from] StatementError),
+}
+
+/// The first rows of a CSV file, read without a mapping.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CsvPreview {
+    /// The encoding the file was read in.
+    pub encoding: TextEncoding,
+    /// The delimiter the rows were split on: the one asked for, or the one
+    /// detected.
+    pub delimiter: CsvDelimiter,
+    /// The rows, blank rows left out, as [`CsvMapping::header_rows`] counts
+    /// them.
+    pub rows: Vec<PreviewRow>,
+}
+
+/// One row of a [`CsvPreview`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreviewRow {
+    /// The line of the file the row starts on, counting from 1.
+    pub line: u64,
+    /// The row's fields, unquoted, as the file holds them.
+    pub fields: Vec<String>,
+}
+
+/// How many rows [`detect_delimiter`] reads to choose a delimiter.
+const DETECTION_ROWS: usize = 50;
+
+/// Reads up to `max_rows` rows from the start of a CSV file, so the import
+/// sheet can show them while the user builds a mapping.
+///
+/// With no `delimiter`, the delimiter is detected: the one that splits the
+/// most of the first rows into the same number of fields, more than one,
+/// with ties going to the one that gives more fields, then to comma,
+/// semicolon and tab in that order. Fails only if the file isn't text.
+pub fn preview(
+    bytes: &[u8],
+    delimiter: Option<CsvDelimiter>,
+    max_rows: usize,
+) -> Result<CsvPreview, CsvError> {
+    let decoded = decode(bytes)?;
+    let delimiter = match delimiter {
+        Some(delimiter) => delimiter,
+        None => detect_delimiter(&decoded.text)?,
+    };
+    let rows = rows(&decoded.text, delimiter)
+        .take(max_rows)
+        .map(|row| row.map(|(line, fields)| PreviewRow { line, fields }))
+        .collect::<Result<_, _>>()?;
+    Ok(CsvPreview {
+        encoding: decoded.encoding,
+        delimiter,
+        rows,
+    })
+}
+
+/// Reads a whole CSV file with `mapping`, giving every amount in `currency`,
+/// the currency of the account it is imported into.
+///
+/// Blank rows and the mapping's header rows are skipped. Rows the file marks
+/// as pending are skipped and counted. Every other row becomes a statement
+/// line or an [`UnreadableRow`]; one bad row never stops the rest of the
+/// file from being read.
+///
+/// Each line's payee, memo and transaction id are trimmed of surrounding
+/// whitespace and otherwise kept as the file wrote them. A blank memo or
+/// transaction id gives `None`. When two rows have the same transaction id,
+/// the first is kept and the later one is reported.
+///
+/// Fails only if the file isn't text or the mapping contradicts itself.
+pub fn parse(
+    bytes: &[u8],
+    mapping: &CsvMapping,
+    currency: Currency,
+) -> Result<ParsedCsv, CsvError> {
+    if let AmountColumns::Split {
+        money_in,
+        money_out,
+    } = mapping.amount
+        && money_in == money_out
+    {
+        return Err(CsvError::SameAmountColumns(money_in));
+    }
+    let decoded = decode(bytes)?;
+
+    let mut lines = Vec::new();
+    let mut unreadable_rows = Vec::new();
+    let mut pending_skipped = 0;
+    let mut first_line_of_id: HashMap<String, u64> = HashMap::new();
+    for row in rows(&decoded.text, mapping.delimiter).skip(mapping.header_rows) {
+        let (line, fields) = row?;
+        match read_row(&fields, mapping, currency) {
+            Ok(Row::Pending) => pending_skipped += 1,
+            Ok(Row::Posted(statement_line)) => {
+                if let Some(id) = &statement_line.bank_transaction_id {
+                    if let Some(&first_line) = first_line_of_id.get(id) {
+                        unreadable_rows.push(UnreadableRow {
+                            line,
+                            fields,
+                            problem: RowProblem::RepeatedTransactionId {
+                                id: id.clone(),
+                                first_line,
+                            },
+                        });
+                        continue;
+                    }
+                    first_line_of_id.insert(id.clone(), line);
+                }
+                lines.push(statement_line);
+            }
+            Err(problem) => unreadable_rows.push(UnreadableRow {
+                line,
+                fields,
+                problem,
+            }),
+        }
+    }
+
+    Ok(ParsedCsv {
+        statement: build_statement(StatementAccount::default(), lines)?,
+        unreadable_rows,
+        pending_skipped,
+    })
+}
+
+/// What one row of a file turned out to be.
+enum Row {
+    Posted(StatementLine),
+    Pending,
+}
+
+fn read_row(
+    fields: &[String],
+    mapping: &CsvMapping,
+    currency: Currency,
+) -> Result<Row, RowProblem> {
+    let cell = |column: usize| {
+        fields
+            .get(column)
+            .map(|field| field.trim())
+            .ok_or(RowProblem::MissingColumn {
+                column,
+                columns: fields.len(),
+            })
+    };
+    let optional_cell = |column: Option<usize>| -> Result<Option<String>, RowProblem> {
+        match column {
+            Some(column) => Ok(Some(cell(column)?)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)),
+            None => Ok(None),
+        }
+    };
+
+    // Pending lines are checked first: banks often leave their date or
+    // amount blank, and they are skipped whatever else they hold.
+    if let Some(pending) = &mapping.pending
+        && cell(pending.column)?.to_lowercase() == pending.value.trim().to_lowercase()
+    {
+        return Ok(Row::Pending);
+    }
+
+    let date_text = cell(mapping.date_column)?;
+    let posted = date::parse_date(date_text, mapping.date_order)
+        .ok_or_else(|| RowProblem::Date(date_text.to_owned()))?;
+    let amount = match mapping.amount {
+        AmountColumns::Signed(column) => {
+            let text = cell(column)?;
+            let amount = read_amount(text, mapping, currency)?;
+            match mapping.money_out {
+                MoneyOut::Negative => amount,
+                MoneyOut::Positive => negate(amount, text)?,
+            }
+        }
+        AmountColumns::Split {
+            money_in,
+            money_out,
+        } => {
+            let money_in = optional_amount(cell(money_in)?, mapping, currency)?;
+            let out_text = cell(money_out)?;
+            let money_out = match optional_amount(out_text, mapping, currency)? {
+                Some(amount) if mapping.money_out == MoneyOut::Positive => {
+                    Some(negate(amount, out_text)?)
+                }
+                other => other,
+            };
+            match (money_in, money_out) {
+                (None, None) => return Err(RowProblem::NoAmount),
+                (Some(only), None) | (None, Some(only)) => only,
+                (Some(money_in), Some(money_out)) => match (money_in.minor(), money_out.minor()) {
+                    (_, 0) => money_in,
+                    (0, _) => money_out,
+                    _ => return Err(RowProblem::BothAmounts),
+                },
+            }
+        }
+    };
+
+    Ok(Row::Posted(StatementLine {
+        posted,
+        amount,
+        payee: cell(mapping.payee_column)?.to_owned(),
+        memo: optional_cell(mapping.memo_column)?,
+        bank_transaction_id: optional_cell(mapping.transaction_id_column)?,
+    }))
+}
+
+fn read_amount(text: &str, mapping: &CsvMapping, currency: Currency) -> Result<Money, RowProblem> {
+    Ok(amount::parse_amount(
+        text,
+        mapping.decimal_separator,
+        currency,
+    )?)
+}
+
+/// The amount in a cell of a split amount column, or `None` if it is blank.
+fn optional_amount(
+    text: &str,
+    mapping: &CsvMapping,
+    currency: Currency,
+) -> Result<Option<Money>, RowProblem> {
+    if text.is_empty() {
+        return Ok(None);
+    }
+    read_amount(text, mapping, currency).map(Some)
+}
+
+/// `amount` with its sign turned round, for a file that writes money out as
+/// positive. Fails only for the one amount whose negation doesn't fit.
+fn negate(amount: Money, text: &str) -> Result<Money, RowProblem> {
+    let minor = amount.minor().checked_neg().ok_or_else(|| {
+        RowProblem::Amount(AmountError::Money(ParseAmountError::Overflow(
+            text.to_owned(),
+        )))
+    })?;
+    Ok(Money::from_minor(minor, amount.currency()))
+}
+
+/// Every row of `text` that holds anything but whitespace, with the line it
+/// starts on and its fields unquoted but not trimmed.
+fn rows(
+    text: &str,
+    delimiter: CsvDelimiter,
+) -> impl Iterator<Item = Result<(u64, Vec<String>), CsvError>> + '_ {
+    let mut reader = ::csv::ReaderBuilder::new()
+        .has_headers(false)
+        .flexible(true)
+        .delimiter(delimiter.byte())
+        .from_reader(text.as_bytes());
+    let mut record = ::csv::ByteRecord::new();
+    let mut lines = LineCounter::new(text);
+    std::iter::from_fn(move || {
+        loop {
+            match reader.read_byte_record(&mut record) {
+                Ok(false) => return None,
+                Err(error) => return Some(Err(CsvError::Read(error.to_string()))),
+                Ok(true) => {
+                    // The text was valid UTF-8 and every delimiter and quote
+                    // is ASCII, so each field is too; lossy conversion only
+                    // keeps that from ever being a panic.
+                    let fields: Vec<String> = record
+                        .iter()
+                        .map(|field| String::from_utf8_lossy(field).into_owned())
+                        .collect();
+                    if fields.iter().all(|field| field.trim().is_empty()) {
+                        continue;
+                    }
+                    let start = record.position().map_or(0, |position| position.byte());
+                    return Some(Ok((lines.line_at(start), fields)));
+                }
+            }
+        }
+    })
+}
+
+/// Finds the line a row starts on from the byte offset the CSV reader gives
+/// for it.
+///
+/// The reader's own line numbers lag behind on files with CRLF line
+/// endings, so they aren't used. Its byte offset may point at the end of
+/// the line before, or at blank lines the reader skipped; line endings at
+/// the offset are stepped over first, so the row's own first line is
+/// counted. A line ends at LF, CRLF or a lone CR, as the reader takes them.
+struct LineCounter<'a> {
+    text: &'a [u8],
+    /// How far the text has been counted.
+    offset: usize,
+    /// The line `offset` is on, counting from 1.
+    line: u64,
+}
+
+impl<'a> LineCounter<'a> {
+    fn new(text: &'a str) -> Self {
+        Self {
+            text: text.as_bytes(),
+            offset: 0,
+            line: 1,
+        }
+    }
+
+    /// The line of the first byte at or after `offset` that isn't a line
+    /// ending. Offsets must not go backwards between calls.
+    fn line_at(&mut self, offset: u64) -> u64 {
+        let mut target = usize::try_from(offset)
+            .unwrap_or(usize::MAX)
+            .min(self.text.len());
+        while self
+            .text
+            .get(target)
+            .is_some_and(|b| matches!(b, b'\r' | b'\n'))
+        {
+            target += 1;
+        }
+        while self.offset < target {
+            let ends_line = match self.text[self.offset] {
+                b'\n' => true,
+                b'\r' => self.text.get(self.offset + 1) != Some(&b'\n'),
+                _ => false,
+            };
+            if ends_line {
+                self.line += 1;
+            }
+            self.offset += 1;
+        }
+        self.line
+    }
+}
+
+/// The delimiter that splits the most of the file's first rows into the
+/// same number of fields, more than one. See [`preview`] for the ties. A
+/// file no delimiter splits is taken to be comma separated.
+fn detect_delimiter(text: &str) -> Result<CsvDelimiter, CsvError> {
+    let mut best = (CsvDelimiter::Comma, 0, 0);
+    for delimiter in CsvDelimiter::ALL {
+        let mut rows_with_width: HashMap<usize, usize> = HashMap::new();
+        for row in rows(text, delimiter).take(DETECTION_ROWS) {
+            *rows_with_width.entry(row?.1.len()).or_default() += 1;
+        }
+        let (width, rows) = rows_with_width
+            .into_iter()
+            .filter(|&(width, _)| width > 1)
+            .max_by_key(|&(width, rows)| (rows, width))
+            .unwrap_or((0, 0));
+        if (rows, width) > (best.1, best.2) {
+            best = (delimiter, rows, width);
+        }
+    }
+    Ok(best.0)
+}
+
+#[cfg(test)]
+mod tests;

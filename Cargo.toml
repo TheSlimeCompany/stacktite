@@ -12,6 +12,8 @@ stacktite-ledger = { path = "crates/ledger" }
 stacktite-ui = { path = "crates/ui" }
 
 anyhow = "1"
+# CSV parsing for bank exports, read through its ByteRecord API.
+csv = "1"
 directories = "6"
 # Pinned exactly: gpui moved to a standalone repo on 2026-12-09 and its API still moves.
 gpui = "=0.3.0"
