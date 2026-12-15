@@ -32,12 +32,15 @@ pub enum Icon {
     Plus,
     /// A field's error, before the sentence under it. 24 px grid, 2 stroke.
     Error,
+    /// The column a list is sorted by, newest first, beside its head, as in
+    /// the Ledger's "Date". 24 px grid, 2 stroke.
+    SortDown,
 }
 
 impl Icon {
     /// Every icon, so the tests can check each one parses.
     #[cfg(test)]
-    const ALL: [Icon; 9] = [
+    const ALL: [Icon; 10] = [
         Icon::Mark,
         Icon::Home,
         Icon::Ledger,
@@ -47,6 +50,7 @@ impl Icon {
         Icon::Import,
         Icon::Plus,
         Icon::Error,
+        Icon::SortDown,
     ];
 
     /// The SVG source.
@@ -61,6 +65,7 @@ impl Icon {
             Icon::Import => include_bytes!("../assets/icons/import.svg"),
             Icon::Plus => include_bytes!("../assets/icons/plus.svg"),
             Icon::Error => include_bytes!("../assets/icons/error.svg"),
+            Icon::SortDown => include_bytes!("../assets/icons/sort-down.svg"),
         }
     }
 

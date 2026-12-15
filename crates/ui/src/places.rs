@@ -8,9 +8,10 @@
 //!
 //! This module holds what a place is and how the keyboard reaches it, and
 //! nothing here draws: the sidebar and the shell do that. A place that has
-//! its own view keeps it in a submodule, such as [`accounts`].
+//! its own view keeps it in a submodule, such as [`accounts`] and [`ledger`].
 
 pub mod accounts;
+pub mod ledger;
 
 use gpui::{Action, KeyBinding, actions};
 

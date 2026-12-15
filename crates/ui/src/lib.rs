@@ -29,6 +29,7 @@ use stacktite_ledger::Ledger;
 use empty_state::EmptyState;
 use icon::Icon;
 use places::accounts::AccountsView;
+use places::ledger::LedgerView;
 use places::{OpenAccounts, OpenHome, OpenLedger, OpenTrends, Place};
 use sidebar::Sidebar;
 use watch::LedgerWatch;
@@ -81,6 +82,9 @@ fn bind_keys(cx: &mut App) {
 /// The root view: the sidebar beside the open place. It sets the theme's
 /// ground, ink, face and tabular figures, which every child inherits.
 struct Shell {
+    /// The Ledger place. It lives as long as the shell, so it keeps the rows
+    /// it has read and its scroll position while another place is open.
+    ledger: Entity<LedgerView>,
     /// The Accounts place. It lives as long as the shell, so it keeps its
     /// data and any half-filled form while another place is open.
     accounts: Entity<AccountsView>,
@@ -107,6 +111,7 @@ impl Shell {
         // however many views are open.
         let watch = cx.new(|cx| LedgerWatch::new(ledger, cx));
         Shell {
+            ledger: cx.new(|cx| LedgerView::new(watch.clone(), cx)),
             accounts: cx.new(|cx| AccountsView::new(watch, cx)),
             focus,
             nav_focus: std::array::from_fn(|_| cx.focus_handle()),
@@ -165,7 +170,10 @@ impl Render for Shell {
             .text_size(theme::TEXT_BODY)
             .line_height(theme::LEADING_BODY)
             .child(Sidebar::new(self.current, self.nav_focus.clone()))
-            .child(main(self.current, content(self.current, &self.accounts)))
+            .child(main(
+                self.current,
+                content(self.current, &self.ledger, &self.accounts),
+            ))
     }
 }
 
@@ -193,17 +201,25 @@ fn main(place: Place, content: AnyElement) -> impl IntoElement {
         .child(content)
 }
 
-/// What a place shows below its title. Accounts is its own view. Home and
-/// Trends show the empty state until their reports exist; the Ledger is
-/// filled by its own work, so it shows nothing yet.
-fn content(place: Place, accounts: &Entity<AccountsView>) -> AnyElement {
-    if place == Place::Accounts {
+/// What a place shows below its title. The Ledger and Accounts are their
+/// own views. Home and Trends show the empty state until their reports exist.
+fn content(
+    place: Place,
+    ledger: &Entity<LedgerView>,
+    accounts: &Entity<AccountsView>,
+) -> AnyElement {
+    let view = match place {
+        Place::Ledger => Some(ledger.clone().into_any_element()),
+        Place::Accounts => Some(accounts.clone().into_any_element()),
+        Place::Home | Place::Trends => None,
+    };
+    if let Some(view) = view {
         return div()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
-            .child(accounts.clone())
+            .child(view)
             .into_any_element();
     }
     let empty = match place {

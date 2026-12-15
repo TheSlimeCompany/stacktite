@@ -101,13 +101,14 @@ tokens! { colour_tokens: Rgba = hex(u32);
     COLOR_BROKEN_EDGE = "color-broken-edge", 0xF2645A59;
 }
 
-// Font families. Inter for everything; JetBrains Mono only for code a user copies.
+// Font families. Inter for everything but the wordmark, amounts in the Ledger
+// and code a user copies, which are in JetBrains Mono.
 tokens! { family_tokens: &str = same(&'static str);
     FONT_SANS = "font-sans", "Inter";
     FONT_MONO = "font-mono", "JetBrains Mono";
 }
 
-// Font weights. Inter is used at these two weights only, and JetBrains Mono at regular.
+// Font weights. Inter and JetBrains Mono are each used at these two weights only.
 tokens! { weight_tokens: FontWeight = FontWeight(f32);
     FONT_WEIGHT_REGULAR = "font-weight-regular", 400.0;
     FONT_WEIGHT_MEDIUM = "font-weight-medium", 500.0;
@@ -235,8 +236,9 @@ pub fn font_features() -> FontFeatures {
     FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
 }
 
-/// The embedded font files: Inter at 400 and 500, and JetBrains Mono at 400,
-/// the only faces and weights the design uses.
+/// The embedded font files: Inter and JetBrains Mono, each at 400 and 500,
+/// the only faces and weights the design uses. JetBrains Mono's 500 sets
+/// money in apart from money out in the Ledger.
 ///
 /// Their SIL Open Font License texts sit beside them in `assets/fonts/`.
 pub fn fonts() -> Vec<Cow<'static, [u8]>> {
@@ -245,6 +247,9 @@ pub fn fonts() -> Vec<Cow<'static, [u8]>> {
         Cow::Borrowed(include_bytes!("../assets/fonts/inter/Inter-Medium.ttf").as_slice()),
         Cow::Borrowed(
             include_bytes!("../assets/fonts/jetbrains-mono/JetBrainsMono-Regular.ttf").as_slice(),
+        ),
+        Cow::Borrowed(
+            include_bytes!("../assets/fonts/jetbrains-mono/JetBrainsMono-Medium.ttf").as_slice(),
         ),
     ]
 }
