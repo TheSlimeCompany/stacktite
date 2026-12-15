@@ -4,8 +4,10 @@
 //! Review, Import and Settings as actions at the foot of the sidebar.
 //!
 //! Views read and write only through `stacktite_ledger::Ledger`. Database work runs
-//! on the background executor and comes back as small view models. Every colour,
-//! size, space and font comes from [`theme`], which mirrors the Paper tokens.
+//! on the background executor and comes back as small view models. One
+//! [`watch::LedgerWatch`] tells every view when the ledger changes, so they
+//! reload. Every colour, size, space and font comes from [`theme`], which
+//! mirrors the Paper tokens.
 
 pub mod button;
 pub mod empty_state;
@@ -16,6 +18,7 @@ pub mod places;
 pub mod segmented;
 pub mod sidebar;
 pub mod theme;
+pub mod watch;
 
 use gpui::{
     AnyElement, App, Bounds, Context, Entity, FocusHandle, KeyBinding, Subscription, Window,
@@ -28,6 +31,7 @@ use icon::Icon;
 use places::accounts::AccountsView;
 use places::{OpenAccounts, OpenHome, OpenLedger, OpenTrends, Place};
 use sidebar::Sidebar;
+use watch::LedgerWatch;
 
 actions!(
     shell,
@@ -99,8 +103,11 @@ impl Shell {
         let refocus = cx.on_focus_lost(window, |shell: &mut Shell, window, cx| {
             window.focus(&shell.focus, cx)
         });
+        // One watch for every place, so the ledger is checked once a second
+        // however many views are open.
+        let watch = cx.new(|cx| LedgerWatch::new(ledger, cx));
         Shell {
-            accounts: cx.new(|cx| AccountsView::new(ledger, cx)),
+            accounts: cx.new(|cx| AccountsView::new(watch, cx)),
             focus,
             nav_focus: std::array::from_fn(|_| cx.focus_handle()),
             current: Place::FIRST,
