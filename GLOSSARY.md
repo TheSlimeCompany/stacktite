@@ -28,7 +28,7 @@ Domain terms as Stacktite uses them. Code, docs and UI copy should use these wor
 
 **Account kind.** What sort of account it is: current, savings, credit card or cash. There are exactly these four; the ledger refuses any other.
 
-**Opening balance.** What an account held at the end of a given day, before any transaction Stacktite knows about, in the account's own currency. An account's balance is its opening balance plus every transaction after that day. An account may have none, which is not the same as an opening balance of zero: it means no starting point was given.
+**Opening balance.** What an account held at the end of a given day, in the account's own currency: the account's starting point. Because it is the balance at the end of that day, it already includes every transaction on or before that day. So an account's balance is its opening balance plus only the transactions posted after that day. Transactions on or before the opening day can still be stored and listed, but they are left out of the balance. An account may have no opening balance, which is not the same as an opening balance of zero: it means no starting point was given. Its balance is then the sum of all its transactions, and it is marked as having no starting point, so a view can say the figure is only a running total.
 
 **Transaction.** Money moving into or out of one account on one day, as the ledger stores it: its account, posted date, amount, payee, an optional memo, its fingerprint and the bank's transaction id when the file had one. Its amount is always in its account's currency; the ledger refuses any other. The ledger stores posted transactions only.
 

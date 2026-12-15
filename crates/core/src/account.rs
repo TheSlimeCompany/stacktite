@@ -54,9 +54,18 @@ impl fmt::Display for AccountKind {
     }
 }
 
-/// What an account held on a given day, before any transaction Stacktite
-/// knows about. An account's balance is its opening balance plus every
-/// transaction after that day.
+/// What an account held at the end of a given day: the account's starting
+/// point.
+///
+/// Because it is the balance at the end of [`on`](Self::on), it already
+/// includes every transaction on or before that day. An account's balance is
+/// its opening balance plus only the transactions posted after that day.
+/// Transactions on or before the opening day can still be stored, but they
+/// are left out of the balance.
+///
+/// An account with no opening balance has no starting point. Its balance is
+/// then the sum of all its transactions, and it is reported as having no
+/// starting point, so a view can say the figure is only a running total.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct OpeningBalance {
     /// The amount, in the account's own currency. Negative for money owed.

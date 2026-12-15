@@ -211,6 +211,12 @@ impl Money {
 /// Includes active codes plus a few recently withdrawn ones (ANG, CUC, HRK,
 /// SLL, ZWL) because old statements still contain them. Codes whose minor unit
 /// ISO lists as "N.A." (XAU, XDR, XTS, …) are left out on purpose.
+///
+/// Codes are only ever added, never removed, even after ISO withdraws them.
+/// The ledger stores each account's currency as its code, and listing
+/// accounts fails if a stored code no longer resolves, so removing a code
+/// would break every database with an account in that currency. Never change a code's exponent either: stored
+/// amounts are minor units of the exponent they were saved with.
 const ISO_4217: &[(&[u8; 3], u8)] = &[
     (b"AED", 2),
     (b"AFN", 2),
@@ -425,6 +431,14 @@ mod tests {
     #[test]
     fn currency_knows_its_minor_exponent() {
         for (code, exponent) in [("GBP", 2), ("EUR", 2), ("JPY", 0), ("KWD", 3), ("CLF", 4)] {
+            assert_eq!(cur(code).minor_exponent(), exponent, "{code}");
+        }
+    }
+
+    #[test]
+    fn withdrawn_codes_kept_on_purpose_still_resolve() {
+        // Old statements and stored accounts may use these; see `ISO_4217`.
+        for (code, exponent) in [("ANG", 2), ("CUC", 2), ("HRK", 2), ("SLL", 2), ("ZWL", 2)] {
             assert_eq!(cur(code).minor_exponent(), exponent, "{code}");
         }
     }
