@@ -5,13 +5,16 @@
 //! `stacktite-ledger`.
 
 mod account;
+mod category;
 mod csv_mapping;
 mod date;
 mod money;
+mod name;
 mod statement;
 mod transaction;
 
 pub use account::{Account, AccountError, AccountKind, OpeningBalance};
+pub use category::{Category, CategoryError, CategoryName, Swatch};
 pub use csv_mapping::{
     AmountColumns, CsvDelimiter, CsvMapping, DateOrder, DecimalSeparator, MoneyOut, PendingMarker,
 };

@@ -18,7 +18,7 @@ use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use stacktite_core::{Currency, Date, Fingerprint, Money, Transaction};
 
-use crate::{AccountId, Error, ImportId, Ledger, Result, Revision};
+use crate::{AccountId, CategoryId, Error, ImportId, Ledger, Result, Revision};
 
 /// The most transactions one page holds. Larger requests are cut to this, so
 /// a single read stays short.
@@ -29,12 +29,23 @@ pub const MAX_PAGE_SIZE: usize = 500;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TransactionId(pub(crate) i64);
 
-/// A transaction as the ledger stores it: its id, the account it belongs to
-/// and its details.
+/// Prints the bare number, so error messages read "transaction 41", not
+/// "TransactionId(41)".
+impl std::fmt::Display for TransactionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+/// A transaction as the ledger stores it: its id, the account it belongs to,
+/// its category and its details.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredTransaction {
     pub id: TransactionId,
     pub account: AccountId,
+    /// The category it is in, or `None` while it is uncategorised. Set with
+    /// [`Ledger::set_transaction_category`]; a new transaction has none.
+    pub category: Option<CategoryId>,
     pub transaction: Transaction,
 }
 
@@ -299,7 +310,7 @@ fn page_query(
     // its index order and the LIMIT stops it early.
     let sql = format!(
         "SELECT t.id, t.account_id, t.posted, t.amount_minor, a.currency,
-                t.payee, t.memo, t.fingerprint, t.bank_transaction_id
+                t.payee, t.memo, t.fingerprint, t.bank_transaction_id, t.category_id
          FROM transactions AS t
          CROSS JOIN accounts AS a ON a.id = t.account_id
          {filter}
@@ -324,6 +335,7 @@ fn stored_transaction(row: &Row<'_>) -> rusqlite::Result<StoredTransaction> {
     Ok(StoredTransaction {
         id: TransactionId(row.get(0)?),
         account: AccountId(row.get(1)?),
+        category: row.get::<_, Option<i64>>(9)?.map(CategoryId),
         transaction: Transaction {
             posted,
             amount: Money::from_minor(row.get(3)?, currency),
@@ -418,6 +430,7 @@ mod tests {
                     transactions: vec![StoredTransaction {
                         id: ids[0],
                         account,
+                        category: None,
                         transaction: coffee,
                     }],
                     next: None,

@@ -160,6 +160,49 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     CREATE INDEX transactions_account_bank_transaction_id
         ON transactions (account_id, bank_transaction_id)
         WHERE bank_transaction_id IS NOT NULL;",
+    // 5: categories. Flat: none sits inside another. `name_key` follows
+    // `accounts::name_key`, as account names do. `swatch` is the colour,
+    // 1 to 8 (`Swatch`). Ids leave the ledger, so they are never reused
+    // (ADR-0004); the next swatch is worked out from the highest id ever
+    // used, so a new category keeps taking the next one in turn even after
+    // deletions.
+    //
+    // The starter set is inserted here, so it reaches every database exactly
+    // once and a category the user deletes stays deleted. It is inserted in
+    // the order of its name keys, the order the ledger lists categories in,
+    // with swatches 1 to 8 and round again, so neighbours in the list differ.
+    // These keys are `name_key` of each name; a test checks that.
+    //
+    // A transaction has at most one category. The foreign key has no ON
+    // DELETE action, so a category in use can't be deleted; the ledger
+    // checks first to say how many transactions use it. The index is
+    // partial because most transactions start uncategorised.
+    "CREATE TABLE categories (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL CHECK (
+            name <> '' AND name = trim(name, char(
+                9, 10, 11, 12, 13, 32, 133, 160, 5760,
+                8192, 8193, 8194, 8195, 8196, 8197, 8198, 8199, 8200, 8201, 8202,
+                8232, 8233, 8239, 8287, 12288
+            ))
+        ),
+        name_key TEXT NOT NULL UNIQUE,
+        swatch INTEGER NOT NULL CHECK (swatch BETWEEN 1 AND 8)
+    ) STRICT;
+    INSERT INTO categories (name, name_key, swatch) VALUES
+        ('Bills', 'bills', 1),
+        ('Eating out', 'eating out', 2),
+        ('Entertainment', 'entertainment', 3),
+        ('Groceries', 'groceries', 4),
+        ('Income', 'income', 5),
+        ('Other', 'other', 6),
+        ('Rent or mortgage', 'rent or mortgage', 7),
+        ('Shopping', 'shopping', 8),
+        ('Transfers', 'transfers', 1),
+        ('Transport', 'transport', 2);
+    ALTER TABLE transactions ADD COLUMN category_id INTEGER REFERENCES categories (id);
+    CREATE INDEX transactions_category ON transactions (category_id)
+        WHERE category_id IS NOT NULL;",
 ];
 
 pub(crate) fn user_version(conn: &Connection) -> Result<usize> {
@@ -605,6 +648,7 @@ mod tests {
                 ("transactions_account_bank_transaction_id".to_owned(), false),
                 ("transactions_account_fingerprint".to_owned(), true),
                 ("transactions_account_posted".to_owned(), false),
+                ("transactions_category".to_owned(), false),
                 ("transactions_import".to_owned(), false),
                 ("transactions_posted".to_owned(), false),
             ]
@@ -652,8 +696,8 @@ mod tests {
             .unwrap()
             .map(|row| row.unwrap())
             .collect();
-        // `imports` is migration 4's.
-        assert_eq!(parents, ["accounts", "imports"]);
+        // `imports` is migration 4's and `categories` migration 5's.
+        assert_eq!(parents, ["accounts", "categories", "imports"]);
 
         // The key is enforced, not just recorded.
         assert!(insert_transaction(&conn, 404, "2026-01-01", "orphan").is_err());
@@ -918,6 +962,81 @@ mod tests {
             .unwrap();
         assert!(
             conn.execute("UPDATE transactions SET import_id = 2", [])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn migration_five_adds_the_starter_categories_and_leaves_transactions_uncategorised() {
+        let mut conn = version_two_ledger();
+        migrate(&mut conn, &MIGRATIONS[..4]).unwrap();
+        let before = transactions(&conn);
+
+        migrate(&mut conn, MIGRATIONS).unwrap();
+
+        assert_eq!(transactions(&conn), before);
+        let categorised: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM transactions WHERE category_id IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(categorised, 0);
+        let starters: i64 = conn
+            .query_row("SELECT count(*) FROM categories", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(starters, 10);
+        assert!(foreign_keys_on(&conn));
+    }
+
+    #[test]
+    fn the_starter_categories_are_keyed_as_the_ledger_keys_names() {
+        let conn = current_ledger();
+        let mut stmt = conn
+            .prepare("SELECT name, name_key FROM categories")
+            .unwrap();
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        assert_eq!(rows.len(), 10);
+        for (name, key) in rows {
+            assert_eq!(key, crate::accounts::name_key(&name), "{name:?}");
+            assert_eq!(
+                stacktite_core::CategoryName::new(&name).unwrap().as_str(),
+                name
+            );
+        }
+    }
+
+    #[test]
+    fn the_database_refuses_a_swatch_outside_one_to_eight_or_a_link_to_a_missing_category() {
+        let conn = current_ledger();
+        let category = |swatch: &str| {
+            conn.execute(
+                &format!(
+                    "INSERT INTO categories (name, name_key, swatch) VALUES ('x', 'x', {swatch})"
+                ),
+                [],
+            )
+        };
+        for swatch in ["0", "9", "-1", "1.5", "'one'", "NULL"] {
+            assert!(category(swatch).is_err(), "{swatch}");
+        }
+        category("8").unwrap();
+
+        insert_account(&conn, 1, "a").unwrap();
+        insert_transaction(&conn, 1, "2026-01-01", "fp").unwrap();
+        conn.execute("UPDATE transactions SET category_id = 1", [])
+            .unwrap();
+        assert!(
+            conn.execute("UPDATE transactions SET category_id = 404", [])
+                .is_err()
+        );
+        assert!(
+            conn.execute("DELETE FROM categories WHERE id = 1", [])
                 .is_err()
         );
     }

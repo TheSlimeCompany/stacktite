@@ -6,6 +6,7 @@
 
 use std::fmt;
 
+use crate::name::{NameProblem, check_name};
 use crate::{Currency, Date, Money};
 
 /// What sort of account it is. Only these four exist: the ledger's schema
@@ -102,8 +103,9 @@ pub enum AccountError {
 ///
 /// Construction checks them, so every `Account` has a non-blank name with no
 /// surrounding whitespace and no hidden characters (see [`Account::new`]),
-/// and an opening balance (if any) in the account's own currency. An account holds one currency; it never mixes amounts in
-/// different currencies.
+/// and an opening balance (if any) in the account's own currency. An
+/// account holds one currency; it never mixes amounts in different
+/// currencies.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Account {
     name: String,
@@ -125,7 +127,8 @@ impl Account {
     /// characters U+00AD soft hyphen, U+200B zero-width space, U+2060 word
     /// joiner and U+FEFF byte-order mark. They are refused rather than
     /// removed, so the stored name is what the user typed, and two names
-    /// that look the same can't differ by one.
+    /// that look the same can't differ by one. Category names follow the
+    /// same rules.
     ///
     /// Other format characters are allowed, because some writing relies on
     /// them: the zero-width joiner and non-joiner (U+200D, U+200C) join
@@ -140,13 +143,10 @@ impl Account {
         currency: Currency,
         opening_balance: Option<OpeningBalance>,
     ) -> Result<Self, AccountError> {
-        let name = name.trim();
-        if name.chars().all(|c| c.is_whitespace() || is_hidden(c)) {
-            return Err(AccountError::EmptyName);
-        }
-        if let Some(hidden) = name.chars().find(|&c| is_hidden(c)) {
-            return Err(AccountError::HiddenCharacter(hidden));
-        }
+        let name = check_name(name).map_err(|problem| match problem {
+            NameProblem::Empty => AccountError::EmptyName,
+            NameProblem::Hidden(c) => AccountError::HiddenCharacter(c),
+        })?;
         if let Some(balance) = opening_balance
             && balance.amount.currency() != currency
         {
@@ -181,20 +181,6 @@ impl Account {
     pub fn opening_balance(&self) -> Option<OpeningBalance> {
         self.opening_balance
     }
-}
-
-/// Whether `c` is refused in an account name (see [`Account::new`]).
-///
-/// The import fingerprint has a similar list of invisible characters, but
-/// the two are kept apart on purpose: the fingerprint's list is fixed by
-/// ADR-0003 and removes characters, while names refuse them and also refuse
-/// U+2060 and line breaks.
-fn is_hidden(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{ad}' | '\u{200b}' | '\u{2028}' | '\u{2029}' | '\u{2060}' | '\u{feff}'
-        )
 }
 
 #[cfg(test)]
