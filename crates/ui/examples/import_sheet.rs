@@ -1,17 +1,13 @@
 //! The import sheet in a window of its own, over an in-memory ledger, for
-//! checking it by hand until the app can open it (SLI-252).
+//! checking it by hand without a database on disk.
 //!
 //! Run it with `cargo run -p stacktite-ui --example import_sheet -- [FILE]
-//! [--empty]`. With no file it opens the system's file picker. The file is
-//! read with a fixed mapping for a plain CSV: the date (day first) in the
-//! first column, the payee in the third, a signed amount in the fourth and
-//! one header row, as in `crates/import/src/csv/fixtures/uk_current.csv`.
-//! That mapping lives here, never in the app: until the mapping step
-//! exists, nothing the app runs can read a CSV file.
+//! [--empty]`. With no file it opens the system's file picker.
 //!
 //! The ledger starts with two synthetic accounts, one of them imported into
-//! once, so the sheet starts on it; `--empty` starts with no accounts, as a
-//! first import does. Nothing touches a database on disk.
+//! once with the columns of `crates/import/src/csv/fixtures/uk_current.csv`,
+//! so the sheet starts on it with those columns; `--empty` starts with no
+//! accounts, as a first import does. Nothing touches a database on disk.
 
 use std::path::PathBuf;
 
@@ -23,12 +19,14 @@ use stacktite_core::{
     Account, AccountKind, AmountColumns, CsvDelimiter, CsvMapping, Currency, Date, DateOrder,
     DecimalSeparator, Money, MoneyOut, Statement, StatementAccount, StatementLine,
 };
-use stacktite_ledger::Ledger;
+use stacktite_ledger::{ImportSource, Ledger};
 use stacktite_ui::import_sheet::{self, ImportSheet, ImportSheetEvent};
 use stacktite_ui::theme;
 use stacktite_ui::watch::LedgerWatch;
 
-/// The fixed mapping described above.
+/// The columns of the UK current account fixture: the date (day first) in
+/// the first column, the type in the second, the payee in the third and a
+/// signed amount in the fourth, under one row of titles.
 fn mapping() -> CsvMapping {
     CsvMapping {
         delimiter: CsvDelimiter::Comma,
@@ -73,7 +71,7 @@ fn ledger(empty: bool) -> Ledger {
 fn import(ledger: &Ledger, account: stacktite_ledger::AccountId, statement: Statement) {
     let preview = ledger.preview_import(account, statement).expect("preview");
     ledger
-        .commit_import(&preview, "earlier.csv")
+        .commit_import(&preview, ImportSource::csv("earlier.csv", &mapping()))
         .expect("commit");
 }
 
@@ -115,7 +113,7 @@ impl Demo {
 
     fn open(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let watch = self.watch.clone();
-        let sheet = cx.new(|cx| ImportSheet::new(path, mapping(), watch, window, cx));
+        let sheet = cx.new(|cx| ImportSheet::new(path, watch, window, cx));
         cx.subscribe(&sheet, |demo, _sheet, event, cx| {
             match event {
                 ImportSheetEvent::Imported(committed) => {

@@ -1,10 +1,12 @@
-//! The import sheet's rules, apart from GPUI so they are tested without a
-//! window: reading the file into a preview for the chosen account, the
-//! words and rows the sheet shows for it, and committing it.
+//! The import sheet's preview rules, apart from GPUI so they are tested
+//! without a window: reading the file into a preview for the chosen account
+//! with the mapping the columns step made, the words and rows the sheet
+//! shows for it, and committing it. The columns step's own rules are in
+//! [`super::columns`].
 //!
-//! [`check_file`], [`prepare`] and [`commit`] block on parsing and on the
-//! ledger, so the view calls them on the background executor. Nothing here
-//! writes except [`commit`].
+//! [`detect_delimiter`], [`prepare`] and [`commit`] block on parsing and on
+//! the ledger, so the view calls them on the background executor. Nothing
+//! here writes except [`commit`].
 
 use std::fmt::Write as _;
 
@@ -14,7 +16,7 @@ use stacktite_core::{
 use stacktite_import::DecodeError;
 use stacktite_import::csv::{self, AmountError, CsvError, ParsedCsv, RowProblem, UnreadableRow};
 use stacktite_ledger::{
-    AccountId, Error as LedgerError, ImportOutcome, ImportPreview, Ledger, LineMatch,
+    AccountId, Error as LedgerError, ImportOutcome, ImportPreview, ImportSource, Ledger, LineMatch,
 };
 
 use crate::money;
@@ -48,6 +50,9 @@ impl Target {
 #[derive(Debug, Clone)]
 pub struct Prepared {
     pub target: Target,
+    /// The mapping the file was read with, saved as the account's when the
+    /// rows are added.
+    pub mapping: CsvMapping,
     pub parsed: ParsedCsv,
     /// How each line matches the account. `None` for a new account, whose
     /// lines are all new.
@@ -55,12 +60,12 @@ pub struct Prepared {
     pub summary: Summary,
 }
 
-/// Checks that the file is text the mapping can split into rows, before an
-/// account is chosen, so a broken file says so at once. Returns the sentence
-/// the sheet shows if it isn't.
-pub fn check_file(bytes: &[u8], mapping: &CsvMapping) -> Result<(), String> {
-    csv::preview(bytes, Some(mapping.delimiter), 1)
-        .map(|_| ())
+/// Checks that the file is text, so a broken file says so at once, and
+/// finds the delimiter that splits it best, for a file whose account has no
+/// saved mapping. Returns the sentence the sheet shows if it isn't text.
+pub fn detect_delimiter(bytes: &[u8]) -> Result<CsvDelimiter, String> {
+    csv::preview(bytes, None, 0)
+        .map(|preview| preview.delimiter)
         .map_err(|error| file_message(&error))
 }
 
@@ -90,6 +95,7 @@ pub fn prepare(
     let summary = Summary::new(&parsed, &matches, mapping.delimiter, this_year);
     Ok(Prepared {
         target,
+        mapping: mapping.clone(),
         parsed,
         preview,
         summary,
@@ -104,7 +110,8 @@ pub struct Committed {
 }
 
 /// Adds the prepared rows: into the existing account, or into `new_account`,
-/// created in the same write. `new_account` must be in the prepared
+/// created in the same write. The same write saves the mapping the file was
+/// read with as the account's. `new_account` must be in the prepared
 /// currency; the ledger refuses it otherwise.
 pub fn commit(
     ledger: &Ledger,
@@ -112,10 +119,11 @@ pub fn commit(
     new_account: Option<&Account>,
     file_name: &str,
 ) -> Result<Committed, LedgerError> {
+    let source = ImportSource::csv(file_name, &prepared.mapping);
     let (account, outcome): (AccountId, ImportOutcome) = match (&prepared.preview, new_account) {
-        (Some(preview), _) => (preview.account(), ledger.commit_import(preview, file_name)?),
+        (Some(preview), _) => (preview.account(), ledger.commit_import(preview, source)?),
         (None, Some(account)) => {
-            ledger.import_into_new_account(account, &prepared.parsed.statement, file_name)?
+            ledger.import_into_new_account(account, &prepared.parsed.statement, source)?
         }
         (None, None) => unreachable!("a new account's rows are committed with the account"),
     };
@@ -509,8 +517,7 @@ mod tests {
         Currency::new("GBP").unwrap()
     }
 
-    /// Date, payee and signed amount in columns 0 to 2, one header row: the
-    /// mapping a test sets, never one the app can reach.
+    /// Date, payee and signed amount in columns 0 to 2, one header row.
     fn mapping() -> CsvMapping {
         CsvMapping {
             delimiter: CsvDelimiter::Comma,
@@ -714,6 +721,34 @@ mod tests {
     }
 
     #[test]
+    fn adding_the_rows_saves_the_mapping_they_were_read_with() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let id = account(&ledger, "Everyday", "GBP");
+        let prepared = prepare(&ledger, NOVEMBER, &mapping(), existing(id), THIS_YEAR).unwrap();
+        assert!(
+            ledger.csv_mappings().unwrap().is_empty(),
+            "previewing saves nothing"
+        );
+        commit(&ledger, &prepared, None, "nov.csv").unwrap();
+        assert_eq!(ledger.csv_mappings().unwrap().get(&id), Some(&mapping()));
+
+        let prepared = prepare(
+            &ledger,
+            NOVEMBER,
+            &mapping(),
+            Target::New { currency: gbp() },
+            THIS_YEAR,
+        )
+        .unwrap();
+        let new = Account::new("Joint", AccountKind::Current, gbp(), None).unwrap();
+        let committed = commit(&ledger, &prepared, Some(&new), "nov.csv").unwrap();
+        assert_eq!(
+            ledger.csv_mappings().unwrap().get(&committed.account),
+            Some(&mapping())
+        );
+    }
+
+    #[test]
     fn lines_are_read_in_the_accounts_currency() {
         let ledger = Ledger::open_in_memory().unwrap();
         let yen = Currency::new("JPY").unwrap();
@@ -750,17 +785,17 @@ mod tests {
     fn a_broken_file_is_refused_with_a_plain_sentence() {
         let utf16 = b"\xFF\xFED\x00a\x00t\x00e\x00";
         assert_eq!(
-            check_file(utf16, &mapping()).unwrap_err(),
+            detect_delimiter(utf16).unwrap_err(),
             "It\u{2019}s saved as UTF-16 text, which Stacktite can\u{2019}t read yet. Save it \
              as UTF-8 and import it again."
         );
         let binary = b"PK\x03\x04\x00\x00";
         assert!(
-            check_file(binary, &mapping())
+            detect_delimiter(binary)
                 .unwrap_err()
                 .contains("isn\u{2019}t a text file")
         );
-        assert_eq!(check_file(NOVEMBER, &mapping()), Ok(()));
+        assert_eq!(detect_delimiter(NOVEMBER), Ok(CsvDelimiter::Comma));
 
         let ledger = Ledger::open_in_memory().unwrap();
         let id = account(&ledger, "Everyday", "GBP");

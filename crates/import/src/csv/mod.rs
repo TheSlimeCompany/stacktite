@@ -2,8 +2,11 @@
 //! which.
 //!
 //! [`preview`] shows a file's first rows before there is a mapping, so the
-//! import sheet can ask the user which column holds what. [`parse`] then
-//! reads the whole file with that mapping into a [`Statement`].
+//! import sheet can ask the user which column holds what, and [`sample`]
+//! shows how a mapping reads them while the user builds it. [`parse`] then
+//! reads the whole file with that mapping into a [`Statement`]. All three
+//! split rows the same way, and [`sample`] and [`parse`] read them the same
+//! way, so what the sheet shows is what is imported.
 //!
 //! Bank files are untrusted, so nothing here panics on bad input. A row that
 //! doesn't fit the mapping, such as a footer total or a line of junk, is
@@ -22,7 +25,7 @@ mod date;
 use std::collections::HashMap;
 
 use stacktite_core::{
-    AmountColumns, CsvDelimiter, CsvMapping, Currency, Money, MoneyOut, ParseAmountError,
+    AmountColumns, CsvDelimiter, CsvMapping, Currency, Date, Money, MoneyOut, ParseAmountError,
     Statement, StatementAccount, StatementError, StatementLine,
 };
 
@@ -183,42 +186,22 @@ pub fn parse(
     mapping: &CsvMapping,
     currency: Currency,
 ) -> Result<ParsedCsv, CsvError> {
-    if let AmountColumns::Split {
-        money_in,
-        money_out,
-    } = mapping.amount
-        && money_in == money_out
-    {
-        return Err(CsvError::SameAmountColumns(money_in));
-    }
+    check_mapping(mapping)?;
     let decoded = decode(bytes)?;
 
     let mut lines = Vec::new();
     let mut unreadable_rows = Vec::new();
     let mut pending_skipped = 0;
-    let mut first_line_of_id: HashMap<String, u64> = HashMap::new();
-    for row in rows(&decoded.text, mapping.delimiter).skip(mapping.header_rows) {
-        let (line, fields) = row?;
-        match read_row(&fields, mapping, currency) {
-            Ok(Row::Pending) => pending_skipped += 1,
-            Ok(Row::Posted(statement_line)) => {
-                if let Some(id) = &statement_line.bank_transaction_id {
-                    if let Some(&first_line) = first_line_of_id.get(id) {
-                        unreadable_rows.push(UnreadableRow {
-                            line,
-                            fields,
-                            problem: RowProblem::RepeatedTransactionId {
-                                id: id.clone(),
-                                first_line,
-                            },
-                        });
-                        continue;
-                    }
-                    first_line_of_id.insert(id.clone(), line);
-                }
-                lines.push(statement_line);
-            }
-            Err(problem) => unreadable_rows.push(UnreadableRow {
+    for row in readings(&decoded.text, mapping, currency) {
+        let SampleRow {
+            line,
+            fields,
+            reading,
+        } = row?;
+        match reading {
+            Reading::Posted(statement_line) => lines.push(statement_line),
+            Reading::Pending(_) => pending_skipped += 1,
+            Reading::Unreadable(problem) => unreadable_rows.push(UnreadableRow {
                 line,
                 fields,
                 problem,
@@ -233,10 +216,113 @@ pub fn parse(
     })
 }
 
+/// One row of a CSV file as [`parse`] reads it, with where it is in the
+/// file. [`sample`] returns these.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SampleRow {
+    /// The line of the file the row starts on, counting from 1.
+    pub line: u64,
+    /// The row's fields as the file holds them.
+    pub fields: Vec<String>,
+    /// What the row turned out to be.
+    pub reading: Reading,
+}
+
+/// What one row of a CSV file turned out to be when read with a mapping.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reading {
+    /// A posted line, as the statement would hold it.
+    Posted(StatementLine),
+    /// A line the file marks as pending, which is never imported, with its
+    /// date if the date column holds one in the mapped order. Banks often
+    /// leave it blank.
+    Pending(Option<Date>),
+    /// A row that doesn't fit the mapping, and why.
+    Unreadable(RowProblem),
+}
+
+/// Reads up to `max_rows` rows after the mapping's header rows, exactly as
+/// [`parse`] would read them, so the import sheet can show how a mapping
+/// reads the file while the user builds it.
+///
+/// Blank rows are skipped and not counted. A transaction id repeated within
+/// the rows read is reported as [`parse`] reports it. Fails only if the
+/// file isn't text or the mapping contradicts itself.
+pub fn sample(
+    bytes: &[u8],
+    mapping: &CsvMapping,
+    currency: Currency,
+    max_rows: usize,
+) -> Result<Vec<SampleRow>, CsvError> {
+    check_mapping(mapping)?;
+    let decoded = decode(bytes)?;
+    readings(&decoded.text, mapping, currency)
+        .take(max_rows)
+        .collect()
+}
+
+/// How many rows a CSV file holds when split on `delimiter`, blank rows
+/// left out, header rows included: the number [`CsvMapping::header_rows`]
+/// and the rows to import come out of. Fails only if the file isn't text.
+pub fn count_rows(bytes: &[u8], delimiter: CsvDelimiter) -> Result<usize, CsvError> {
+    let decoded = decode(bytes)?;
+    rows(&decoded.text, delimiter).try_fold(0, |count, row| row.map(|_| count + 1))
+}
+
+fn check_mapping(mapping: &CsvMapping) -> Result<(), CsvError> {
+    match mapping.amount {
+        AmountColumns::Split {
+            money_in,
+            money_out,
+        } if money_in == money_out => Err(CsvError::SameAmountColumns(money_in)),
+        _ => Ok(()),
+    }
+}
+
+/// Every row of `text` after the mapping's header rows, read with the
+/// mapping. A transaction id already seen on an earlier row makes the row
+/// unreadable, so only the first is kept.
+fn readings<'a>(
+    text: &'a str,
+    mapping: &'a CsvMapping,
+    currency: Currency,
+) -> impl Iterator<Item = Result<SampleRow, CsvError>> + 'a {
+    let mut first_line_of_id: HashMap<String, u64> = HashMap::new();
+    rows(text, mapping.delimiter)
+        .skip(mapping.header_rows)
+        .map(move |row| {
+            let (line, fields) = row?;
+            let reading = match read_row(&fields, mapping, currency) {
+                Ok(Row::Pending(posted)) => Reading::Pending(posted),
+                Ok(Row::Posted(statement_line)) => match &statement_line.bank_transaction_id {
+                    Some(id) => match first_line_of_id.get(id) {
+                        Some(&first_line) => {
+                            Reading::Unreadable(RowProblem::RepeatedTransactionId {
+                                id: id.clone(),
+                                first_line,
+                            })
+                        }
+                        None => {
+                            first_line_of_id.insert(id.clone(), line);
+                            Reading::Posted(statement_line)
+                        }
+                    },
+                    None => Reading::Posted(statement_line),
+                },
+                Err(problem) => Reading::Unreadable(problem),
+            };
+            Ok(SampleRow {
+                line,
+                fields,
+                reading,
+            })
+        })
+}
+
 /// What one row of a file turned out to be.
 enum Row {
     Posted(StatementLine),
-    Pending,
+    Pending(Option<Date>),
 }
 
 fn read_row(
@@ -267,7 +353,10 @@ fn read_row(
     if let Some(pending) = &mapping.pending
         && cell(pending.column)?.to_lowercase() == pending.value.trim().to_lowercase()
     {
-        return Ok(Row::Pending);
+        let posted = fields
+            .get(mapping.date_column)
+            .and_then(|text| date::parse_date(text.trim(), mapping.date_order));
+        return Ok(Row::Pending(posted));
     }
 
     let date_text = cell(mapping.date_column)?;

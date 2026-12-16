@@ -15,9 +15,10 @@
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
-use stacktite_core::{Account, Fingerprint, Statement, StatementLine, Transaction};
+use stacktite_core::{Account, CsvMapping, Fingerprint, Statement, StatementLine, Transaction};
 
 use crate::accounts::NewAccount;
+use crate::csv_mappings;
 use crate::transactions::{account_currency, insert_transactions};
 use crate::{AccountId, Error, Ledger, Result, Revision, TransactionId};
 
@@ -32,6 +33,42 @@ pub struct ImportId(pub(crate) i64);
 impl std::fmt::Display for ImportId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)
+    }
+}
+
+/// Where an imported statement came from: the file's name, kept with the
+/// import, and for a CSV file the mapping it was read with, saved as the
+/// account's so its next CSV import starts from it.
+///
+/// A file name alone converts into one, for a file read without a mapping.
+#[derive(Clone, Copy, Debug)]
+pub struct ImportSource<'a> {
+    file_name: &'a str,
+    csv_mapping: Option<&'a CsvMapping>,
+}
+
+impl<'a> ImportSource<'a> {
+    /// A file read without a mapping.
+    pub fn file(file_name: &'a str) -> Self {
+        ImportSource {
+            file_name,
+            csv_mapping: None,
+        }
+    }
+
+    /// A CSV file read with `mapping`. Committing the import saves the
+    /// mapping as the account's, in the same write.
+    pub fn csv(file_name: &'a str, mapping: &'a CsvMapping) -> Self {
+        ImportSource {
+            file_name,
+            csv_mapping: Some(mapping),
+        }
+    }
+}
+
+impl<'a> From<&'a str> for ImportSource<'a> {
+    fn from(file_name: &'a str) -> Self {
+        ImportSource::file(file_name)
     }
 }
 
@@ -246,8 +283,9 @@ impl Ledger {
 
     /// Stores the new lines of a previewed statement, and the possible
     /// duplicates the user kept, and records the import, all in one write.
-    /// `file_name` is the name of the file the statement came from, kept with
-    /// the import as it is given.
+    /// `source` names the file the statement came from, kept with the import
+    /// as it is given; if it carries a CSV mapping, the same write saves it
+    /// as the account's, replacing any it had.
     ///
     /// The lines are matched again inside the write, so a commit never stores
     /// a line the account already holds, whatever changed since the preview:
@@ -273,7 +311,12 @@ impl Ledger {
     /// and with [`Error::MalformedFingerprint`] if a kept possible
     /// duplicate's fingerprint has no occurrence index to renumber, which a
     /// fingerprint built by `stacktite-import` always has.
-    pub fn commit_import(&self, preview: &ImportPreview, file_name: &str) -> Result<ImportOutcome> {
+    pub fn commit_import<'a>(
+        &self,
+        preview: &ImportPreview,
+        source: impl Into<ImportSource<'a>>,
+    ) -> Result<ImportOutcome> {
+        let source = source.into();
         let account = preview.account;
         let statement = &preview.statement;
         let prepared = Prepared::new(statement);
@@ -286,7 +329,7 @@ impl Ledger {
                 &preview.matches,
                 &preview.left_out,
                 prepared,
-                file_name,
+                source,
             )
         })
     }
@@ -298,18 +341,19 @@ impl Ledger {
     /// stored until the user commits, so abandoning the import leaves no
     /// account behind. A new account holds no transactions, so every line is
     /// new and nothing needs previewing first. The account is stored by the
-    /// same rules as [`Ledger::create_account`], and the lines as
-    /// [`Ledger::commit_import`] stores them.
+    /// same rules as [`Ledger::create_account`], and the lines, and any CSV
+    /// mapping `source` carries, as [`Ledger::commit_import`] stores them.
     ///
     /// Fails with [`Error::DuplicateAccountName`] if the name is taken, and
     /// with [`Error::StatementCurrency`] if the statement is in a currency
     /// other than the account's. Either way nothing is written.
-    pub fn import_into_new_account(
+    pub fn import_into_new_account<'a>(
         &self,
         account: &Account,
         statement: &Statement,
-        file_name: &str,
+        source: impl Into<ImportSource<'a>>,
     ) -> Result<(AccountId, ImportOutcome)> {
+        let source = source.into();
         if let Some(found) = statement.currency()
             && found != account.currency()
         {
@@ -324,8 +368,7 @@ impl Ledger {
         let left_out = vec![false; expected.len()];
         self.write(move |tx| {
             let id = row.insert(tx)?;
-            let outcome =
-                commit_lines(tx, id, statement, &expected, &left_out, prepared, file_name)?;
+            let outcome = commit_lines(tx, id, statement, &expected, &left_out, prepared, source)?;
             Ok((id, outcome))
         })
     }
@@ -380,8 +423,8 @@ impl<'a> Prepared<'a> {
 
 /// The body of a commit, inside its write: matches the lines again, checks
 /// each still matches as `expected` (the matches the user saw), and stores
-/// the kept lines and the import. See [`Ledger::commit_import`] for the
-/// rules.
+/// the kept lines, the import and any CSV mapping. See
+/// [`Ledger::commit_import`] for the rules.
 fn commit_lines(
     tx: &rusqlite::Transaction<'_>,
     account: AccountId,
@@ -389,7 +432,7 @@ fn commit_lines(
     expected: &[LineMatch],
     left_out: &[bool],
     prepared: Prepared<'_>,
-    file_name: &str,
+    source: ImportSource<'_>,
 ) -> Result<ImportOutcome> {
     let Prepared {
         stems,
@@ -416,7 +459,10 @@ fn commit_lines(
         renumber_possible_duplicates(tx, account, &found, &kept, statement.fingerprints(), &stems)?;
 
     let added = kept.iter().filter(|&&kept| kept).count();
-    let import = record_import(tx, account, file_name, added, found.len() - added)?;
+    let import = record_import(tx, account, source.file_name, added, found.len() - added)?;
+    if let Some(mapping) = source.csv_mapping {
+        csv_mappings::save(tx, account, mapping)?;
+    }
     let (indices, rows): (Vec<usize>, Vec<Transaction>) = oldest_first
         .into_iter()
         .filter(|(index, _)| kept[*index])

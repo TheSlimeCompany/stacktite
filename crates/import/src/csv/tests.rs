@@ -854,3 +854,99 @@ fn takes_a_file_no_delimiter_splits_to_be_comma_separated() {
     assert_eq!(preview.delimiter, CsvDelimiter::Comma);
     assert_eq!(preview.rows.len(), 2);
 }
+
+#[test]
+fn samples_the_first_rows_after_the_headers_as_parse_reads_them() {
+    let rows = sample(US_CARD, &us_card_mapping(), currency("USD"), 5).unwrap();
+    let read: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            let reading = match &row.reading {
+                Reading::Posted(line) => format!(
+                    "{} {} {}",
+                    line.posted.to_iso_string(),
+                    line.amount.to_decimal_string(),
+                    line.payee
+                ),
+                Reading::Pending(posted) => format!(
+                    "pending {}",
+                    posted.map_or_else(String::new, |date| date.to_iso_string())
+                ),
+                Reading::Unreadable(problem) => format!("unreadable: {problem}"),
+            };
+            (row.line, reading)
+        })
+        .collect();
+    assert_eq!(
+        read,
+        [
+            (2, "pending 2026-12-14".to_owned()),
+            (3, "2026-12-13 -54.10 GROCER, INC.".to_owned()),
+            (4, "2026-12-12 500.00 ONLINE PAYMENT THANK YOU".to_owned()),
+            (5, "2026-12-12 -4.50 CAFÉ NOIR".to_owned()),
+            (
+                7,
+                "unreadable: transaction id \"REF-1001\" is also on line 5".to_owned()
+            ),
+        ]
+    );
+    assert_eq!(rows[1].fields[3], "GROCER, INC.");
+}
+
+#[test]
+fn a_sample_of_the_whole_file_reads_every_row_as_parse_does() {
+    let mapping = us_card_mapping();
+    let rows = sample(US_CARD, &mapping, currency("USD"), usize::MAX).unwrap();
+    let parsed = parse(US_CARD, &mapping, currency("USD")).unwrap();
+    let posted: Vec<_> = rows
+        .iter()
+        .filter_map(|row| match &row.reading {
+            Reading::Posted(line) => Some(line.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(posted, parsed.statement.lines());
+    let unreadable: Vec<_> = rows
+        .iter()
+        .filter_map(|row| match &row.reading {
+            Reading::Unreadable(problem) => Some((row.line, problem.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(unreadable, problems(&parsed));
+    let pending = rows
+        .iter()
+        .filter(|row| matches!(row.reading, Reading::Pending(_)))
+        .count();
+    assert_eq!(pending, parsed.pending_skipped);
+}
+
+#[test]
+fn a_sample_refuses_what_parse_refuses() {
+    let mapping = CsvMapping {
+        amount: AmountColumns::Split {
+            money_in: 2,
+            money_out: 2,
+        },
+        ..simple_mapping()
+    };
+    assert_eq!(
+        sample(UK_CURRENT, &mapping, currency("GBP"), 3),
+        Err(CsvError::SameAmountColumns(2))
+    );
+    assert!(matches!(
+        sample(b"\xFF\xFED\x00a\x00", &simple_mapping(), currency("GBP"), 3),
+        Err(CsvError::Decode(_))
+    ));
+}
+
+#[test]
+fn counts_the_rows_that_are_not_blank_headers_included() {
+    // The quoted memo's line break is inside one row.
+    assert_eq!(count_rows(US_CARD, CsvDelimiter::Comma).unwrap(), 8);
+    assert_eq!(count_rows(b"", CsvDelimiter::Comma).unwrap(), 0);
+    assert_eq!(
+        count_rows(b"a,b\n\n \nc,d\n", CsvDelimiter::Comma).unwrap(),
+        2
+    );
+}

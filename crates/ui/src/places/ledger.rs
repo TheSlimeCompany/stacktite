@@ -28,8 +28,8 @@ use std::ops::Range;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    AnyElement, Context, Entity, Pixels, SharedString, Subscription, UniformListScrollHandle,
-    Window, div, prelude::*, px, uniform_list,
+    AnyElement, Context, Entity, FocusHandle, Pixels, SharedString, Subscription,
+    UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
 use stacktite_core::{Date, Transaction};
 use stacktite_ledger::{
@@ -261,6 +261,8 @@ pub struct LedgerView {
     /// True while the next page is being read.
     fetching: bool,
     scroll: UniformListScrollHandle,
+    /// The empty state's "Import a file" button.
+    import_focus: FocusHandle,
     _watch: Subscription,
 }
 
@@ -280,6 +282,7 @@ impl LedgerView {
             generation: 0,
             fetching: false,
             scroll: UniformListScrollHandle::new(),
+            import_focus: cx.focus_handle(),
             _watch: subscription,
         };
         if view.freshness.start() {
@@ -404,12 +407,18 @@ impl Render for LedgerView {
         let content = match &self.load {
             Load::Loading => div().into_any_element(),
             Load::Failed(message) => failed(message.clone()).into_any_element(),
-            Load::Loaded(register) if register.rows.is_empty() => centred(EmptyState::new(
-                Icon::Import,
-                "No transactions yet",
-                "Import a CSV export from your bank. The file is read here and never leaves \
-                 this computer.",
-            ))
+            Load::Loaded(register) if register.rows.is_empty() => centred(
+                EmptyState::new(
+                    Icon::Import,
+                    "No transactions yet",
+                    "Import a CSV export from your bank. The file is read here and never \
+                     leaves this computer.",
+                )
+                .action(crate::import_button(
+                    "import-into-ledger",
+                    &self.import_focus,
+                )),
+            )
             .into_any_element(),
             Load::Loaded(register) => {
                 let count = register.rows.len() + usize::from(register.stalled.is_some());
