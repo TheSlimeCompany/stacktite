@@ -133,7 +133,7 @@ The crate boundaries are deliberate. Don't cross them to save a few lines.
 - Library crates define errors with `thiserror`. `anyhow` is only for the `stacktite` binary.
 - Shared dependencies go in `[workspace.dependencies]` in the root `Cargo.toml`, and crates refer to them with `.workspace = true`. Ask before adding a new dependency.
 - Lints are set once in `[workspace.lints]` in the root `Cargo.toml`. Every crate, including any new one, must opt in with `[lints] workspace = true` in its `Cargo.toml`. `unsafe_code` is forbidden there: don't write `unsafe`, and don't loosen the lint.
-- Public items get doc comments that explain what they guarantee and why, as the existing code does. Module docs state the module's role and what it must not do.
+- Don't write comments, except to record a reason the code can't show and a reader would get wrong without it: a workaround for an external bug, deliberate code that looks like a mistake, a pointer to the ADR behind it, or a fact about a bank's file format. Never comment what the code does. Leave existing comments alone unless the code they describe changes, and then delete them rather than update them unless they meet this bar.
 - Tests live next to the code in a `#[cfg(test)] mod tests`. Name tests as sentences about behaviour (`failed_write_rolls_back`, `refuses_a_database_from_a_newer_build`). Every behaviour change comes with a test.
 - Write docs, comments, UI copy and commit messages in plain British English ("normalised", "categorise").
 
