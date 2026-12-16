@@ -236,8 +236,9 @@ impl<'a> NewAccount<'a> {
     }
 }
 
-/// The text that must be unique among account names. Two names are the
-/// same name when their keys are equal. Stored in `name_key`.
+/// The text that must be unique among account names, and among category
+/// names. Two names are the same name when their keys are equal. Stored in
+/// each table's `name_key`.
 ///
 /// The key is built in four steps:
 ///
@@ -255,11 +256,11 @@ impl<'a> NewAccount<'a> {
 ///    first lowercasing is for capital sharp s (`ẞ`), which uppercases to
 ///    itself.
 /// 3. NFKC again, because a case mapping can leave text unnormalised.
-/// 4. Each run of whitespace is collapsed to one space. `Account` has
-///    already trimmed the ends.
+/// 4. Each run of whitespace is collapsed to one space. `Account` and
+///    `CategoryName` have already trimmed the ends.
 ///
-/// `Account::new` refuses control and invisible characters, so the key
-/// never has to drop them.
+/// `Account::new` and `CategoryName::new` refuse control and invisible
+/// characters, so the key never has to drop them.
 ///
 /// Still told apart:
 ///
@@ -276,7 +277,7 @@ impl<'a> NewAccount<'a> {
 /// `unicode-normalization` crate, so it lives only here: every process
 /// built from one commit agrees on it. Rows stored by an earlier build keep
 /// the key that build gave them; no migration re-keys them.
-fn name_key(name: &str) -> String {
+pub(crate) fn name_key(name: &str) -> String {
     name.nfkc()
         .collect::<String>()
         .to_lowercase()

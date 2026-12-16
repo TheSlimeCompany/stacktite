@@ -10,11 +10,13 @@
 //! never choose a concurrency policy of their own.
 
 mod accounts;
+mod categories;
 mod import;
 mod migrations;
 mod transactions;
 
 pub use accounts::{AccountBalance, AccountBalances, AccountId, CurrencyTotal, StoredAccount};
+pub use categories::{CategoryId, StoredCategory};
 pub use import::{ImportId, ImportOutcome, ImportPreview, LineMatch, LineOutcome};
 pub use transactions::{
     MAX_PAGE_SIZE, StoredTransaction, TransactionCursor, TransactionId, TransactionPage,
@@ -52,6 +54,26 @@ pub enum Error {
     /// No account has this id.
     #[error("there is no account with id {0}")]
     UnknownAccount(AccountId),
+    /// Category names are unique by the same rule as account names (see
+    /// `Ledger::create_category`). `existing` is the stored category's name
+    /// as it was typed.
+    #[error("a category named {existing:?} already exists, so {name:?} can't be used")]
+    DuplicateCategoryName { name: String, existing: String },
+    /// No category has this id, perhaps because it was deleted.
+    #[error("there is no category with id {0}")]
+    UnknownCategory(CategoryId),
+    /// A category can't be deleted while transactions use it. `transactions`
+    /// is how many do, so the app can offer to move them first.
+    #[error(
+        "the category {name:?} is used by {transactions} {}, so it can't be deleted \
+         until {} moved to another category",
+        if *.transactions == 1 { "transaction" } else { "transactions" },
+        if *.transactions == 1 { "it is" } else { "they are" }
+    )]
+    CategoryInUse { name: String, transactions: usize },
+    /// No transaction has this id.
+    #[error("there is no transaction with id {0}")]
+    UnknownTransaction(TransactionId),
     /// An account's balance, or the total of every account in one currency,
     /// is too large to hold in minor units.
     #[error("a balance in {0} is too large to hold")]
@@ -483,6 +505,16 @@ mod tests {
                 existing: "Everyday".to_owned(),
             },
             Error::UnknownAccount(AccountId(42)),
+            Error::DuplicateCategoryName {
+                name: "groceries".to_owned(),
+                existing: "Groceries".to_owned(),
+            },
+            Error::UnknownCategory(CategoryId(7)),
+            Error::CategoryInUse {
+                name: "Groceries".to_owned(),
+                transactions: 3,
+            },
+            Error::UnknownTransaction(TransactionId(9)),
             Error::TransactionCurrency {
                 index: 3,
                 account: currency,
@@ -507,7 +539,14 @@ mod tests {
 
         for error in errors {
             let message = error.to_string();
-            for pattern in ["AccountId(", "Currency(", "TransactionId(", "Some(", "None"] {
+            for pattern in [
+                "AccountId(",
+                "CategoryId(",
+                "Currency(",
+                "TransactionId(",
+                "Some(",
+                "None",
+            ] {
                 assert!(!message.contains(pattern), "{message}");
             }
         }
