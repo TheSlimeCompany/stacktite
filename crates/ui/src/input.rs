@@ -46,6 +46,8 @@ pub const KEY_CONTEXT: &str = "TextInput";
 const CARET_WIDTH: Pixels = px(1.);
 /// Height of the caret, from the Paper Inputs board; it is centred on the line.
 const CARET_HEIGHT: Pixels = px(14.);
+/// Height of a [`TextInput::compact`] field, from the "Import sheet" board.
+const COMPACT_HEIGHT: Pixels = px(26.);
 
 actions!(
     text_input,
@@ -173,7 +175,7 @@ pub enum TextInputEvent {
 /// render it as a child, and read it with [`TextInput::text`].
 ///
 /// It fills the width its parent gives it and is [`theme::SPACING_CONTROL`]
-/// tall. A disabled input shows at [`theme::OPACITY_DISABLED`], cannot take
+/// tall, or 26px when [`compact`](TextInput::compact). A disabled input shows at [`theme::OPACITY_DISABLED`], cannot take
 /// focus and ignores the mouse and keyboard. An invalid input (see
 /// [`TextInput::set_invalid`]) draws a broken edge. An enabled input is a
 /// tab stop.
@@ -189,6 +191,8 @@ pub struct TextInput {
     prefix: Option<SharedString>,
     /// Whether the text sits against the right edge, as money does.
     align_right: bool,
+    /// Whether the field is the compact one set inside a line of text.
+    compact: bool,
     disabled: bool,
     invalid: bool,
     /// How far the text is scrolled left to keep the caret in view.
@@ -227,6 +231,7 @@ impl TextInput {
             placeholder: SharedString::default(),
             prefix: None,
             align_right: false,
+            compact: false,
             disabled: false,
             invalid: false,
             scroll_x: px(0.),
@@ -257,6 +262,14 @@ impl TextInput {
     /// as it does when left-aligned.
     pub fn align_right(mut self) -> Self {
         self.align_right = true;
+        self
+    }
+
+    /// Makes the field the compact one set inside a sentence, such as the
+    /// import sheet's pending status: 26px tall with 8px sides, from the
+    /// "Import sheet" board, rather than [`theme::SPACING_CONTROL`].
+    pub fn compact(mut self) -> Self {
+        self.compact = true;
         self
     }
 
@@ -706,8 +719,16 @@ impl Render for TextInput {
             .flex()
             .items_center()
             .w_full()
-            .h(theme::SPACING_CONTROL)
-            .px(theme::SPACING_2_5)
+            .h(if self.compact {
+                COMPACT_HEIGHT
+            } else {
+                theme::SPACING_CONTROL
+            })
+            .px(if self.compact {
+                theme::SPACING_2
+            } else {
+                theme::SPACING_2_5
+            })
             .bg(theme::COLOR_GROUND)
             .rounded(theme::RADIUS_MD)
             .shadow(Self::edge(focused, self.invalid))

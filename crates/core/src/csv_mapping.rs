@@ -3,7 +3,7 @@
 //!
 //! Every bank lays out its CSV differently, so a CSV file can't be read
 //! without a mapping. The import sheet fills one in, `stacktite-import` reads
-//! the file with it, and the ledger will remember each account's mapping for
+//! the file with it, and the ledger remembers each account's mapping for
 //! next time. This module only describes a mapping: it reads no files and
 //! parses no text.
 

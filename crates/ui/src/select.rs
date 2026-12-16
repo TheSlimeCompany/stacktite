@@ -23,8 +23,8 @@
 
 use gpui::{
     App, BoxShadow, Context, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement, KeyBinding,
-    MouseButton, SharedString, Subscription, Window, actions, anchored, deferred, div, point,
-    prelude::*, px, rgba,
+    MouseButton, Pixels, SharedString, Subscription, Window, actions, anchored, deferred, div,
+    point, prelude::*, px, rgba,
 };
 
 use crate::icon::Icon;
@@ -82,6 +82,10 @@ pub struct SelectOption {
     pub label: SharedString,
     /// A little more about it in faint, such as an account's currency.
     pub detail: Option<SharedString>,
+    /// Whether the control shows the option, once chosen, in faint regular
+    /// rather than ink: a choice that means "nothing", such as a CSV
+    /// column's Ignore.
+    pub faint: bool,
 }
 
 impl SelectOption {
@@ -89,11 +93,18 @@ impl SelectOption {
         SelectOption {
             label: label.into(),
             detail: None,
+            faint: false,
         }
     }
 
     pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
         self.detail = Some(detail.into());
+        self
+    }
+
+    /// Shows the option in faint in the control once chosen.
+    pub fn faint(mut self) -> Self {
+        self.faint = true;
         self
     }
 }
@@ -163,6 +174,12 @@ pub struct Select {
     /// rather than closing and opening it again.
     closed_by_press: bool,
     disabled: bool,
+    /// A fixed width, with the chevron at the right edge, or `None` to fit
+    /// the choice.
+    width: Option<Pixels>,
+    /// Whether the chosen label is regular rather than medium, as a format
+    /// setting's is beside the account it goes into.
+    regular: bool,
     _blur: Subscription,
 }
 
@@ -192,8 +209,23 @@ impl Select {
             menu: None,
             closed_by_press: false,
             disabled: false,
+            width: None,
+            regular: false,
             _blur: blur,
         }
+    }
+
+    /// Gives the control a fixed width, with the chevron at its right edge,
+    /// so a column of selects lines up whatever each one shows.
+    pub fn with_width(mut self, width: Pixels) -> Self {
+        self.width = Some(width);
+        self
+    }
+
+    /// Shows the chosen label in regular weight rather than medium.
+    pub fn regular(mut self) -> Self {
+        self.regular = true;
+        self
     }
 
     /// Replaces the options and which one is chosen. An open menu closes,
@@ -385,6 +417,12 @@ impl Render for Select {
             Some(option) => (option.label.clone(), option.detail.clone()),
             None => (self.placeholder.clone(), None),
         };
+        let faint = chosen.is_some_and(|option| option.faint);
+        let weight = if self.regular || faint {
+            theme::FONT_WEIGHT_REGULAR
+        } else {
+            theme::FONT_WEIGHT_MEDIUM
+        };
         let open = self.menu;
 
         let control = div()
@@ -397,6 +435,7 @@ impl Render for Select {
             .track_focus(&self.focus)
             .h(theme::SPACING_CONTROL)
             .max_w(theme::CONTAINER_FIELD)
+            .when_some(self.width, |control, width| control.w(width))
             .flex_none()
             .flex()
             .items_center()
@@ -416,8 +455,12 @@ impl Render for Select {
                     .text_ellipsis()
                     .when(chosen.is_some(), |label| {
                         label
-                            .text_color(theme::COLOR_INK)
-                            .font_weight(theme::FONT_WEIGHT_MEDIUM)
+                            .text_color(if faint {
+                                theme::COLOR_FAINT
+                            } else {
+                                theme::COLOR_INK
+                            })
+                            .font_weight(weight)
                     })
                     .when(chosen.is_none(), |label| {
                         label.text_color(theme::COLOR_MUTED)
@@ -431,6 +474,11 @@ impl Render for Select {
                     .text_color(theme::COLOR_FAINT)
                     .child(detail)
             }))
+            // With a fixed width the room left goes before the chevron, so
+            // it sits at the right edge.
+            .when(self.width.is_some(), |control| {
+                control.child(div().flex_1().min_w_0())
+            })
             .child(Icon::ChevronDown.render(CHEVRON, theme::COLOR_MUTED));
 
         let control = if self.disabled {

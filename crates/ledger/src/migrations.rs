@@ -203,6 +203,42 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ALTER TABLE transactions ADD COLUMN category_id INTEGER REFERENCES categories (id);
     CREATE INDEX transactions_category ON transactions (category_id)
         WHERE category_id IS NOT NULL;",
+    // 6: CSV mappings. At most one per account: the `CsvMapping` the last
+    // CSV import into it was read with, saved in the same write as that
+    // import, so the next one starts from it. Columns count from 0. The
+    // codes are `csv_mappings`' own. The amount is one signed column or a
+    // money-in and a money-out column, never both and never one column
+    // twice; a pending marker has its column and its value or neither. The
+    // account's id is the key and no id of this table leaves the ledger.
+    // The foreign key has no ON DELETE action, so whatever deletes an
+    // account must delete its mapping first.
+    "CREATE TABLE csv_mappings (
+        account_id INTEGER PRIMARY KEY REFERENCES accounts (id),
+        delimiter TEXT NOT NULL CHECK (delimiter IN ('comma', 'semicolon', 'tab')),
+        header_rows INTEGER NOT NULL CHECK (header_rows >= 0),
+        date_column INTEGER NOT NULL CHECK (date_column >= 0),
+        date_order TEXT NOT NULL CHECK (
+            date_order IN ('day_month_year', 'month_day_year', 'year_month_day')
+        ),
+        amount_column INTEGER CHECK (amount_column >= 0),
+        money_in_column INTEGER CHECK (money_in_column >= 0),
+        money_out_column INTEGER CHECK (money_out_column >= 0),
+        money_out TEXT NOT NULL CHECK (money_out IN ('negative', 'positive')),
+        decimal_separator TEXT NOT NULL CHECK (decimal_separator IN ('point', 'comma')),
+        payee_column INTEGER NOT NULL CHECK (payee_column >= 0),
+        memo_column INTEGER CHECK (memo_column >= 0),
+        pending_column INTEGER CHECK (pending_column >= 0),
+        pending_value TEXT,
+        transaction_id_column INTEGER CHECK (transaction_id_column >= 0),
+        CHECK (
+            (amount_column IS NOT NULL
+                AND money_in_column IS NULL AND money_out_column IS NULL)
+            OR (amount_column IS NULL
+                AND money_in_column IS NOT NULL AND money_out_column IS NOT NULL
+                AND money_in_column <> money_out_column)
+        ),
+        CHECK ((pending_column IS NULL) = (pending_value IS NULL))
+    ) STRICT;",
 ];
 
 pub(crate) fn user_version(conn: &Connection) -> Result<usize> {

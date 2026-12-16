@@ -11,13 +11,14 @@
 
 mod accounts;
 mod categories;
+mod csv_mappings;
 mod import;
 mod migrations;
 mod transactions;
 
 pub use accounts::{AccountBalance, AccountBalances, AccountId, CurrencyTotal, StoredAccount};
 pub use categories::{CategoryId, StoredCategory};
-pub use import::{ImportId, ImportOutcome, ImportPreview, LineMatch, LineOutcome};
+pub use import::{ImportId, ImportOutcome, ImportPreview, ImportSource, LineMatch, LineOutcome};
 pub use transactions::{
     MAX_PAGE_SIZE, StoredTransaction, TransactionCursor, TransactionId, TransactionPage,
 };

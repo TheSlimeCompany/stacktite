@@ -13,9 +13,10 @@
 //! leaves the nav rather than walking through it.
 //!
 //! The foot keeps the board's layout: actions stacked at the bottom above the
-//! status lines. Review, Import and Settings each join it when they do
-//! something (Import with SLI-252, the others in a later release), so it holds
-//! only the storage line for now.
+//! status lines. "Import a file" is the only action so far; Review and
+//! Settings join it when they do something, in a later release. An action
+//! is its own tab stop and presses with ↵ or space, as a button does. Like
+//! the places, it doesn't print its shortcut (⌘I).
 //!
 //! The board's window controls draw only on macOS, in a title bar merged into
 //! the window. The app keeps the system title bar on every platform for now,
@@ -23,6 +24,9 @@
 //!
 //! The items don't print their ⌘1–⌘4 shortcuts: the labels cluttered the nav,
 //! so the shortcuts are left to be discovered. They work all the same.
+//!
+//! The actions only dispatch: opening the import sheet belongs to the shell,
+//! so the action and ⌘I take one path.
 //!
 //! This module draws the sidebar and moves focus within it. Which place is
 //! open belongs to the shell: a click or ↵ dispatches the same action as the
@@ -33,6 +37,8 @@ use gpui::{
     actions, div, point, prelude::*, px,
 };
 
+use crate::ImportFile;
+use crate::button;
 use crate::icon::Icon;
 use crate::places::Place;
 use crate::theme;
@@ -73,12 +79,28 @@ pub fn bind_keys(cx: &mut App) {
 pub struct Sidebar {
     current: Place,
     focus: [FocusHandle; 4],
+    import: FocusHandle,
+    /// Why the last import couldn't start, shown in the foot until the next.
+    import_failure: Option<SharedString>,
 }
 
 impl Sidebar {
-    /// A sidebar showing `current` as the open place.
-    pub fn new(current: Place, focus: [FocusHandle; 4]) -> Self {
-        Sidebar { current, focus }
+    /// A sidebar showing `current` as the open place. `import` is the focus
+    /// handle of the foot's "Import a file" action.
+    pub fn new(current: Place, focus: [FocusHandle; 4], import: FocusHandle) -> Self {
+        Sidebar {
+            current,
+            focus,
+            import,
+            import_failure: None,
+        }
+    }
+
+    /// Shows why the last import couldn't start, such as a file picker that
+    /// failed to open, under the actions.
+    pub fn import_failure(mut self, failure: Option<SharedString>) -> Self {
+        self.import_failure = failure;
+        self
     }
 }
 
@@ -151,7 +173,7 @@ impl RenderOnce for Sidebar {
             .border_color(theme::COLOR_HAIRLINE)
             .child(wordmark())
             .child(nav)
-            .child(foot())
+            .child(foot(&self.import, self.import_failure))
     }
 }
 
@@ -236,10 +258,28 @@ fn item(place: Place, current: bool, tab_stop: bool, focus: &FocusHandle) -> imp
 }
 
 /// The foot: actions at the bottom, above a hairline and the status lines.
-/// There are no actions yet; each joins the `actions` column, 2px apart, when
-/// it does something.
-fn foot() -> impl IntoElement {
-    let actions = div().flex().flex_col().gap(theme::SPACING_0_5);
+/// Each action is 32px tall and they sit 2px apart.
+fn foot(import: &FocusHandle, import_failure: Option<SharedString>) -> impl IntoElement {
+    let actions = div()
+        .flex()
+        .flex_col()
+        .gap(theme::SPACING_0_5)
+        .child(action(
+            "import-a-file",
+            Icon::Import,
+            "Import a file",
+            import,
+            |window, cx| window.dispatch_action(Box::new(ImportFile), cx),
+        ))
+        .children(import_failure.map(|failure| {
+            div()
+                .px(theme::SPACING_2)
+                .pb(theme::SPACING_2)
+                .text_size(theme::TEXT_META)
+                .line_height(theme::LEADING_LABEL)
+                .text_color(theme::COLOR_BROKEN)
+                .child(failure)
+        }));
     let status = div()
         .flex()
         .flex_col()
@@ -257,6 +297,52 @@ fn foot() -> impl IntoElement {
         .gap(theme::SPACING_0_5)
         .child(actions)
         .child(status)
+}
+
+/// One action in the foot, from the board's "Action · Import a file": a
+/// muted icon and an ink-2 label, inked on hover, with the items' focus
+/// ring. A click, ↵ or space runs `run`.
+fn action(
+    id: &'static str,
+    icon: Icon,
+    label: &'static str,
+    focus: &FocusHandle,
+    run: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let run = std::rc::Rc::new(run);
+    let on_key = run.clone();
+    div()
+        .id(id)
+        .group(id)
+        .key_context(button::KEY_CONTEXT)
+        .track_focus(focus)
+        .tab_index(0)
+        .h(theme::SPACING_ROW)
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(theme::SPACING_2_5)
+        .px(theme::SPACING_2)
+        .rounded(theme::RADIUS_MD)
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::COLOR_SURFACE))
+        .focus_visible(|style| style.shadow(vec![focus_ring()]))
+        .on_click(move |_, window, cx| run(window, cx))
+        .on_action(move |_: &button::Press, window, cx| on_key(window, cx))
+        .child(
+            icon.render(theme::SPACING_ICON, theme::COLOR_MUTED)
+                .group_hover(id, |style| style.text_color(theme::COLOR_INK)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(theme::TEXT_BODY)
+                .line_height(theme::LEADING_BODY)
+                .text_color(theme::COLOR_INK_2)
+                .group_hover(id, |style| style.text_color(theme::COLOR_INK))
+                .child(label),
+        )
 }
 
 /// "Stored on this computer", which is all that is true today. The board
