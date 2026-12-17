@@ -1,12 +1,3 @@
-//! Use cases for categories: creating, listing and deleting them, and
-//! setting or clearing one transaction's category.
-//!
-//! The `categories` table belongs to this module, and so does the
-//! `category_id` column of `transactions`: both are only written here, and
-//! only through [`Ledger::write`]. Rules and automatic categorising are not
-//! here; they will propose a category, and setting it still goes through
-//! [`Ledger::set_transaction_category`].
-
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 use stacktite_core::{Category, CategoryName, Swatch};
@@ -14,21 +5,15 @@ use stacktite_core::{Category, CategoryName, Swatch};
 use crate::accounts::name_key;
 use crate::{Error, Ledger, Result, Revision, TransactionId};
 
-/// The ledger's id for a category. Ids are only ever handed out by the
-/// ledger and never reused (ADR-0004), so one names the category it was
-/// given to, or none if that was deleted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CategoryId(pub(crate) i64);
 
-/// Prints the bare number, so error messages read "category 7", not
-/// "CategoryId(7)".
 impl std::fmt::Display for CategoryId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)
     }
 }
 
-/// A category as the ledger stores it: its id and its details.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredCategory {
     pub id: CategoryId,
@@ -36,18 +21,6 @@ pub struct StoredCategory {
 }
 
 impl Ledger {
-    /// Stores a new category and returns it with the id and swatch it was
-    /// given.
-    ///
-    /// The swatch is the one after the swatch of the last category ever
-    /// created, going round from 8 to 1, so categories made one after another
-    /// look different. Deleting a category doesn't hand its swatch out again
-    /// early.
-    ///
-    /// Category names are unique by the same rule as account names: ignoring
-    /// case, accent encoding, compatibility forms and whitespace between
-    /// words. This fails with [`Error::DuplicateCategoryName`] if a stored
-    /// category's name is the same as this one in that sense.
     pub fn create_category(&self, name: &CategoryName) -> Result<StoredCategory> {
         let key = name_key(name.as_str());
         self.write(|tx| {
@@ -72,11 +45,6 @@ impl Ledger {
         })
     }
 
-    /// Every category, with the [`Revision`] they were read at.
-    ///
-    /// Ordered by name key, compared byte by byte as UTF-8, as
-    /// [`list_accounts`](Self::list_accounts) orders accounts: alphabetical
-    /// ignoring case for unaccented English names.
     pub fn list_categories(&self) -> Result<(Revision, Vec<StoredCategory>)> {
         self.read_with_revision(|conn: &Connection| {
             let mut statement =
@@ -86,12 +54,6 @@ impl Ledger {
         })
     }
 
-    /// Deletes a category that no transaction uses.
-    ///
-    /// Fails with [`Error::CategoryInUse`], saying how many transactions use
-    /// it, if any do: move them to another category, or clear theirs, first.
-    /// Fails with [`Error::UnknownCategory`] if no category has this id,
-    /// which includes one already deleted.
     pub fn delete_category(&self, id: CategoryId) -> Result<()> {
         self.write(|tx| {
             let name = category_name(tx, id)?;
@@ -111,12 +73,6 @@ impl Ledger {
         })
     }
 
-    /// Puts one transaction in `category`, or, given `None`, leaves it
-    /// uncategorised. A transaction has at most one category, so this
-    /// replaces any it had.
-    ///
-    /// Fails with [`Error::UnknownTransaction`] or [`Error::UnknownCategory`]
-    /// if either doesn't exist; nothing changes then.
     pub fn set_transaction_category(
         &self,
         transaction: TransactionId,
@@ -138,7 +94,6 @@ impl Ledger {
     }
 }
 
-/// The stored name of the category whose key is `key`, if there is one.
 fn name_taken(tx: &Transaction<'_>, key: &str) -> Result<Option<String>> {
     Ok(tx
         .query_row(
@@ -149,7 +104,6 @@ fn name_taken(tx: &Transaction<'_>, key: &str) -> Result<Option<String>> {
         .optional()?)
 }
 
-/// The stored name of category `id`, or [`Error::UnknownCategory`].
 fn category_name(conn: &Connection, id: CategoryId) -> Result<String> {
     conn.query_row("SELECT name FROM categories WHERE id = ?1", [id.0], |row| {
         row.get(0)
@@ -158,10 +112,6 @@ fn category_name(conn: &Connection, id: CategoryId) -> Result<String> {
     .ok_or(Error::UnknownCategory(id))
 }
 
-/// The swatch the next new category takes. Categories get swatches 1 to 8
-/// in turn by id, so it follows from the highest id ever used, which
-/// `sqlite_sequence` keeps even after that category is deleted. The starter
-/// set in migration 5 follows the same turn.
 fn next_swatch(tx: &Transaction<'_>) -> Result<Swatch> {
     let highest: i64 = tx
         .query_row(
@@ -176,9 +126,6 @@ fn next_swatch(tx: &Transaction<'_>) -> Result<Swatch> {
     Ok(Swatch::new(number).expect("a number from 1 to 8 is a swatch"))
 }
 
-/// Decodes one row of `id, name, swatch`. A stored value that no longer
-/// makes a valid category is reported as a conversion error on its column
-/// rather than skipped.
 fn stored_category(row: &Row<'_>) -> rusqlite::Result<StoredCategory> {
     let invalid = |column: usize, kind: Type, error: Box<dyn std::error::Error + Send + Sync>| {
         rusqlite::Error::FromSqlConversionFailure(column, kind, error)
@@ -231,7 +178,6 @@ mod tests {
             .id
     }
 
-    /// A ledger with no categories, so tests can count from swatch 1.
     fn without_starters() -> Ledger {
         let ledger = Ledger::open_in_memory().unwrap();
         ledger
@@ -246,7 +192,6 @@ mod tests {
         ledger.create_account(&account).unwrap()
     }
 
-    /// Stores `count` transactions in `account` and returns their ids.
     fn transactions(ledger: &Ledger, account: AccountId, count: usize) -> Vec<TransactionId> {
         let gbp = Currency::new("GBP").unwrap();
         let rows: Vec<Txn> = (0..count)
@@ -330,7 +275,6 @@ mod tests {
     #[test]
     fn a_new_category_takes_the_next_swatch_after_the_starter_set() {
         let ledger = Ledger::open_in_memory().unwrap();
-        // The starter set ends on swatch 2.
         let created = ledger.create_category(&name("Pets")).unwrap();
         assert_eq!(created.category.swatch.number(), 3);
     }
@@ -478,7 +422,6 @@ mod tests {
         );
         assert_eq!(listed(&ledger).len(), 10);
 
-        // Once its transactions are moved, it can go.
         ledger.set_transaction_category(ids[0], None).unwrap();
         ledger.set_transaction_category(ids[1], None).unwrap();
         let err = ledger.delete_category(groceries).unwrap_err();

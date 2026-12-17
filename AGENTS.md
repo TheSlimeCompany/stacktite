@@ -105,7 +105,7 @@ The crate boundaries are deliberate. Don't cross them to save a few lines.
 ## The desktop app
 
 - The UI is built on raw GPUI, pinned exactly (`gpui` and `gpui_platform` at `=0.3.0`) because its API still moves. Don't change the version without being asked, and when you do, fix every break in the same change.
-- On Linux only the Wayland backend builds. The root `Cargo.toml` says why `x11` is off; don't try to turn it on.
+- On Linux only the Wayland backend builds: `x11` is off because `gpui_platform_linux` 0.3.0 needs `zed-xim =0.3.0`, which is not published. Don't try to turn it on.
 - Don't add GPUI Kit or `gpui-component`; their styling fights the design. The text input, with IME, is our own (`crates/ui/src/input.rs`): extend it, don't replace it. If another behaviour of that size, such as a combobox, is needed, check whether a `gpui-base` release built on official `gpui` exists, and ask first.
 - The design reference is the **stacktite** Paper file, page "Design system": <https://app.paper.design/file/01M9KXSZTZJCSFPMXKHQN434RN/p-1-0>. It holds the foundations and design tokens (colours, type scale, spacing, radii, column widths; Inter and JetBrains Mono) and a spec board for each component and screen. Each spec board ends with its rules; follow them.
 - The app has exactly four places in the nav: Home, Ledger, Trends and Accounts (⌘1–⌘4). Review is a sheet that opens over any place, MCP settings live in Settings, and Review, Import and Settings are actions at the foot of the sidebar, not places. Adding a fifth place is a design change, not a code decision. Shortcuts written with ⌘ use Ctrl off macOS, as the input's key bindings do.
@@ -133,9 +133,9 @@ The crate boundaries are deliberate. Don't cross them to save a few lines.
 - Library crates define errors with `thiserror`. `anyhow` is only for the `stacktite` binary.
 - Shared dependencies go in `[workspace.dependencies]` in the root `Cargo.toml`, and crates refer to them with `.workspace = true`. Ask before adding a new dependency.
 - Lints are set once in `[workspace.lints]` in the root `Cargo.toml`. Every crate, including any new one, must opt in with `[lints] workspace = true` in its `Cargo.toml`. `unsafe_code` is forbidden there: don't write `unsafe`, and don't loosen the lint.
-- Don't write comments, except to record a reason the code can't show and a reader would get wrong without it: a workaround for an external bug, deliberate code that looks like a mistake, a pointer to the ADR behind it, or a fact about a bank's file format. Never comment what the code does. Leave existing comments alone unless the code they describe changes, and then delete them rather than update them unless they meet this bar.
+- Don't write comments. There are two exceptions: a comment that holds nothing but a URL, such as a link to the Paper design, an upstream source or an external bug report; and a licence credit for code that follows or copies someone else's, naming the source, its licence and its URL. This applies to doc comments (`///`, `//!`, `#[doc]`) and to comments in TOML, CSS and other files too. A reason the code can't show goes in the commit message or an ADR.
 - Tests live next to the code in a `#[cfg(test)] mod tests`. Name tests as sentences about behaviour (`failed_write_rolls_back`, `refuses_a_database_from_a_newer_build`). Every behaviour change comes with a test.
-- Write docs, comments, UI copy and commit messages in plain British English ("normalised", "categorise").
+- Write docs, UI copy and commit messages in plain British English ("normalised", "categorise").
 
 ## Commits
 

@@ -1,89 +1,41 @@
-//! Transactions: storing them and reading them back a page at a time.
-//!
-//! The `transactions` table belongs to this module. Its rows are only read
-//! and written here: written by [`insert_transactions`], which a write use
-//! case composes inside [`Ledger::write`], and read by
-//! [`Ledger::list_transactions`].
-//!
-//! Pages are keyset-paginated on `(posted, id)`, newest first, so every row
-//! appears exactly once while nothing is added. A page after a cursor seeks
-//! to the cursor's day through an index instead of walking past the rows
-//! before it. The seek uses the date only: the id is checked row by row, so a
-//! deep page costs about as much as the first plus the number of transactions
-//! on the cursor's own day, which is small in a real ledger. Each page comes
-//! with the [`Revision`] it was read at; a view reloads from the top when
-//! that revision goes stale.
-
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use stacktite_core::{Currency, Date, Fingerprint, Money, Transaction};
 
 use crate::{AccountId, CategoryId, Error, ImportId, Ledger, Result, Revision};
 
-/// The most transactions one page holds. Larger requests are cut to this, so
-/// a single read stays short.
 pub const MAX_PAGE_SIZE: usize = 500;
 
-/// The ledger's id for a transaction. Ids are only ever handed out by the
-/// ledger, so one always names a transaction that was stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TransactionId(pub(crate) i64);
 
-/// Prints the bare number, so error messages read "transaction 41", not
-/// "TransactionId(41)".
 impl std::fmt::Display for TransactionId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)
     }
 }
 
-/// A transaction as the ledger stores it: its id, the account it belongs to,
-/// its category and its details.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredTransaction {
     pub id: TransactionId,
     pub account: AccountId,
-    /// The category it is in, or `None` while it is uncategorised. Set with
-    /// [`Ledger::set_transaction_category`]; a new transaction has none.
     pub category: Option<CategoryId>,
     pub transaction: Transaction,
 }
 
-/// Where the next page starts: just after the last transaction of the page
-/// that handed it out. Opaque, so it can only come from a page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransactionCursor {
     posted: Date,
     id: i64,
 }
 
-/// One page of transactions, newest first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransactionPage {
-    /// Ordered by posted date, newest first, and then by id, highest first,
-    /// so transactions on the same day keep one stable order.
     pub transactions: Vec<StoredTransaction>,
-    /// Where the next page starts, or `None` if this page holds the last
-    /// transaction.
     pub next: Option<TransactionCursor>,
 }
 
 impl Ledger {
-    /// One page of transactions, newest first, with the [`Revision`] it was
-    /// read at.
-    ///
-    /// `account` limits the page to one account; `None` lists every account.
-    /// `after` is the `next` cursor of the previous page, or `None` for the
-    /// first page. `page_size` is cut to between 1 and [`MAX_PAGE_SIZE`].
-    ///
-    /// An `account` that doesn't exist gives one empty page, not an error: a
-    /// view may still show an account that another process has removed, and
-    /// it should empty and reload. Writes are stricter:
-    /// `insert_transactions` fails with [`Error::UnknownAccount`].
-    ///
-    /// Following `next` from the first page visits every transaction exactly
-    /// once, provided the revision doesn't change in between. A view that
-    /// sees it change reloads from the first page.
     pub fn list_transactions(
         &self,
         account: Option<AccountId>,
@@ -95,39 +47,6 @@ impl Ledger {
     }
 }
 
-/// Stores `transactions` in `account` and returns their ids, in the same order.
-///
-/// All or nothing: either every transaction is stored or none is, whatever
-/// the caller does with the error. The inserts run inside a savepoint that is
-/// rolled back on failure, so a caller that handles the error and returns
-/// `Ok` from [`Ledger::write`] still commits nothing from this call. What the
-/// same write stored before the call is kept, unless SQLite abandons the whole
-/// write itself, as it can when the disk is full: then the write commits
-/// nothing at all.
-///
-/// The order of the slice is the order the transactions take within a day,
-/// oldest first. The ledger lists a day's transactions newest first, by id, so
-/// callers insert a day's transactions oldest first: an import uses the
-/// oldest-first view of its statement.
-///
-/// `import` is the import that adds the transactions, if one does; each
-/// stored row points back at it.
-///
-/// Composed by write use cases inside [`Ledger::write`], so it takes the
-/// write's transaction. It can fail with:
-///
-/// - [`Error::UnknownAccount`] if the account doesn't exist. Reading is more
-///   lenient: [`Ledger::list_transactions`] gives an empty page for an
-///   unknown account.
-/// - [`Error::TransactionCurrency`] if any amount is in a currency other than
-///   the account's. It names the first such transaction by its index in
-///   `transactions`.
-/// - [`Error::EmptyFingerprint`] if any fingerprint is empty.
-/// - [`Error::DuplicateFingerprint`] if the account already has a transaction
-///   with the same fingerprint, or two of `transactions` share one. It names
-///   the transaction whose insert failed by its index in `transactions`: the
-///   later one of two that share a fingerprint.
-/// - [`Error::Sqlite`] for any other database failure.
 pub(crate) fn insert_transactions(
     tx: &rusqlite::Transaction<'_>,
     account: AccountId,
@@ -153,9 +72,6 @@ pub(crate) fn insert_transactions(
         return Err(Error::EmptyFingerprint);
     }
 
-    // A savepoint is what makes this call all or nothing. `Transaction::savepoint`
-    // needs `&mut`, which a composed helper doesn't have, so the statements are
-    // issued directly. Savepoints nest, so the caller may have its own.
     tx.execute_batch("SAVEPOINT insert_transactions")?;
     match insert_rows(tx, account, import, transactions) {
         Ok(ids) => {
@@ -163,12 +79,8 @@ pub(crate) fn insert_transactions(
             Ok(ids)
         }
         Err(error) => {
-            // ROLLBACK TO leaves the savepoint open, so it is released too.
             match tx.execute_batch("ROLLBACK TO insert_transactions; RELEASE insert_transactions") {
                 Ok(()) => Err(error),
-                // Some failures, such as a full disk, make SQLite roll back
-                // the whole write itself, savepoint included. Nothing is left
-                // to undo, and the insert's error is the one that explains it.
                 Err(_) if tx.is_autocommit() => Err(error),
                 Err(undo) => Err(undo.into()),
             }
@@ -176,7 +88,6 @@ pub(crate) fn insert_transactions(
     }
 }
 
-/// Inserts the rows one by one. Undoing a partial insert is up to the caller.
 fn insert_rows(
     tx: &rusqlite::Transaction<'_>,
     account: AccountId,
@@ -209,7 +120,6 @@ fn insert_rows(
     Ok(ids)
 }
 
-/// The currency of `account`, or [`Error::UnknownAccount`].
 pub(crate) fn account_currency(conn: &Connection, account: AccountId) -> Result<Currency> {
     let code: String = conn
         .query_row(
@@ -223,14 +133,6 @@ pub(crate) fn account_currency(conn: &Connection, account: AccountId) -> Result<
         .map_err(|e| rusqlite::Error::FromSqlConversionFailure(0, Type::Text, e.into()).into())
 }
 
-/// Turns a failure of the fingerprint index into
-/// [`Error::DuplicateFingerprint`] for the transaction at `index`. Any other
-/// failure, including a different unique constraint, stays [`Error::Sqlite`].
-///
-/// SQLite names the columns of a unique constraint that failed
-/// ("UNIQUE constraint failed: transactions.account_id,
-/// transactions.fingerprint"), so the message identifies the index without
-/// another query.
 fn duplicate_fingerprint(error: rusqlite::Error, index: usize, transaction: &Transaction) -> Error {
     match &error {
         rusqlite::Error::SqliteFailure(failure, Some(message))
@@ -247,8 +149,6 @@ fn duplicate_fingerprint(error: rusqlite::Error, index: usize, transaction: &Tra
     }
 }
 
-/// Reads one page. Asks for one row more than the page holds, to learn
-/// whether another page follows without a second query.
 fn page(
     conn: &Connection,
     account: Option<AccountId>,
@@ -271,12 +171,6 @@ fn page(
     Ok(TransactionPage { transactions, next })
 }
 
-/// The SQL for one page and its parameters. Only the filters that apply are
-/// written into the query, so SQLite can walk `transactions_account_posted`
-/// or `transactions_posted` in order and stop after the page: a page never
-/// scans or sorts the whole table. After a cursor the walk starts with a
-/// seek on `posted`; the `id` half of the cursor is only checked on the rows
-/// of the cursor's own day.
 fn page_query(
     account: Option<AccountId>,
     after: Option<TransactionCursor>,
@@ -306,8 +200,6 @@ fn page_query(
     };
     let limit = i64::try_from(page_size + 1).expect("page size is at most MAX_PAGE_SIZE");
     values.push(Value::Integer(limit));
-    // CROSS JOIN keeps `transactions` as the outer loop, so the walk follows
-    // its index order and the LIMIT stops it early.
     let sql = format!(
         "SELECT t.id, t.account_id, t.posted, t.amount_minor, a.currency,
                 t.payee, t.memo, t.fingerprint, t.bank_transaction_id, t.category_id
@@ -321,9 +213,6 @@ fn page_query(
     (sql, values)
 }
 
-/// Decodes one row of a page. A stored value that no longer makes a valid
-/// transaction is reported as a conversion error on its column rather than
-/// skipped.
 fn stored_transaction(row: &Row<'_>) -> rusqlite::Result<StoredTransaction> {
     let invalid = |column: usize, error: Box<dyn std::error::Error + Send + Sync>| {
         rusqlite::Error::FromSqlConversionFailure(column, Type::Text, error)
@@ -375,7 +264,6 @@ mod tests {
     }
 
     fn day(n: u32) -> Date {
-        // Spreads `n` over real days: 28 days a month, 12 months a year.
         let year = u16::try_from(2000 + n / (28 * 12)).unwrap();
         let month = u8::try_from(n / 28 % 12 + 1).unwrap();
         let day = u8::try_from(n % 28 + 1).unwrap();
@@ -388,7 +276,6 @@ mod tests {
             .unwrap()
     }
 
-    /// Follows `next` from the first page to the last.
     fn every_page(
         ledger: &Ledger,
         account: Option<AccountId>,
@@ -556,7 +443,6 @@ mod tests {
             &[transaction(day(1), -450, "GBP", "same")],
         );
 
-        // Through the helper: a typed error, and the whole write rolls back.
         let result = ledger.write(|tx| {
             insert_transactions(
                 tx,
@@ -573,7 +459,6 @@ mod tests {
             "{result:?}"
         );
 
-        // Straight to SQL: the unique index refuses it on its own.
         let raw = ledger.write(|tx| {
             Ok(tx.execute(
                 "INSERT INTO transactions (account_id, posted, amount_minor, payee, fingerprint)
@@ -583,7 +468,6 @@ mod tests {
         });
         assert!(matches!(raw, Err(Error::Sqlite(_))), "{raw:?}");
 
-        // A well-formed raw row with a new fingerprint is accepted.
         let fresh = ledger.write(|tx| {
             Ok(tx.execute(
                 "INSERT INTO transactions (account_id, posted, amount_minor, payee, fingerprint)
@@ -593,7 +477,6 @@ mod tests {
         });
         assert!(matches!(fresh, Ok(1)), "{fresh:?}");
 
-        // The same fingerprint in another account is a different transaction.
         insert(
             &ledger,
             savings,
@@ -603,8 +486,6 @@ mod tests {
         assert_eq!(every_page(&ledger, Some(savings), 10).len(), 1);
     }
 
-    /// Runs `rows` through the helper in a write that ignores the helper's
-    /// error and commits anyway, after storing `earlier` in the same write.
     fn insert_ignoring_failure(
         ledger: &Ledger,
         account: AccountId,
@@ -756,7 +637,6 @@ mod tests {
         let mut inserted = None;
         let mut whole_write_abandoned = false;
         let write = ledger.write(|tx| {
-            // Cap the database at its current size, so the inserts fill it.
             let pages: i64 = tx.pragma_query_value(None, "page_count", |row| row.get(0))?;
             tx.pragma_update(None, "max_page_count", pages)?;
             inserted = Some(insert_transactions(tx, account, None, &rows));
@@ -798,8 +678,6 @@ mod tests {
         assert_eq!(fingerprints(&ledger), ["a"]);
     }
 
-    /// Imports `lines`, written in that order in a bank file, the way the
-    /// import use case does: oldest first, through the statement's view.
     fn import_file(ledger: &Ledger, account: AccountId, lines: &[(Date, &str)]) {
         let lines: Vec<StatementLine> = lines
             .iter()
@@ -828,7 +706,6 @@ mod tests {
         let ledger = Ledger::open_in_memory().unwrap();
         let from_newest_first = create_account(&ledger, "Everyday", "GBP");
         let from_oldest_first = create_account(&ledger, "Savings", "GBP");
-        // Within day 1 the bank saw breakfast, then lunch, then dinner.
         import_file(
             &ledger,
             from_newest_first,
@@ -852,8 +729,6 @@ mod tests {
             ],
         );
 
-        // A page size of 2 splits day 1 across pages, so the cursor is
-        // exercised inside a day as well as between days.
         let listed = |account| -> Vec<String> {
             every_page(&ledger, Some(account), 2)
                 .into_iter()
@@ -891,8 +766,6 @@ mod tests {
     fn the_database_refuses_malformed_rows() {
         let ledger = Ledger::open_in_memory().unwrap();
         let id = create_account(&ledger, "Everyday", "GBP").0;
-        // A well-formed row is accepted, so the refusals below can't come
-        // from a column these inserts leave out.
         let accepted = ledger.write(|tx| {
             Ok(tx.execute(
                 &format!(
@@ -945,8 +818,6 @@ mod tests {
         let ledger = Ledger::open_in_memory().unwrap();
         let everyday = create_account(&ledger, "Everyday", "GBP");
         let savings = create_account(&ledger, "Savings", "GBP");
-        // Inserted out of date order, several on each day, split across two
-        // accounts and two writes.
         let rows = |account: &str| -> Vec<Transaction> {
             (0..120)
                 .map(|i| {
@@ -984,7 +855,6 @@ mod tests {
             assert_eq!(one, filtered, "page size {page_size}");
         }
 
-        // Same request, same order.
         assert_eq!(every_page(&ledger, None, 9), every_page(&ledger, None, 9));
     }
 
@@ -1051,10 +921,6 @@ mod tests {
             insert(ledger, account, &rows);
         }
 
-        // Day 49 of 2,500, near the oldest: pages are newest first, so
-        // 98,000 of the 100,000 rows (49,000 of each account's) come before
-        // this cursor. The largest id makes every row on its day count as
-        // older, as a cursor from a page would.
         let deep = TransactionCursor {
             posted: day(49),
             id: i64::MAX,
@@ -1082,10 +948,6 @@ mod tests {
                     !plan.iter().any(|step| step.contains("TEMP B-TREE")),
                     "{account:?} {after:?} sorts: {plan:?}"
                 );
-                // After a cursor, SQLite must seek straight to the cursor's
-                // day through the index, not walk from the newest row and
-                // filter. The first page of every account may be an ordered
-                // scan, because it starts at the newest row anyway.
                 if after.is_some() {
                     assert!(
                         walk.starts_with("SEARCH") && walk.contains("posted<"),
@@ -1104,9 +966,6 @@ mod tests {
         let ledger = Ledger::open_in_memory().unwrap();
         let account = create_account(&ledger, "Everyday", "GBP");
         insert(&ledger, account, &[transaction(day(1), 1, "GBP", "a")]);
-        // The schema refuses an impossible date, so its checks are switched
-        // off to plant one, standing in for a row a future bug or an older
-        // build might leave behind.
         ledger
             .write(|tx| {
                 Ok(tx.execute_batch(

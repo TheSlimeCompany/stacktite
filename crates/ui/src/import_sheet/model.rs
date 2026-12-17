@@ -1,13 +1,3 @@
-//! The import sheet's preview rules, apart from GPUI so they are tested
-//! without a window: reading the file into a preview for the chosen account
-//! with the mapping the columns step made, the words and rows the sheet
-//! shows for it, and committing it. The columns step's own rules are in
-//! [`super::columns`].
-//!
-//! [`detect_delimiter`], [`prepare`] and [`commit`] block on parsing and on
-//! the ledger, so the view calls them on the background executor. Nothing
-//! here writes except [`commit`].
-
 use std::fmt::Write as _;
 
 use stacktite_core::{
@@ -24,19 +14,10 @@ use stacktite_ledger::{
 use crate::money;
 use crate::places::ledger::{MONTHS, date_label};
 
-/// The account a file is being read for: one already in the ledger, or one
-/// the sheet will create when the user adds the rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target {
-    Existing {
-        id: AccountId,
-        currency: Currency,
-    },
-    /// A new account in this currency. It holds nothing yet, so every line
-    /// the file can read is new.
-    New {
-        currency: Currency,
-    },
+    Existing { id: AccountId, currency: Currency },
+    New { currency: Currency },
 }
 
 impl Target {
@@ -47,32 +28,21 @@ impl Target {
     }
 }
 
-/// A file read for an account: what it holds and what importing it would
-/// do. Built by [`prepare`].
 #[derive(Debug, Clone)]
 pub struct Prepared {
     pub target: Target,
-    /// The mapping the file was read with, saved as the account's when the
-    /// rows are added.
     pub mapping: CsvMapping,
     pub parsed: ParsedCsv,
-    /// How each line matches the account. `None` for a new account, whose
-    /// lines are all new.
     pub preview: Option<ImportPreview>,
     pub summary: Summary,
 }
 
-/// Checks that the file is text, so a broken file says so at once, and
-/// finds the delimiter that splits it best, for a file whose account has no
-/// saved mapping. Returns the sentence the sheet shows if it isn't text.
 pub fn detect_delimiter(bytes: &[u8]) -> Result<CsvDelimiter, String> {
     csv::preview(bytes, None, 0)
         .map(|preview| preview.delimiter)
         .map_err(|error| file_message(&error))
 }
 
-/// Reads the whole file in `into`'s currency and matches its lines against
-/// the account, without writing anything.
 pub fn prepare(
     ledger: &Ledger,
     bytes: &[u8],
@@ -104,17 +74,12 @@ pub fn prepare(
     })
 }
 
-/// What a commit did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Committed {
     pub account: AccountId,
     pub added: usize,
 }
 
-/// Adds the prepared rows: into the existing account, or into `new_account`,
-/// created in the same write. The same write saves the mapping the file was
-/// read with as the account's. `new_account` must be in the prepared
-/// currency; the ledger refuses it otherwise.
 pub fn commit(
     ledger: &Ledger,
     prepared: &Prepared,
@@ -135,18 +100,13 @@ pub fn commit(
     })
 }
 
-/// How a figure in the summary is coloured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
-    /// The rows to add: ink, medium.
     Add,
-    /// Everything else: ink-2.
     Plain,
-    /// Lines that couldn't be read, when there are any: broken.
     Broken,
 }
 
-/// One figure in the summary, such as "214 new rows to add".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Count {
     pub figure: String,
@@ -154,33 +114,25 @@ pub struct Count {
     pub tone: Tone,
 }
 
-/// One 32px row of the sheet's list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Row {
-    /// "2 lines couldn't be read and won't be added", on broken-tint.
     ProblemsHead(String),
-    /// A line that couldn't be read: its line number, its text as the file
-    /// holds it, and why.
     Problem {
         line: String,
         text: String,
         reason: String,
     },
-    /// The head of the rows to add, and the link that shows the skipped
-    /// rows, when there are any.
-    NewHead { text: String, skipped: usize },
-    /// A row to add.
+    NewHead {
+        text: String,
+        skipped: usize,
+    },
     New {
         date: String,
         payee: String,
         amount: String,
-        /// The ledger holds a transaction just like it, under another bank
-        /// id: it may be the same one, reissued (ADR-0003 rule 3).
         possible_duplicate: bool,
     },
-    /// The head of the skipped rows, once shown.
     SkippedHead(String),
-    /// A row already in the ledger, which the import skips.
     Skipped {
         date: String,
         payee: String,
@@ -188,25 +140,16 @@ pub enum Row {
     },
 }
 
-/// What the sheet shows for a prepared file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Summary {
-    /// Under the file name: "CSV · 1 Oct – 30 Nov 2026 · 252 rows in the
-    /// file".
     pub subtitle: String,
     pub counts: Vec<Count>,
-    /// The rows the list shows with the skipped rows hidden.
     pub rows: Vec<Row>,
-    /// The rows it adds below them once the user shows the skipped ones.
     pub skipped_rows: Vec<Row>,
-    /// How many rows adding would store: the new lines and the possible
-    /// duplicates, which are kept unless left out.
     pub to_add: usize,
 }
 
 impl Summary {
-    /// `matches` holds how each line of `parsed`'s statement matches, in
-    /// file order. The counts add up to the rows the file holds.
     pub fn new(
         parsed: &ParsedCsv,
         matches: &[LineMatch],
@@ -289,9 +232,6 @@ impl Summary {
             text: head,
             skipped: already,
         });
-        // Newest day first, and within a day in the order the Ledger will
-        // list them once stored. A stable sort keeps that order for files
-        // whose dates are not in order.
         let mut newest_first: Vec<usize> = parsed.statement.indices_oldest_first().rev().collect();
         newest_first.sort_by_key(|&index| std::cmp::Reverse(lines[index].posted));
         rows.extend(newest_first.iter().filter_map(|&index| {
@@ -337,19 +277,15 @@ impl Summary {
         }
     }
 
-    /// Whether adding would store nothing.
     pub fn nothing_new(&self) -> bool {
         self.to_add == 0
     }
 
-    /// The primary button's label: "Add 214 rows".
     pub fn add_label(&self) -> String {
         format!("Add {}", plural_count(self.to_add, "row", "rows"))
     }
 }
 
-/// A line's date, payee and amount as the list shows them. A line with no
-/// payee shows its memo, as the Ledger does.
 fn cells(line: &StatementLine, this_year: u16) -> (String, String, String) {
     let payee = if line.payee.trim().is_empty() {
         line.memo.clone().unwrap_or_default()
@@ -367,7 +303,6 @@ fn problem_row(row: &UnreadableRow, delimiter: CsvDelimiter) -> Row {
     let separator = match delimiter {
         CsvDelimiter::Comma => ",",
         CsvDelimiter::Semicolon => ";",
-        // A tab would show as nothing in particular.
         CsvDelimiter::Tab => "  ",
     };
     Row::Problem {
@@ -377,9 +312,6 @@ fn problem_row(row: &UnreadableRow, delimiter: CsvDelimiter) -> Row {
     }
 }
 
-/// "CSV · 1 Oct – 30 Nov 2026 · 252 rows in the file". The file's rows are
-/// every row that isn't blank or a header: those read, those that couldn't
-/// be, and those marked pending.
 fn subtitle(parsed: &ParsedCsv) -> String {
     let lines = parsed.statement.lines();
     let rows = lines.len() + parsed.unreadable_rows.len() + parsed.pending_skipped;
@@ -397,9 +329,6 @@ fn subtitle(parsed: &ParsedCsv) -> String {
     text
 }
 
-/// A span of days as the header writes it: "1 Oct \u{2013} 30 Nov 2026", with
-/// the year once when both ends share it, and one day alone when they are
-/// the same.
 pub fn date_range(first: Date, last: Date) -> String {
     let day = |date: Date| format!("{} {}", date.day(), MONTHS[usize::from(date.month() - 1)]);
     if first == last {
@@ -417,7 +346,6 @@ pub fn date_range(first: Date, last: Date) -> String {
     }
 }
 
-/// Why a row couldn't be read, in a few plain words for the end of its row.
 pub fn problem_message(problem: &RowProblem) -> String {
     match problem {
         RowProblem::MissingColumn { column, columns } => format!(
@@ -455,7 +383,6 @@ pub fn problem_message(problem: &RowProblem) -> String {
     }
 }
 
-/// `text` in curly quotes, or "An empty cell" style wording when blank.
 fn quoted(text: &str) -> String {
     if text.trim().is_empty() {
         "A blank cell".to_owned()
@@ -464,7 +391,6 @@ fn quoted(text: &str) -> String {
     }
 }
 
-/// What the sheet says when the file can't be imported at all.
 pub fn file_message(error: &CsvError) -> String {
     match error {
         CsvError::Decode(DecodeError::Utf16) => "It\u{2019}s saved as UTF-16 text, which \
@@ -487,17 +413,14 @@ pub fn file_message(error: &CsvError) -> String {
     }
 }
 
-/// What the sheet says when the ledger can't preview or commit the import.
 pub fn ledger_message(error: &LedgerError) -> String {
     format!("Stacktite couldn\u{2019}t check the file against the account: {error}.")
 }
 
-/// The sentence for a file that couldn't be opened from disk.
 pub fn read_message(error: &std::io::Error) -> String {
     format!("Stacktite couldn\u{2019}t open the file: {error}.")
 }
 
-/// A count grouped in thousands, "1,204".
 fn figure(n: usize) -> String {
     money::group(&n.to_string())
 }
@@ -506,7 +429,6 @@ fn plural(n: usize, one: &'static str, many: &'static str) -> &'static str {
     if n == 1 { one } else { many }
 }
 
-/// "1 row", "214 rows".
 fn plural_count(n: usize, one: &str, many: &str) -> String {
     format!("{} {}", figure(n), if n == 1 { one } else { many })
 }
@@ -525,7 +447,6 @@ mod tests {
         Currency::new("GBP").unwrap()
     }
 
-    /// Date, payee and signed amount in columns 0 to 2, one header row.
     fn mapping() -> CsvMapping {
         CsvMapping {
             delimiter: CsvDelimiter::Comma,
@@ -703,8 +624,6 @@ mod tests {
         assert_eq!(committed.added, 0);
         let (_, page) = ledger.list_transactions(Some(id), None, 100).unwrap();
         assert_eq!(page.transactions.len(), 3);
-        // The import of nothing is still recorded, as the ledger records
-        // every commit, but no transaction moved.
         assert_ne!(ledger.revision().unwrap(), before);
     }
 

@@ -1,11 +1,3 @@
-//! Use cases for accounts: creating one, listing them, and listing them with
-//! their balances.
-//!
-//! The `accounts` table belongs to this module. Its rows are only read and
-//! written here, and only through [`Ledger::write`] and
-//! [`Ledger::read_with_revision`]. Balances read the `transactions` table
-//! too, but only to sum it.
-
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use stacktite_core::{Account, AccountKind, Currency, Date, Money, OpeningBalance};
@@ -13,82 +5,46 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::{Error, Ledger, Result, Revision};
 
-/// The ledger's id for an account. Ids are only ever handed out by the
-/// ledger, so one always names an account that was stored.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct AccountId(pub(crate) i64);
 
-/// Prints the bare number, so error messages read "account 42", not
-/// "AccountId(42)".
 impl std::fmt::Display for AccountId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)
     }
 }
 
-/// An account as the ledger stores it: its id and its details.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredAccount {
     pub id: AccountId,
     pub account: Account,
 }
 
-/// A stored account with its balance, from [`Ledger::list_account_balances`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountBalance {
     pub id: AccountId,
     pub account: Account,
-    /// The opening balance plus every transaction posted after its day, or,
-    /// when the account has no opening balance, the sum of all its
-    /// transactions (see [`OpeningBalance`]). Always in the account's own
-    /// currency. Whether the account has a starting point is
-    /// `account.opening_balance().is_some()`, so a view can say when the
-    /// figure is only a running total.
     pub balance: Money,
 }
 
-/// The balances of every account in one currency, added up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CurrencyTotal {
-    /// How many accounts are in this currency.
     pub accounts: usize,
-    /// Their balances added together, in this currency.
     pub total: Money,
 }
 
-/// Every account with its balance, and the balances totalled per currency.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AccountBalances {
-    /// In the order of [`Ledger::list_accounts`].
     pub accounts: Vec<AccountBalance>,
-    /// One total for each currency that has an account, ordered by currency
-    /// code. Amounts in different currencies are never added together, so
-    /// there is no grand total.
     pub totals: Vec<CurrencyTotal>,
 }
 
 impl Ledger {
-    /// Stores a new account and returns its id.
-    ///
-    /// Account names are unique, ignoring case, accents written in composed or
-    /// decomposed form, compatibility forms such as ligatures, and the kind
-    /// and amount of whitespace between words. This fails with
-    /// [`Error::DuplicateAccountName`] if a stored account's name is the same
-    /// as this one in that sense; `name_key` says exactly what counts.
     pub fn create_account(&self, account: &Account) -> Result<AccountId> {
         let row = NewAccount::new(account);
         self.write(|tx| row.insert(tx))
     }
 
-    /// Every account, with the [`Revision`] they were read at. A view polls
-    /// [`Ledger::revision`] and reloads when it no longer matches.
-    ///
-    /// Accounts are ordered by their name key (the text that must be unique
-    /// among names; see `name_key`), compared byte by byte as UTF-8. This is
-    /// not alphabetical order for every language: names in unaccented
-    /// English letters sort alphabetically ignoring case, but a letter
-    /// outside ASCII sorts after every ASCII letter in the same place, so
-    /// `Épargne` comes after `Zebra`.
     pub fn list_accounts(&self) -> Result<(Revision, Vec<StoredAccount>)> {
         self.read_with_revision(|conn: &Connection| {
             let mut statement = conn.prepare(
@@ -101,20 +57,6 @@ impl Ledger {
         })
     }
 
-    /// Every account with its balance, in the order of
-    /// [`list_accounts`](Self::list_accounts), plus one total per currency,
-    /// with the [`Revision`] they were read at.
-    ///
-    /// SQL sums each account's transactions, using the index on
-    /// `(account_id, posted)`, so no transaction is loaded. An account's
-    /// balance is its opening balance plus the transactions posted after the
-    /// opening day; transactions on or before that day are already in the
-    /// opening balance. Without an opening balance it is the sum of all its
-    /// transactions.
-    ///
-    /// Fails with [`Error::BalanceOverflow`] if a balance or a currency's
-    /// total doesn't fit in an `i64` of minor units. SQLite reports a sum of
-    /// transactions that overflows on its own as [`Error::Sqlite`].
     pub fn list_account_balances(&self) -> Result<(Revision, AccountBalances)> {
         self.read_with_revision(|conn: &Connection| {
             let mut statement = conn.prepare(
@@ -142,8 +84,6 @@ impl Ledger {
     }
 }
 
-/// `stored` with its balance: its opening balance, if any, plus `sum`, the
-/// minor units of the transactions that count towards it.
 fn with_balance(stored: StoredAccount, sum: i64) -> Result<AccountBalance> {
     let currency = stored.account.currency();
     let opening = stored
@@ -160,8 +100,6 @@ fn with_balance(stored: StoredAccount, sum: i64) -> Result<AccountBalance> {
     })
 }
 
-/// The balances of `accounts` added up per currency, ordered by currency
-/// code. Each total only ever adds amounts in its own currency.
 fn totals(accounts: &[AccountBalance]) -> Result<Vec<CurrencyTotal>> {
     let mut totals: Vec<CurrencyTotal> = Vec::new();
     for account in accounts {
@@ -187,10 +125,6 @@ fn totals(accounts: &[AccountBalance]) -> Result<Vec<CurrencyTotal>> {
     Ok(totals)
 }
 
-/// An account ready to be stored: everything [`Ledger::create_account`]
-/// works out before its write starts, so the write itself only checks the
-/// name and inserts. Shared with importing into a new account, so both store
-/// an account by the same rules.
 pub(crate) struct NewAccount<'a> {
     account: &'a Account,
     key: String,
@@ -209,8 +143,6 @@ impl<'a> NewAccount<'a> {
         }
     }
 
-    /// Stores the account inside `tx` and returns its id, or fails with
-    /// [`Error::DuplicateAccountName`] as [`Ledger::create_account`] does.
     pub(crate) fn insert(&self, tx: &Transaction<'_>) -> Result<AccountId> {
         let account = self.account;
         if let Some(existing) = name_taken(tx, &self.key)? {
@@ -236,47 +168,6 @@ impl<'a> NewAccount<'a> {
     }
 }
 
-/// The text that must be unique among account names, and among category
-/// names. Two names are the same name when their keys are equal. Stored in
-/// each table's `name_key`.
-///
-/// The key is built in four steps:
-///
-/// 1. NFKC normalisation. This makes a composed accent (`é`, U+00E9) and a
-///    decomposed one (`e` then U+0301) the same, and also folds
-///    compatibility forms: the ligature `ﬁ` becomes `fi`, full-width `Ａ`
-///    becomes `A`, and a no-break space becomes a space. NFKC rather than
-///    NFC because the key only has to decide whether two names would be
-///    mistaken for each other, and these would be. The stored name keeps
-///    what the user typed.
-/// 2. Lowercasing, uppercasing, then lowercasing again, with Unicode's
-///    default case mappings. Lowercasing alone leaves `ß` and `SS` apart;
-///    the round trip through uppercase turns `ß` into `ss`, and makes final
-///    and medial sigma (`ς`, `σ`) and dotless `ı` and `i` the same. The
-///    first lowercasing is for capital sharp s (`ẞ`), which uppercases to
-///    itself.
-/// 3. NFKC again, because a case mapping can leave text unnormalised.
-/// 4. Each run of whitespace is collapsed to one space. `Account` and
-///    `CategoryName` have already trimmed the ends.
-///
-/// `Account::new` and `CategoryName::new` refuse control and invisible
-/// characters, so the key never has to drop them.
-///
-/// Still told apart:
-///
-/// - Turkish dotted capital `İ` and plain `I`: `İ` lowercases to `i` plus a
-///   combining dot, so `İzmir` and `Izmir` differ. Being right for Turkish
-///   and for every other language at once needs to know the language, which
-///   the ledger doesn't.
-/// - Names that differ by a zero-width joiner or non-joiner, a variation
-///   selector or a bidirectional mark, which `Account` allows.
-/// - Letters that only look alike, such as Latin `a` and Cyrillic `а`.
-/// - Accented and unaccented letters: `Café` and `Cafe` are two names.
-///
-/// The key depends on the Unicode tables of the Rust toolchain and of the
-/// `unicode-normalization` crate, so it lives only here: every process
-/// built from one commit agrees on it. Rows stored by an earlier build keep
-/// the key that build gave them; no migration re-keys them.
 pub(crate) fn name_key(name: &str) -> String {
     name.nfkc()
         .collect::<String>()
@@ -290,7 +181,6 @@ pub(crate) fn name_key(name: &str) -> String {
         .join(" ")
 }
 
-/// The stored name of the account whose key is `key`, if there is one.
 fn name_taken(tx: &Transaction<'_>, key: &str) -> Result<Option<String>> {
     Ok(tx
         .query_row(
@@ -301,9 +191,6 @@ fn name_taken(tx: &Transaction<'_>, key: &str) -> Result<Option<String>> {
         .optional()?)
 }
 
-/// Decodes one row of the `list_accounts` query. A stored value that no
-/// longer makes a valid account is reported as a conversion error on its
-/// column rather than skipped.
 fn stored_account(row: &Row<'_>) -> rusqlite::Result<StoredAccount> {
     let invalid = |column: usize, error: Box<dyn std::error::Error + Send + Sync>| {
         rusqlite::Error::FromSqlConversionFailure(column, Type::Text, error)
@@ -558,8 +445,6 @@ mod tests {
         assert!(matches!(err, Error::DuplicateAccountName { .. }), "{err:?}");
     }
 
-    /// Asserts that `second` is refused as a duplicate of `first`, in
-    /// either order.
     fn assert_same_name(first: &str, second: &str) {
         for (stored, new) in [(first, second), (second, first)] {
             let ledger = Ledger::open_in_memory().unwrap();
@@ -581,7 +466,6 @@ mod tests {
         }
     }
 
-    /// Asserts that `first` and `second` can both be stored.
     fn assert_different_names(first: &str, second: &str) {
         let ledger = Ledger::open_in_memory().unwrap();
         for name in [first, second] {
@@ -622,7 +506,6 @@ mod tests {
         assert_same_name("My Account", "My   Account");
         assert_same_name("My Account", "My \u{3000} Account");
         assert_same_name("My Account", "My\u{2003}Account");
-        // Whitespace still separates words.
         assert_different_names("My Account", "MyAccount");
     }
 
@@ -635,13 +518,11 @@ mod tests {
     #[test]
     fn turkish_names_match_when_cased_the_same_way() {
         assert_same_name("\u{130}\u{15f} Bankas\u{131}", "\u{130}\u{15e} BANKASI");
-        // Dotless and dotted small i are the same name...
         assert_same_name("Bankas\u{131}", "Bankasi");
     }
 
     #[test]
     fn dotted_capital_i_is_still_told_apart_from_plain_i() {
-        // A known limit: see `name_key`.
         assert_different_names("\u{130}zmir", "Izmir");
     }
 
@@ -788,8 +669,6 @@ mod tests {
         assert!(listed(&ledger).is_empty());
     }
 
-    /// A transaction of `minor` units of `code` on `posted`, with a
-    /// fingerprint made unique by `n`.
     fn transaction(posted: &str, minor: i64, code: &str, n: usize) -> stacktite_core::Transaction {
         stacktite_core::Transaction {
             posted: Date::from_iso(posted).unwrap(),
@@ -801,7 +680,6 @@ mod tests {
         }
     }
 
-    /// Stores `account` with `transactions`, given as (posted, minor units).
     fn account_with(ledger: &Ledger, account: &Account, transactions: &[(&str, i64)]) -> AccountId {
         let id = ledger.create_account(account).unwrap();
         let code = account.currency().code().to_owned();
@@ -842,8 +720,8 @@ mod tests {
             &ledger,
             &with_opening("Everyday", "GBP", 100_000, "2026-11-30"),
             &[
-                ("2026-11-29", -5_000), // before the opening day: already counted
-                ("2026-11-30", -2_500), // on the opening day: already counted
+                ("2026-11-29", -5_000),
+                ("2026-11-30", -2_500),
                 ("2026-12-01", -1_250),
                 ("2026-12-02", 300),
             ],

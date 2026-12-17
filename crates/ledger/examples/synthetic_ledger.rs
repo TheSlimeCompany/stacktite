@@ -1,19 +1,3 @@
-//! Fills a new database with synthetic accounts and transactions, for
-//! checking by hand how the app copes with a large ledger, such as scrolling
-//! the Ledger place through 50,000 rows.
-//!
-//! ```sh
-//! dir="$(mktemp -d)"
-//! cargo run -p stacktite-ledger --example synthetic_ledger -- "$dir/stacktite/stacktite.db" 50000
-//! XDG_DATA_HOME="$dir" cargo run
-//! ```
-//!
-//! It refuses a path that already exists, so it can never write to a real
-//! ledger. Every account, payee and amount is made up, and the same count
-//! always gives the same data. The accounts are in GBP, EUR, JPY and KWD, so
-//! currencies with two, none and three decimal places all appear, and the
-//! dates run back about three years from 15 December 2026.
-
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -23,7 +7,6 @@ use stacktite_core::{
 };
 use stacktite_ledger::Ledger;
 
-/// Made-up payees, in the bank's capitals.
 const PAYEES: [&str; 16] = [
     "GREENWAY SUPERMARKET 112",
     "LANTERN COFFEE",
@@ -43,7 +26,6 @@ const PAYEES: [&str; 16] = [
     "A VERY LONG PAYEE NAME THAT RUNS ON PAST THE DESCRIPTION COLUMN TO TEST TRUNCATION",
 ];
 
-/// Days counted back from the newest date. 1,092 is three years of 364 days.
 const SPAN_DAYS: u32 = 1_092;
 
 fn main() -> ExitCode {
@@ -112,7 +94,6 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
-/// `lines` made-up transactions in `currency`, spread over [`SPAN_DAYS`].
 fn statement(
     random: &mut Random,
     currency: Currency,
@@ -126,8 +107,6 @@ fn statement(
     for line in 0..lines {
         let posted = civil_from_days(newest - i64::from(random.below(SPAN_DAYS)))?;
         let payee = PAYEES[random.below(16) as usize];
-        // Money in about one time in ten, from 1 to 3,000 units; money out
-        // from 0.01 to 150 units.
         let minor = if random.below(10) == 0 {
             i64::from(random.below(3_000) + 1) * scale
         } else {
@@ -147,14 +126,10 @@ fn statement(
     Statement::new(StatementAccount::default(), statement_lines, prints).map_err(|e| e.to_string())
 }
 
-/// A small deterministic generator, so the same count gives the same ledger.
 struct Random(u64);
 
 impl Random {
-    /// A number from 0 up to, but not including, `bound`.
     fn below(&mut self, bound: u32) -> u32 {
-        // Knuth's MMIX linear congruential generator; the high bits are the
-        // good ones.
         self.0 = self
             .0
             .wrapping_mul(6_364_136_223_846_793_005)
@@ -163,8 +138,6 @@ impl Random {
     }
 }
 
-/// Days from 1 January 1970 to the given date (Howard Hinnant's
-/// `days_from_civil`).
 fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = year.div_euclid(400);
@@ -175,7 +148,6 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
-/// The date `days` after 1 January 1970 (Howard Hinnant's `civil_from_days`).
 fn civil_from_days(days: i64) -> Result<Date, String> {
     let days = days + 719_468;
     let era = days.div_euclid(146_097);

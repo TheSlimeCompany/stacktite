@@ -1,37 +1,7 @@
-//! Dedupe fingerprints for statement lines, as ADR-0003 defines them.
-//!
-//! A fingerprint is readable canonical text built from what a line says, not
-//! from where it came from: `{posted}|{amount}|{payee}|{occurrence}`, such as
-//! `2026-12-12|-4.50|costa coffee|0`. The same transaction therefore gets the
-//! same fingerprint whether it came from a CSV or an OFX file, and lines that
-//! a later, overlapping file repeats match the lines already imported.
-//!
-//! Fingerprints are stored in users' databases. Changing anything here
-//! changes which lines count as already imported, so any change needs a new
-//! ADR and a test showing that fingerprints from earlier builds still match
-//! (see `produces_the_recorded_fingerprint_text`).
-
 use std::collections::HashMap;
 
 use stacktite_core::{Fingerprint, StatementLine};
 
-/// The fingerprint of each line, in the same order as `lines`, which must be
-/// every line of one statement in file order.
-///
-/// Lines with the same posted date, canonical amount and tidied payee are
-/// told apart by an occurrence index: the first is `|0`, the next `|1`, and
-/// so on, so two identical coffees on one day are both imported. The index
-/// counts only identical lines, so it doesn't depend on the order of other
-/// lines. It does depend on the order of the identical lines themselves: a
-/// later file that lists them in the same order gives them the same
-/// indices, but a newest-first file swaps them. The ledger relies on the
-/// bank's transaction id, where the file has one, to keep such lines apart
-/// (ADR-0003).
-///
-/// Neither the memo nor the bank's transaction id is part of the
-/// fingerprint; the ledger matches on the id separately. The currency isn't
-/// either: fingerprints are compared only within one account, which has one
-/// currency.
 pub fn fingerprints(lines: &[StatementLine]) -> Vec<Fingerprint> {
     let mut seen: HashMap<String, usize> = HashMap::with_capacity(lines.len());
     lines
@@ -46,8 +16,6 @@ pub fn fingerprints(lines: &[StatementLine]) -> Vec<Fingerprint> {
         .collect()
 }
 
-/// `{posted}|{amount}|{payee}`: everything in the fingerprint except the
-/// occurrence index.
 fn content_key(line: &StatementLine) -> String {
     format!(
         "{}|{}|{}",
@@ -57,13 +25,6 @@ fn content_key(line: &StatementLine) -> String {
     )
 }
 
-/// Removes invisible characters (see [`is_invisible`]), trims the payee,
-/// collapses each run of Unicode whitespace (including tabs, line breaks and
-/// no-break spaces) to one space, and lowercases it with Unicode's default
-/// lowercase mapping.
-///
-/// Invisible characters go first, so one between a word and a space
-/// doesn't leave a doubled space behind.
 fn tidy_payee(payee: &str) -> String {
     payee
         .chars()
@@ -75,20 +36,10 @@ fn tidy_payee(payee: &str) -> String {
         .to_lowercase()
 }
 
-/// Whether `c` is on ADR-0003's fixed list of characters removed from the
-/// payee: control characters that are not whitespace, the byte-order mark
-/// (U+FEFF), the zero-width space (U+200B) and the soft hyphen (U+00AD).
-///
-/// The list is fixed, not a Unicode category, so it cannot change between
-/// Unicode versions. Whitespace control characters such as tab and line feed
-/// are left alone, because they separate words: `Costa\tCoffee` must stay two
-/// words.
 fn is_invisible(c: char) -> bool {
     (c.is_control() && !c.is_whitespace()) || matches!(c, '\u{feff}' | '\u{200b}' | '\u{ad}')
 }
 
-/// Escapes `\` as `\\` and `|` as `\|`, so a `|` in the fingerprint text is
-/// always a separator and payee text can never be mistaken for another field.
 fn escape(text: &str) -> String {
     let mut escaped = String::with_capacity(text.len());
     for c in text.chars() {
@@ -131,9 +82,6 @@ mod tests {
         texts(&[line]).remove(0)
     }
 
-    /// These strings are stored in users' databases. Never change an
-    /// expected value here: a failure means old imports would no longer
-    /// match, which ADR-0003 forbids.
     #[test]
     fn produces_the_recorded_fingerprint_text() {
         let cases = [
@@ -230,9 +178,6 @@ mod tests {
 
     #[test]
     fn does_not_depend_on_the_order_of_the_file() {
-        // Many CSV exports list the newest line first; OFX lists the oldest first.
-        // This compares sets: identical lines swap indices when the order
-        // flips, which only the bank's transaction id can sort out (ADR-0003).
         let oldest_first = vec![
             gbp("2026-12-02", "-4.50", "Costa Coffee"),
             gbp("2026-12-02", "-20.00", "Tesco"),
@@ -358,13 +303,11 @@ mod tests {
 
     #[test]
     fn a_pipe_or_backslash_in_the_payee_cannot_pass_as_a_separator() {
-        // Unescaped, both would read "…|a|b|0" and look like two fields.
         let pipe = one(gbp("2026-12-12", "-1.00", "a|b"));
         let escaped_pipe = one(gbp("2026-12-12", "-1.00", r"a\|b"));
         assert_eq!(pipe, r"2026-12-12|-1.00|a\|b|0");
         assert_eq!(escaped_pipe, r"2026-12-12|-1.00|a\\\|b|0");
         assert_ne!(pipe, escaped_pipe);
-        // Exactly three separators: the ones not preceded by an escape.
         let separators = |text: &str| {
             let mut count = 0;
             let mut chars = text.chars();

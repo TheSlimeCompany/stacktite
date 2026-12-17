@@ -1,10 +1,3 @@
-//! A window of text inputs in each state the Paper Inputs board shows, for
-//! checking the input by hand: typing, selection, the clipboard and IME.
-//!
-//! Run it with `cargo run -p stacktite-ui --example text_input`. Click the
-//! background to blur the inputs. The line under them shows the focused
-//! input's text and the last event it sent.
-
 use gpui::{
     App, Bounds, Context, Entity, FocusHandle, Focusable, SharedString, Window, WindowBounds,
     WindowOptions, div, prelude::*, px, size,
@@ -64,7 +57,6 @@ impl Demo {
     }
 }
 
-/// A field with a label above it in muted 12, as on the Paper Inputs board.
 fn labelled(label: &'static str, input: &Entity<TextInput>) -> impl IntoElement {
     div()
         .flex()

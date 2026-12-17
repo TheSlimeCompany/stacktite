@@ -1,51 +1,3 @@
-//! The import sheet, drawn to the "Import sheet" board in Paper: it reads a
-//! bank's CSV file, asks which column holds what, shows what importing it
-//! into an account would change, and adds nothing until the user says so.
-//!
-//! The sheet rises over the window on a scrim, 860px wide with 40px of
-//! window above it. Its header names the file and what was read from it.
-//! It has two steps, each with the account the rows go into at the top.
-//!
-//! **Columns** ("Body · CSV columns" on the board) comes first, because a
-//! CSV file can't be read until Stacktite knows which column is which. It
-//! shows the file's formats (separator, rows to skip, date order, decimal
-//! mark and how money out is written), then one row per column of the file
-//! with its title, its first values and a menu of what it holds, then the
-//! first rows as those choices read them, re-read on every change, with
-//! the rows that can't be read marked. It opens on the columns saved for
-//! the account, if it has any, and choosing another account loads that
-//! one's. "Preview rows" goes on once the date, payee and an amount are
-//! chosen. The rules are in [`columns`].
-//!
-//! **Preview** says which account the rows go into and counts them: new,
-//! already here, and lines that couldn't be read, which always add up to
-//! the file's rows. The list shows the lines that couldn't be read first,
-//! each with a plain reason, then the new rows, newest first; the skipped
-//! rows show on request. The footer's one primary adds the rows, or, with
-//! nothing new, the sheet says so and offers only Close. "Columns" goes back
-//! with every choice kept.
-//!
-//! A CSV file doesn't say which account it is from, so the sheet never
-//! guesses: it starts on the account the last import went into, if there
-//! was one, and the user can change it. "New account" in the same menu
-//! asks for a name, kind and currency. That account is created in the same
-//! write as the import, and the columns are saved for the account in that
-//! write too, so cancelling at any step writes nothing.
-//!
-//! The board's parts that need what CSV files and this release don't have
-//! are left out: recognising the bank, checking a closing balance, and the
-//! category a rule would give each row. A possible duplicate is marked and
-//! added with the new rows; leaving one out isn't offered yet.
-//!
-//! The file is read, parsed and previewed on the background executor, by
-//! the rules in [`columns`] and [`model`].
-//!
-//! While the sheet is open it observes the app's [`LedgerWatch`] and keeps a
-//! [`Freshness`]: if another process writes, it reads the accounts, their
-//! saved columns and the preview again. It adds the rows through the watch,
-//! so every view reloads at once, then tells its owner through
-//! [`ImportSheetEvent`], and the owner closes it.
-
 pub mod columns;
 pub mod model;
 
@@ -77,27 +29,17 @@ use crate::{FocusNext, FocusPrevious};
 use columns::{Draft, Origin, Role, SampleLine};
 use model::{Committed, Prepared, Row, Target, Tone};
 
-/// The key context the sheet's own keys live in.
 pub const KEY_CONTEXT: &str = "ImportSheet";
 
-/// Space between the window's top edge and the sheet, from the board.
 const ABOVE_SHEET: Pixels = px(40.);
-/// Width of the line number in a row that couldn't be read, and of the
-/// date in a new row: the board's date column.
 const LEAD_COLUMN: Pixels = theme::CONTAINER_COLUMN_DATE;
-/// Size of the close icon, from the board.
 const CLOSE_ICON: Pixels = px(16.);
-/// Size of the icon on the head of the lines that couldn't be read.
 const HEAD_ICON: Pixels = px(12.);
 
-/// The columns step's sizes, from the "Body · CSV columns" board.
 const COLUMN_ROW: Pixels = px(40.);
-/// The lane holding a column's number and title.
 const COLUMN_NAME: Pixels = px(140.);
 const COLUMN_NUMBER: Pixels = px(16.);
-/// The menu of what a column holds.
 const ROLE_MENU: Pixels = px(168.);
-/// Where the lines under the columns start: under the first values.
 const UNDER_VALUES: Pixels = px(188.);
 const HINT_ROW: Pixels = px(36.);
 const PENDING_FIELD: Pixels = px(104.);
@@ -106,22 +48,10 @@ const DELIMITER_MENU: Pixels = px(112.);
 const DATE_ORDER_MENU: Pixels = px(156.);
 const DECIMAL_MENU: Pixels = px(140.);
 const MONEY_OUT_MENU: Pixels = px(148.);
-/// The date in a sample row, which always shows its year.
 const SAMPLE_DATE: Pixels = px(88.);
 
-actions!(
-    import_sheet,
-    [
-        /// Closes the sheet without importing anything.
-        Cancel,
-        /// Takes the sheet's next step: Preview rows on the columns step,
-        /// Add on the preview.
-        Proceed,
-    ]
-);
+actions!(import_sheet, [Cancel, Proceed,]);
 
-/// Registers the sheet's keys: esc closes it, ⌘↵ (Ctrl-↵ off macOS) takes
-/// the next step. Call it once at start-up.
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys(key_bindings());
 }
@@ -139,15 +69,12 @@ fn key_bindings() -> Vec<KeyBinding> {
     ]
 }
 
-/// The next-step key as the primary button shows it.
 const PROCEED_KEY: &str = if cfg!(target_os = "macos") {
     "\u{2318}\u{21b5}"
 } else {
     "Ctrl \u{21b5}"
 };
 
-/// Asks for a CSV file with the system's file picker. Resolves to `None` if
-/// the user cancels, and to the sentence to show if the picker can't open.
 pub fn choose_file(cx: &mut App) -> Task<Result<Option<PathBuf>, String>> {
     let chosen = cx.prompt_for_paths(PathPromptOptions {
         files: true,
@@ -157,7 +84,6 @@ pub fn choose_file(cx: &mut App) -> Task<Result<Option<PathBuf>, String>> {
     });
     cx.spawn(async move |_cx| match chosen.await {
         Ok(Ok(Some(mut paths))) => Ok(paths.pop()),
-        // A picker dropped without an answer is a cancel.
         Ok(Ok(None)) | Err(_) => Ok(None),
         Ok(Err(error)) => Err(format!(
             "Stacktite couldn\u{2019}t open the file picker: {error}."
@@ -165,41 +91,31 @@ pub fn choose_file(cx: &mut App) -> Task<Result<Option<PathBuf>, String>> {
     })
 }
 
-/// What the sheet tells its owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportSheetEvent {
-    /// The rows were added. [`Closed`](Self::Closed) follows.
     Imported(Committed),
-    /// The sheet is done, whether or not it imported anything. The owner
-    /// drops it.
     Closed,
 }
 
-/// Where reading the file stands.
 enum File {
     Reading,
     Read(Arc<[u8]>),
-    /// The file can't be imported at all. The sentence says why.
     Broken(SharedString),
 }
 
-/// Which of the sheet's two steps shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
     Columns,
     Preview,
 }
 
-/// Which account the user has chosen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Choice {
     None,
-    /// The account at this index of the loaded accounts.
     Existing(usize),
     New,
 }
 
-/// The fields for a new account, shown while "New account" is chosen.
 struct NewAccount {
     name: Entity<TextInput>,
     kind: AccountKind,
@@ -207,69 +123,45 @@ struct NewAccount {
     errors: form::Errors,
 }
 
-/// The columns step: the user's choices and what was read with them.
 struct ColumnsStep {
     draft: Draft,
-    /// Where the draft came from: see [`columns::draft_for_account`].
     origin: Origin,
-    /// The delimiter that splits the file best, once it is read.
     detected: CsvDelimiter,
     read: Option<columns::Read>,
-    /// Why the file couldn't be read with the draft.
     failure: Option<SharedString>,
-    /// Counts reads started, so only the latest one's result lands.
     readings: u64,
     skip: Entity<TextInput>,
-    /// True while "Rows to skip" holds something other than a number.
     skip_invalid: bool,
     pending: Entity<TextInput>,
     delimiter: Entity<Select>,
     date_order: Entity<Select>,
     decimal: Entity<Select>,
     money_out: Entity<Select>,
-    /// One menu per column, by column. Kept when the file turns out
-    /// narrower, so a menu's focus survives a change of separator.
     roles: Vec<Entity<Select>>,
     preview_focus: FocusHandle,
 }
 
-/// The import sheet. Create it with `cx.new`, subscribe to its
-/// [`ImportSheetEvent`]s, and draw it over the window.
 pub struct ImportSheet {
     watch: Entity<LedgerWatch>,
     step: Step,
     columns: ColumnsStep,
-    /// The mapping the columns step made, once the user went on with it.
     mapping: Option<Arc<CsvMapping>>,
     file_name: SharedString,
     file: File,
-    /// The accounts, once read.
     accounts: Option<Vec<StoredAccount>>,
-    /// Each account's saved columns, read with the accounts.
     saved: HashMap<AccountId, CsvMapping>,
-    /// Why the accounts couldn't be read.
     accounts_failure: Option<SharedString>,
-    /// Whether the first read of the accounts has picked the starting
-    /// choice yet.
     chose_at_start: bool,
     choice: Choice,
-    /// True when the choice was the account last imported into, picked for
-    /// the user.
     choice_from_last_import: bool,
     new_account: NewAccount,
     prepared: Option<Box<Prepared>>,
-    /// True while a preview is being worked out.
     preparing: bool,
-    /// Why the preview couldn't be worked out.
     prepare_failure: Option<SharedString>,
-    /// Counts previews started, so only the latest one's result lands.
     preparations: u64,
     show_skipped: bool,
-    /// True while the rows are being added.
     committing: bool,
-    /// Why adding failed, when it isn't about one field.
     commit_failure: Option<SharedString>,
-    /// When to read the accounts again, which previews again.
     freshness: Freshness,
     this_year: u16,
     select: Entity<Select>,
@@ -292,9 +184,6 @@ impl Focusable for ImportSheet {
 }
 
 impl ImportSheet {
-    /// A sheet importing the file at `path`, opening on its columns. It
-    /// reads the file and the accounts on the background executor straight
-    /// away, and takes focus.
     pub fn new(
         path: PathBuf,
         watch: Entity<LedgerWatch>,
@@ -494,8 +383,6 @@ impl ImportSheet {
         sheet
     }
 
-    /// Reads the file's bytes, checks they are text and finds the
-    /// delimiter that splits them best, on the background executor.
     fn read_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, cx| {
             let read = cx
@@ -528,10 +415,6 @@ impl ImportSheet {
         .detach();
     }
 
-    /// Reads the accounts, the account last imported into and each
-    /// account's saved columns, on the background executor. The first read
-    /// picks the starting choice. Call it only when [`Freshness`] says to,
-    /// so one read runs at a time.
     fn read_accounts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ledger = self.watch.read(cx).ledger().clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -550,7 +433,6 @@ impl ImportSheet {
                 })
                 .await;
             this.update_in(cx, |sheet, window, cx| {
-                // A failed read is tried again once the data moves on.
                 let read_at = match &result {
                     Ok((revision, ..)) => Some(*revision),
                     Err(_) => before,
@@ -588,7 +470,6 @@ impl ImportSheet {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Keep the chosen account chosen when the list moves around it.
         let chosen_id = match self.choice {
             Choice::Existing(index) => self
                 .accounts
@@ -605,14 +486,10 @@ impl ImportSheet {
                 self.choice = Choice::Existing(index);
                 self.choice_from_last_import = true;
             } else if accounts.is_empty() {
-                // A first import: the account has to be made here, starting
-                // with its name.
                 self.choice = Choice::New;
                 let focus = self.new_account.name.focus_handle(cx);
                 window.focus(&focus, cx);
             }
-            // Before the file is read in it, so a first import reads the
-            // amounts in this currency.
             let currency = form::newest_currency(&accounts);
             self.new_account.currency.update(cx, |input, cx| {
                 input.set_text(currency.code(), window, cx);
@@ -639,14 +516,12 @@ impl ImportSheet {
         self.accounts = Some(accounts);
         self.select
             .update(cx, |select, cx| select.set_options(options, chosen, cx));
-        // The step opens on the columns saved for the account it starts on.
         let loaded = first && self.load_saved_columns(window, cx);
         self.refresh(loaded, window, cx);
         self.settle_focus(window, cx);
         cx.notify();
     }
 
-    /// The chosen account's id, if it is one already in the ledger.
     fn chosen_account(&self) -> Option<&StoredAccount> {
         match self.choice {
             Choice::Existing(index) => self.accounts.as_ref()?.get(index),
@@ -654,9 +529,6 @@ impl ImportSheet {
         }
     }
 
-    /// Changes the draft for the chosen account by the rules of
-    /// [`columns::draft_for_account`]: its saved columns if it has any.
-    /// Returns whether the draft changed.
     fn load_saved_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let saved = self
             .chosen_account()
@@ -672,8 +544,6 @@ impl ImportSheet {
         true
     }
 
-    /// Sets every control of the columns step to what the draft holds,
-    /// after the draft changed under them.
     fn show_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let step = &self.columns;
         let draft = &step.draft;
@@ -708,8 +578,6 @@ impl ImportSheet {
             let role = draft.role(column);
             select.update(cx, |select, cx| select.set_chosen(Some(role.index()), cx));
         }
-        // Each input's text is set only when it differs, so the caret stays
-        // put in a field the user is typing in.
         let texts = [
             (step.skip.clone(), draft.header_rows.to_string()),
             (step.pending.clone(), draft.pending_value.clone()),
@@ -725,8 +593,6 @@ impl ImportSheet {
         self.columns.skip_invalid = false;
     }
 
-    /// Changes the draft through `change` as the user asked, and reads the
-    /// file with it again.
     fn change_draft(
         &mut self,
         change: impl FnOnce(&mut Draft),
@@ -741,7 +607,6 @@ impl ImportSheet {
     fn set_role(&mut self, column: usize, role: Role, window: &mut Window, cx: &mut Context<Self>) {
         self.columns.draft.set_role(column, role);
         self.columns.origin = Origin::Edited;
-        // Another column may have gone back to Ignore.
         for (column, select) in self.columns.roles.iter().enumerate() {
             let role = self.columns.draft.role(column);
             select.update(cx, |select, cx| select.set_chosen(Some(role.index()), cx));
@@ -749,7 +614,6 @@ impl ImportSheet {
         self.read_columns(window, cx);
     }
 
-    /// Makes sure there is a menu for each of `count` columns.
     fn ensure_role_menus(&mut self, count: usize, window: &mut Window, cx: &mut Context<Self>) {
         while self.columns.roles.len() < count {
             let column = self.columns.roles.len();
@@ -785,8 +649,6 @@ impl ImportSheet {
         }
     }
 
-    /// What the step reads the sample's amounts in: the chosen account's
-    /// currency, or, before there is one, the newest account's.
     fn sample_currency(&self, cx: &App) -> Currency {
         self.target(cx).map_or_else(
             || form::newest_currency(self.accounts.as_deref().unwrap_or_default()),
@@ -794,8 +656,6 @@ impl ImportSheet {
         )
     }
 
-    /// Reads the file's columns and first rows with the draft, on the
-    /// background executor. What was shown stays until the new read lands.
     fn read_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let File::Read(bytes) = &self.file else {
             return;
@@ -833,9 +693,6 @@ impl ImportSheet {
         cx.notify();
     }
 
-    /// Reads again what the current step shows, after the account or the
-    /// file changed. With `fresh`, a preview for another account goes at
-    /// once.
     fn refresh(&mut self, fresh: bool, window: &mut Window, cx: &mut Context<Self>) {
         match self.step {
             Step::Columns => self.read_columns(window, cx),
@@ -843,8 +700,6 @@ impl ImportSheet {
         }
     }
 
-    /// What the chosen account means for reading the file, or `None` when
-    /// there is nothing to preview yet.
     fn target(&self, cx: &App) -> Option<Target> {
         match self.choice {
             Choice::None => None,
@@ -860,10 +715,6 @@ impl ImportSheet {
         }
     }
 
-    /// Reads the file for the chosen account with the mapping the columns
-    /// step made and previews the import, on the background executor. With
-    /// `fresh`, what was shown for another account goes at once rather
-    /// than when the new preview lands.
     fn prepare(&mut self, fresh: bool, window: &mut Window, cx: &mut Context<Self>) {
         let (File::Read(bytes), Some(mapping)) = (&self.file, &self.mapping) else {
             return;
@@ -904,7 +755,6 @@ impl ImportSheet {
                         sheet.prepare_failure = Some(message.into());
                     }
                 }
-                // Add may have gone, with nothing new to add.
                 sheet.settle_focus(window, cx);
                 cx.notify();
             })
@@ -934,8 +784,6 @@ impl ImportSheet {
             let focus = self.new_account.name.focus_handle(cx);
             window.focus(&focus, cx);
         }
-        // On the columns step another account brings its own columns, if
-        // it has any. Once they are confirmed they stay.
         if self.step == Step::Columns {
             self.load_saved_columns(window, cx);
         }
@@ -976,7 +824,6 @@ impl ImportSheet {
             return;
         }
         if *input == self.new_account.currency && self.choice == Choice::New {
-            // A different currency reads the amounts differently.
             match self.step {
                 Step::Columns => self.read_columns(window, cx),
                 Step::Preview => {
@@ -1001,8 +848,6 @@ impl ImportSheet {
         })
     }
 
-    /// While a field of the new account shows an error, checks it again as
-    /// the user types, as the Accounts form does.
     fn recheck(&mut self, cx: &mut Context<Self>) {
         if self.new_account.errors.is_empty() {
             return;
@@ -1032,7 +877,6 @@ impl ImportSheet {
         cx.notify();
     }
 
-    /// Why the columns step can't go on yet, or `None` when it can.
     fn columns_missing(&self) -> Option<&'static str> {
         if self.columns.skip_invalid {
             return Some("Give the rows to skip as a whole number, such as 1.");
@@ -1044,12 +888,10 @@ impl ImportSheet {
             .map(columns::Missing::message)
     }
 
-    /// Whether Preview rows would do something now.
     fn can_go_on(&self) -> bool {
         matches!(self.file, File::Read(_)) && self.columns_missing().is_none()
     }
 
-    /// Goes on from the columns to the preview with the mapping they make.
     fn go_on(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.step != Step::Columns || !self.can_go_on() {
             return;
@@ -1061,21 +903,16 @@ impl ImportSheet {
         self.step = Step::Preview;
         self.commit_failure = None;
         self.prepare(true, window, cx);
-        // Focus goes to the account menu, never to Add: a second ↵ on the
-        // spot where "Preview rows" was must not add rows the user hasn't
-        // seen. ⌘↵ still adds them from anywhere in the sheet.
         let menu = self.select.focus_handle(cx);
         window.focus(&menu, cx);
         cx.notify();
     }
 
-    /// Goes back from the preview to the columns, every choice kept.
     fn back_to_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.step != Step::Preview || self.committing {
             return;
         }
         self.step = Step::Columns;
-        // Drops any preview still being worked out.
         self.preparations += 1;
         self.preparing = false;
         self.prepared = None;
@@ -1094,7 +931,6 @@ impl ImportSheet {
         }
     }
 
-    /// Whether Add would do something now.
     fn can_add(&self) -> bool {
         !self.committing
             && !self.preparing
@@ -1104,10 +940,6 @@ impl ImportSheet {
                 .is_some_and(|prepared| !prepared.summary.nothing_new())
     }
 
-    /// Adds the new rows, creating the new account first if that is the
-    /// choice, and saves the columns for the account, in one write through
-    /// the watch. On success the sheet tells its owner and closes; on
-    /// failure it says why and nothing is added.
     fn add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.step != Step::Preview || !self.can_add() {
             return;
@@ -1118,7 +950,6 @@ impl ImportSheet {
         let new_account = match self.choice {
             Choice::New => match self.validate_new_account(cx) {
                 Ok(account) if account.currency() == prepared.target.currency() => Some(account),
-                // The preview is for another currency: it is being redone.
                 Ok(_) => return,
                 Err(errors) => {
                     let focus = if errors.name.is_some() {
@@ -1196,9 +1027,6 @@ impl ImportSheet {
         cx.notify();
     }
 
-    /// Closes the sheet without importing, from Cancel, Close, × or esc.
-    /// While the rows are being added the sheet stays, because the write
-    /// can't be called back: closing would claim nothing was added.
     fn cancel(&mut self, cx: &mut Context<Self>) {
         if !self.committing {
             cx.emit(ImportSheetEvent::Closed);
@@ -1210,9 +1038,6 @@ impl ImportSheet {
         cx.notify();
     }
 
-    /// The sheet's controls that can take focus now, in Tab order, so Tab
-    /// stays inside the sheet while it covers the window and never stops on
-    /// a control that isn't drawn or is disabled.
     fn focus_order(&self, cx: &App) -> Vec<FocusHandle> {
         let broken = matches!(self.file, File::Broken(_));
         let mut order = vec![self.close_focus.clone()];
@@ -1257,17 +1082,11 @@ impl ImportSheet {
         order
     }
 
-    /// Puts focus back on a control when the one that had it has gone, such
-    /// as the account menu once the file turns out broken, or Add once there
-    /// is nothing new. Without this, keys would reach no part of the sheet
-    /// and esc would stop closing it.
     fn settle_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let order = self.focus_order(cx);
         if order.iter().any(|handle| handle.is_focused(window)) {
             return;
         }
-        // Close is always there; after it comes the account, or Cancel for
-        // a broken file.
         let fallback = order.get(1).unwrap_or(&self.close_focus).clone();
         window.focus(&fallback, cx);
     }
@@ -1281,8 +1100,6 @@ impl ImportSheet {
         }
     }
 
-    /// Whether the preview's footer offers Add: not for a broken file, and
-    /// not when the file has nothing new.
     fn shows_add(&self) -> bool {
         match &self.file {
             File::Broken(_) => false,
@@ -1336,14 +1153,10 @@ impl ImportSheet {
     }
 }
 
-/// Where `value` is in `all`, or 0.
 fn index_of<T: PartialEq>(all: &[T], value: T) -> usize {
     all.iter().position(|each| *each == value).unwrap_or(0)
 }
 
-/// The control Tab or Shift-Tab moves to among `len` controls, from the one
-/// at `current`, wrapping round. With none focused, Tab starts at the first
-/// and Shift-Tab at the last.
 fn cycle(current: Option<usize>, len: usize, forward: bool) -> usize {
     if len == 0 {
         return 0;
@@ -1481,8 +1294,6 @@ impl Render for ImportSheet {
 }
 
 impl ImportSheet {
-    /// "Into", the account menu and the note beside it, as both steps show
-    /// them.
     fn render_into(&self) -> impl IntoElement {
         let saved_columns = self.step == Step::Columns
             && self
@@ -1558,8 +1369,6 @@ impl ImportSheet {
             .children(counts)
     }
 
-    /// The new account's name, kind and currency side by side, their errors
-    /// under them.
     fn render_new_account(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let account = &self.new_account;
         let labels = AccountKind::ALL
@@ -1607,8 +1416,6 @@ impl ImportSheet {
             .children(account.errors.currency.clone().map(error_line))
     }
 
-    /// The columns step's body: the account and the file's formats, then
-    /// the columns and the first rows as they'll be read.
     fn render_columns_step(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let step = &self.columns;
         let format = div()
@@ -1932,7 +1739,6 @@ impl ImportSheet {
     }
 }
 
-/// The footer both steps share: a note at the left, buttons at the right.
 fn footer() -> gpui::Div {
     div()
         .flex_none()
@@ -1947,7 +1753,6 @@ fn footer() -> gpui::Div {
         .border_color(theme::COLOR_HAIRLINE)
 }
 
-/// A control with its label above it, 6px apart, as in the Accounts form.
 fn labelled(text: &'static str, control: impl IntoElement) -> impl IntoElement {
     div()
         .flex()
@@ -1957,9 +1762,6 @@ fn labelled(text: &'static str, control: impl IntoElement) -> impl IntoElement {
         .child(control)
 }
 
-/// One 40px row of the columns step: the column's number and title, its
-/// first values in mono, and the menu of what it holds. An ignored column
-/// is faint.
 fn column_row(
     index: usize,
     column: &columns::Column,
@@ -1969,8 +1771,6 @@ fn column_row(
     let ignored = role == Role::Ignore;
     let separator = "  \u{b7}  ";
     let text = column.values.join(separator);
-    // The dots between values sit back in the pence colour, unless the
-    // whole column already does.
     let mut highlights = Vec::new();
     if !ignored {
         let mut at = 0;
@@ -2048,7 +1848,6 @@ fn column_row(
         .child(div().flex_none().child(menu))
 }
 
-/// A faint line where the sample's rows would be.
 fn sample_note(text: &'static str) -> impl IntoElement {
     div()
         .h(theme::SPACING_ROW)
@@ -2062,9 +1861,6 @@ fn sample_note(text: &'static str) -> impl IntoElement {
         .child(text)
 }
 
-/// One of the first rows as the columns step reads it, 32px tall: its line,
-/// date, payee and amount, faint if it is pending, on broken-tint with the
-/// reason in the payee's lane if it can't be read.
 fn sample_row(line: &SampleLine) -> impl IntoElement {
     let row = div()
         .h(theme::SPACING_ROW)
@@ -2187,7 +1983,6 @@ fn sample_row(line: &SampleLine) -> impl IntoElement {
     }
 }
 
-/// The body when the file can't be imported: the broken head, then why.
 fn broken_file(message: SharedString) -> impl IntoElement {
     div()
         .flex_1()
@@ -2220,7 +2015,6 @@ fn broken_file(message: SharedString) -> impl IntoElement {
         )
 }
 
-/// The head of a group of rows: faint text, room for a link at the right.
 fn group_head(text: String) -> gpui::Div {
     div()
         .w_full()
@@ -2238,7 +2032,6 @@ fn group_head(text: String) -> gpui::Div {
         )
 }
 
-/// One row of the list other than the new rows' head, 32px tall.
 fn list_row(row: &Row, last_problem: bool) -> gpui::Div {
     let line = || {
         div()
@@ -2356,7 +2149,6 @@ fn list_row(row: &Row, last_problem: bool) -> gpui::Div {
     }
 }
 
-/// The sheet's edges and the shadow it casts upwards, from the board.
 fn sheet_shadow() -> Vec<BoxShadow> {
     vec![
         BoxShadow {
@@ -2383,8 +2175,6 @@ fn sheet_shadow() -> Vec<BoxShadow> {
     ]
 }
 
-/// The 2px accent-text keyboard focus ring, inside the control, as on the
-/// sidebar's items.
 fn focus_ring() -> BoxShadow {
     BoxShadow {
         color: theme::COLOR_ACCENT_TEXT.into(),

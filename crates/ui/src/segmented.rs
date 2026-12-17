@@ -1,23 +1,3 @@
-//! A segmented control: a short, fixed set of choices side by side, exactly
-//! one of them chosen, such as an account's kind.
-//!
-//! Paper has no board for it, so it is built from the parts the design
-//! already has. The group is a quiet button's well: a hairline edge and
-//! [`theme::SPACING_CONTROL`] tall, so it lines up with fields and buttons.
-//! The chosen segment looks like the current place in the sidebar, with the
-//! surface-hover fill, a top highlight and medium ink, which says "this
-//! one" without the accent of a primary action. Hovering another segment
-//! gives it the surface fill.
-//!
-//! It behaves like a radio group: the whole group is one tab stop, ← and →
-//! choose the segment before or after (stopping at the ends, as the sidebar
-//! does), and a click chooses the segment clicked. Keyboard focus draws the
-//! buttons' accent-text ring outside the group. Call [`bind_keys`] once at
-//! start-up.
-//!
-//! The control holds no state: the view that owns it keeps the choice and
-//! the focus handle, and hears about changes through `on_select`.
-
 use std::rc::Rc;
 
 use gpui::{
@@ -27,20 +7,10 @@ use gpui::{
 
 use crate::theme;
 
-/// The key context the control's arrow keys live in.
 pub const KEY_CONTEXT: &str = "Segmented";
 
-actions!(
-    segmented,
-    [
-        /// Chooses the segment before the chosen one.
-        SelectPrevious,
-        /// Chooses the segment after the chosen one.
-        SelectNext,
-    ]
-);
+actions!(segmented, [SelectPrevious, SelectNext,]);
 
-/// Registers ← and → for a focused segmented control. Call it once at start-up.
 pub fn bind_keys(cx: &mut App) {
     let context = Some(KEY_CONTEXT);
     cx.bind_keys([
@@ -51,7 +21,6 @@ pub fn bind_keys(cx: &mut App) {
 
 type OnSelect = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 
-/// A segmented control showing `labels`, with the one at `selected` chosen.
 #[derive(IntoElement)]
 pub struct Segmented {
     id: ElementId,
@@ -62,8 +31,6 @@ pub struct Segmented {
 }
 
 impl Segmented {
-    /// `on_select` is called with the index of the segment the user chooses,
-    /// and only when it differs from `selected`.
     pub fn new(
         id: impl Into<ElementId>,
         focus: &FocusHandle,
@@ -81,8 +48,6 @@ impl Segmented {
     }
 }
 
-/// The segment an arrow key moves the choice to: one step from `selected`
-/// by `delta`, held within the `len` segments.
 fn step(selected: usize, len: usize, delta: isize) -> usize {
     let last = len.saturating_sub(1);
     selected.saturating_add_signed(delta).min(last)
@@ -152,7 +117,6 @@ impl RenderOnce for Segmented {
     }
 }
 
-/// A shadow with no blur or offset: an edge or a ring.
 fn ring(colour: impl Into<Hsla>, spread: f32, inset: bool) -> BoxShadow {
     BoxShadow {
         color: colour.into(),
@@ -163,13 +127,10 @@ fn ring(colour: impl Into<Hsla>, spread: f32, inset: bool) -> BoxShadow {
     }
 }
 
-/// The group's hairline edge, as on a quiet button.
 fn edge() -> BoxShadow {
     ring(theme::COLOR_HAIRLINE, 1., true)
 }
 
-/// The edge plus the buttons' focus ring: 2px of accent-text outside a 2px
-/// gap in ground. GPUI paints later shadows on top, so the ring comes first.
 fn focused_edge() -> Vec<BoxShadow> {
     vec![
         ring(theme::COLOR_ACCENT_TEXT, 4., false),
@@ -178,8 +139,6 @@ fn focused_edge() -> Vec<BoxShadow> {
     ]
 }
 
-/// The chosen segment's 1px highlight along its top edge, as on the
-/// sidebar's current place.
 fn top_highlight() -> BoxShadow {
     BoxShadow {
         offset: point(px(0.), px(1.)),

@@ -1,17 +1,3 @@
-//! Importing a statement into an account: previewing what it would change,
-//! then committing it.
-//!
-//! The `imports` table belongs to this module. Its rows are only written
-//! here, one per committed import, by [`Ledger::commit_import`] or, for an
-//! import that creates its account, [`Ledger::import_into_new_account`].
-//!
-//! Lines are matched against the account's stored transactions by the three
-//! rules of ADR-0003, in SQL against indexes, one line at a time: by the
-//! bank's transaction id first, then by fingerprint. Nothing loads every
-//! stored fingerprint into Rust. A preview and a commit run the same
-//! matching, the commit inside its write, so whatever changed in between,
-//! a commit never stores a line the account already holds.
-
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -22,25 +8,15 @@ use crate::csv_mappings;
 use crate::transactions::{account_currency, insert_transactions};
 use crate::{AccountId, Error, Ledger, Result, Revision, TransactionId};
 
-/// The ledger's id for a committed import. Ids are only ever handed out by
-/// the ledger and never reused (ADR-0004), so one always names the same
-/// import.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ImportId(pub(crate) i64);
 
-/// Prints the bare number, so messages read "import 42", not
-/// "ImportId(42)".
 impl std::fmt::Display for ImportId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)
     }
 }
 
-/// Where an imported statement came from: the file's name, kept with the
-/// import, and for a CSV file the mapping it was read with, saved as the
-/// account's so its next CSV import starts from it.
-///
-/// A file name alone converts into one, for a file read without a mapping.
 #[derive(Clone, Copy, Debug)]
 pub struct ImportSource<'a> {
     file_name: &'a str,
@@ -48,7 +24,6 @@ pub struct ImportSource<'a> {
 }
 
 impl<'a> ImportSource<'a> {
-    /// A file read without a mapping.
     pub fn file(file_name: &'a str) -> Self {
         ImportSource {
             file_name,
@@ -56,8 +31,6 @@ impl<'a> ImportSource<'a> {
         }
     }
 
-    /// A CSV file read with `mapping`. Committing the import saves the
-    /// mapping as the account's, in the same write.
     pub fn csv(file_name: &'a str, mapping: &'a CsvMapping) -> Self {
         ImportSource {
             file_name,
@@ -72,40 +45,19 @@ impl<'a> From<&'a str> for ImportSource<'a> {
     }
 }
 
-/// How one statement line compares with the transactions its account
-/// already holds, by the matching rules of ADR-0003.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineMatch {
-    /// No stored transaction matches the line. Committing adds it.
     New,
-    /// The line is already in the ledger as this stored transaction: it has
-    /// the same bank transaction id (rule 1), or the same fingerprint while
-    /// one of the two has no bank transaction id (rule 2). Committing skips
-    /// it.
     AlreadyImported(TransactionId),
-    /// The line has the same fingerprint as this stored transaction, but both
-    /// have a bank transaction id and the ids differ (rule 3). It may be a
-    /// second, identical transaction or the same one under a reissued id.
-    /// Committing adds it, under the next free occurrence index, unless the
-    /// user leaves it out.
     PossibleDuplicate(TransactionId),
 }
 
 impl LineMatch {
-    /// Whether the two are the same kind of match, whichever stored
-    /// transaction each names.
     fn same_kind(self, other: Self) -> bool {
         std::mem::discriminant(&self) == std::mem::discriminant(&other)
     }
 }
 
-/// What importing a statement into an account would change, and which
-/// possible duplicates the user has left out.
-///
-/// Built only by [`Ledger::preview_import`], so its matches always belong to
-/// its statement and account. [`Ledger::commit_import`] takes it back. Lines
-/// are numbered by their zero-based position in the file, as
-/// [`Statement::lines`] gives them.
 #[derive(Clone, Debug)]
 pub struct ImportPreview {
     revision: Revision,
@@ -116,29 +68,22 @@ pub struct ImportPreview {
 }
 
 impl ImportPreview {
-    /// The revision the preview was read at. Once [`Ledger::revision`] moves
-    /// past it, the account may have changed, and previewing again shows
-    /// what a commit would now do.
     pub fn revision(&self) -> Revision {
         self.revision
     }
 
-    /// The account the statement would be imported into.
     pub fn account(&self) -> AccountId {
         self.account
     }
 
-    /// The statement being imported.
     pub fn statement(&self) -> &Statement {
         &self.statement
     }
 
-    /// How each line matches, in file order.
     pub fn matches(&self) -> &[LineMatch] {
         &self.matches
     }
 
-    /// Each line with how it matches, in file order.
     pub fn lines(&self) -> impl ExactSizeIterator<Item = (&StatementLine, LineMatch)> {
         self.statement
             .lines()
@@ -146,17 +91,14 @@ impl ImportPreview {
             .zip(self.matches.iter().copied())
     }
 
-    /// How many lines are new.
     pub fn new_count(&self) -> usize {
         self.count(|m| matches!(m, LineMatch::New))
     }
 
-    /// How many lines are already imported.
     pub fn already_imported_count(&self) -> usize {
         self.count(|m| matches!(m, LineMatch::AlreadyImported(_)))
     }
 
-    /// How many lines are possible duplicates, whether kept or left out.
     pub fn possible_duplicate_count(&self) -> usize {
         self.count(|m| matches!(m, LineMatch::PossibleDuplicate(_)))
     }
@@ -165,13 +107,6 @@ impl ImportPreview {
         self.matches.iter().filter(|m| kind(**m)).count()
     }
 
-    /// Leaves the possible duplicate at `line` out of the commit, or, with
-    /// `false`, keeps it again. Every possible duplicate is kept until it is
-    /// left out.
-    ///
-    /// Fails with [`Error::NotAPossibleDuplicate`], changing nothing, if the
-    /// line is not one: a new line is always added and an already imported
-    /// one always skipped.
     pub fn set_left_out(&mut self, line: usize, left_out: bool) -> Result<()> {
         match self.matches.get(line) {
             Some(LineMatch::PossibleDuplicate(_)) => {
@@ -182,39 +117,25 @@ impl ImportPreview {
         }
     }
 
-    /// Whether the line at `line` is a possible duplicate the user has left
-    /// out.
     pub fn is_left_out(&self, line: usize) -> bool {
         self.left_out.get(line).copied().unwrap_or(false)
     }
 }
 
-/// What a commit did with one statement line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineOutcome {
-    /// Stored as this new transaction. A kept possible duplicate is stored
-    /// under the next free occurrence index, so its fingerprint can differ
-    /// from the line's.
     Added(TransactionId),
-    /// Skipped, because the account already holds it as this transaction.
     AlreadyImported(TransactionId),
-    /// Skipped, because it was a possible duplicate of this transaction and
-    /// the user left it out.
     LeftOut(TransactionId),
 }
 
-/// What [`Ledger::commit_import`] did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImportOutcome {
-    /// The import that was recorded. Every transaction it added points back
-    /// at it.
     pub import: ImportId,
-    /// What happened to each line, in file order.
     pub lines: Vec<LineOutcome>,
 }
 
 impl ImportOutcome {
-    /// How many lines were stored.
     pub fn added(&self) -> usize {
         self.lines
             .iter()
@@ -222,46 +143,23 @@ impl ImportOutcome {
             .count()
     }
 
-    /// How many lines were not stored: already imported or left out.
     pub fn skipped(&self) -> usize {
         self.lines.len() - self.added()
     }
 }
 
-/// Finds the transaction in an account with a bank transaction id, the
-/// oldest if a file ever repeated one. Served by
-/// `transactions_account_bank_transaction_id`.
 const BY_BANK_TRANSACTION_ID: &str = "SELECT id FROM transactions
      WHERE account_id = ?1 AND bank_transaction_id = ?2
      ORDER BY id
      LIMIT 1";
 
-/// Finds the transaction in an account with a fingerprint, which is unique
-/// there, and whether it has a bank transaction id. Served by
-/// `transactions_account_fingerprint`.
 const BY_FINGERPRINT: &str = "SELECT id, bank_transaction_id IS NOT NULL FROM transactions
      WHERE account_id = ?1 AND fingerprint = ?2";
 
-/// The fingerprints in an account that start with a given prefix: every
-/// text above `?2` (`{stem}|`) and below `?3` (`{stem}}`, `}` being the
-/// character after `|`). A range rather than `LIKE`, so it is a seek on
-/// `transactions_account_fingerprint`.
 const WITH_STEM: &str = "SELECT fingerprint FROM transactions
      WHERE account_id = ?1 AND fingerprint > ?2 AND fingerprint < ?3";
 
 impl Ledger {
-    /// Matches every line of `statement` against the transactions `account`
-    /// holds, without writing anything, and returns the preview with the
-    /// [`Revision`] it was read at.
-    ///
-    /// Each line is new, already imported or a possible duplicate, by the
-    /// rules of ADR-0003 (see [`LineMatch`]). The preview keeps the statement,
-    /// so [`Ledger::commit_import`] commits exactly what was previewed.
-    ///
-    /// Fails with [`Error::UnknownAccount`] if the account doesn't exist, and
-    /// with [`Error::StatementCurrency`] if the statement is in a currency
-    /// other than the account's. A statement with no lines and no stated
-    /// currency fits any account.
     pub fn preview_import(
         &self,
         account: AccountId,
@@ -281,36 +179,6 @@ impl Ledger {
         })
     }
 
-    /// Stores the new lines of a previewed statement, and the possible
-    /// duplicates the user kept, and records the import, all in one write.
-    /// `source` names the file the statement came from, kept with the import
-    /// as it is given; if it carries a CSV mapping, the same write saves it
-    /// as the account's, replacing any it had.
-    ///
-    /// The lines are matched again inside the write, so a commit never stores
-    /// a line the account already holds, whatever changed since the preview:
-    ///
-    /// - A line that has become already imported since (another commit stored
-    ///   it) is skipped and reported as [`LineOutcome::AlreadyImported`].
-    ///   Committing the same preview twice therefore stores its lines once.
-    /// - Any other change to how a line matches fails the commit with
-    ///   [`Error::ImportPreviewOutdated`] and writes nothing, because the
-    ///   user never saw that line as it now stands: preview it again.
-    ///
-    /// A kept possible duplicate is stored under the lowest occurrence index
-    /// for its date, amount and payee that no transaction in the account
-    /// holds and no other line of this import takes, numbered in file order
-    /// (ADR-0003 rule 3). Lines are stored oldest first, so a day lists
-    /// newest first. The import is recorded even when it adds nothing.
-    ///
-    /// Everything that doesn't depend on what is stored is prepared before
-    /// the write starts; the write only matches, numbers and inserts, so it
-    /// holds the lock that other processes wait on briefly.
-    ///
-    /// Fails with [`Error::UnknownAccount`] if the account has been removed,
-    /// and with [`Error::MalformedFingerprint`] if a kept possible
-    /// duplicate's fingerprint has no occurrence index to renumber, which a
-    /// fingerprint built by `stacktite-import` always has.
     pub fn commit_import<'a>(
         &self,
         preview: &ImportPreview,
@@ -334,19 +202,6 @@ impl Ledger {
         })
     }
 
-    /// Stores `account` and imports every line of `statement` into it, in one
-    /// write, and returns the new account's id with what the import did.
-    ///
-    /// This is how an import creates the account it goes into: nothing is
-    /// stored until the user commits, so abandoning the import leaves no
-    /// account behind. A new account holds no transactions, so every line is
-    /// new and nothing needs previewing first. The account is stored by the
-    /// same rules as [`Ledger::create_account`], and the lines, and any CSV
-    /// mapping `source` carries, as [`Ledger::commit_import`] stores them.
-    ///
-    /// Fails with [`Error::DuplicateAccountName`] if the name is taken, and
-    /// with [`Error::StatementCurrency`] if the statement is in a currency
-    /// other than the account's. Either way nothing is written.
     pub fn import_into_new_account<'a>(
         &self,
         account: &Account,
@@ -373,8 +228,6 @@ impl Ledger {
         })
     }
 
-    /// The account the most recent import went into, so the import sheet
-    /// can offer it again. `None` before the first import.
     pub fn last_imported_account(&self) -> Result<Option<AccountId>> {
         self.read(|conn| {
             Ok(conn
@@ -389,13 +242,8 @@ impl Ledger {
     }
 }
 
-/// What a commit works out from its statement before its write starts, so
-/// the write holds the lock only to match, number and insert.
 struct Prepared<'a> {
-    /// Each fingerprint split into its stem and occurrence index.
     stems: Vec<Option<(&'a str, u64)>>,
-    /// Each line, by its position in the file, as the transaction it would
-    /// be stored as, oldest first.
     oldest_first: Vec<(usize, Transaction)>,
 }
 
@@ -421,10 +269,6 @@ impl<'a> Prepared<'a> {
     }
 }
 
-/// The body of a commit, inside its write: matches the lines again, checks
-/// each still matches as `expected` (the matches the user saw), and stores
-/// the kept lines, the import and any CSV mapping. See
-/// [`Ledger::commit_import`] for the rules.
 fn commit_lines(
     tx: &rusqlite::Transaction<'_>,
     account: AccountId,
@@ -492,8 +336,6 @@ fn commit_lines(
     Ok(ImportOutcome { import, lines })
 }
 
-/// Fails with [`Error::StatementCurrency`] if `statement` is in a currency
-/// other than `account`'s, or with [`Error::UnknownAccount`].
 fn check_currency(conn: &Connection, account: AccountId, statement: &Statement) -> Result<()> {
     let expected = account_currency(conn, account)?;
     match statement.currency() {
@@ -505,8 +347,6 @@ fn check_currency(conn: &Connection, account: AccountId, statement: &Statement) 
     }
 }
 
-/// How each line of `statement` matches the transactions in `account`, in
-/// file order, by the first of ADR-0003's rules that applies.
 fn match_lines(
     conn: &Connection,
     account: AccountId,
@@ -517,7 +357,6 @@ fn match_lines(
     statement
         .entries()
         .map(|(line, print)| {
-            // Rule 1: the same bank transaction id, whatever the fingerprint.
             if let Some(bank_id) = &line.bank_transaction_id
                 && let Some(id) = by_bank_transaction_id
                     .query_row(params![account.0, bank_id], |row| row.get(0))
@@ -532,23 +371,15 @@ fn match_lines(
                 .optional()?;
             Ok(match stored {
                 None => LineMatch::New,
-                // Rule 3: both have an id, and they differ, or rule 1 would
-                // have matched.
                 Some((id, true)) if line.bank_transaction_id.is_some() => {
                     LineMatch::PossibleDuplicate(TransactionId(id))
                 }
-                // Rule 2: one of the two has no id.
                 Some((id, _)) => LineMatch::AlreadyImported(TransactionId(id)),
             })
         })
         .collect()
 }
 
-/// The fingerprint each kept possible duplicate is stored under, by its
-/// position in the file: its stem with the lowest occurrence index that no
-/// transaction in the account holds and no other line of this import takes,
-/// given in file order (ADR-0003 rule 3). The stored transaction it matched
-/// holds its own index, so it always changes.
 fn renumber_possible_duplicates(
     conn: &Connection,
     account: AccountId,
@@ -587,8 +418,6 @@ fn renumber_possible_duplicates(
         }
         taken.insert(stem, held);
     }
-    // New lines are stored under their own fingerprints, so their indices are
-    // taken too.
     for (index, found) in found.iter().enumerate() {
         if let (LineMatch::New, Some((stem, occurrence))) = (found, stems[index])
             && let Some(held) = taken.get_mut(stem)
@@ -611,16 +440,11 @@ fn renumber_possible_duplicates(
     Ok(renumbered)
 }
 
-/// Splits a fingerprint into its stem (`{posted}|{amount}|{payee}`) and its
-/// occurrence index, or `None` if it doesn't end in `|` and a decimal
-/// index. The payee escapes every `|` it holds (ADR-0003), so the last `|`
-/// is always the one before the index.
 fn split_occurrence(print: &Fingerprint) -> Option<(&str, u64)> {
     let (stem, occurrence) = print.as_str().rsplit_once('|')?;
     Some((stem, parse_occurrence(occurrence)?))
 }
 
-/// Reads an occurrence index: one or more ASCII digits and nothing else.
 fn parse_occurrence(text: &str) -> Option<u64> {
     if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -628,8 +452,6 @@ fn parse_occurrence(text: &str) -> Option<u64> {
     text.parse().ok()
 }
 
-/// Records a committed import, stamped with the current time in UTC, and
-/// returns its id.
 fn record_import(
     conn: &Connection,
     account: AccountId,
@@ -670,8 +492,6 @@ mod tests {
         Date::new(2026, 12, n).unwrap()
     }
 
-    /// A line as a bank file gives it: spending of `minor` pence at `payee`
-    /// on day `n` of December 2026, with a bank transaction id if any.
     fn line(n: u8, minor: i64, payee: &str, bank_id: Option<&str>) -> StatementLine {
         StatementLine {
             posted: day(n),
@@ -689,8 +509,6 @@ mod tests {
         }
     }
 
-    /// Fingerprints `lines` as ADR-0003 defines, for payees with nothing to
-    /// tidy or escape: identical lines are numbered in file order.
     fn statement(lines: Vec<StatementLine>) -> Statement {
         let mut seen: HashMap<String, u64> = HashMap::new();
         let prints = lines
@@ -716,7 +534,6 @@ mod tests {
         ledger.commit_import(&preview, "statement.csv").unwrap()
     }
 
-    /// Every transaction in `account`, newest first, as the ledger lists them.
     fn stored(ledger: &Ledger, account: AccountId) -> Vec<StoredTransaction> {
         let (_, page) = ledger
             .list_transactions(Some(account), None, crate::MAX_PAGE_SIZE)
@@ -725,7 +542,6 @@ mod tests {
         page.transactions
     }
 
-    /// Each stored transaction's fingerprint and bank id, sorted.
     fn prints(ledger: &Ledger, account: AccountId) -> Vec<(String, Option<String>)> {
         let mut found: Vec<_> = stored(ledger, account)
             .into_iter()
@@ -804,7 +620,6 @@ mod tests {
     fn commits_every_line_of_a_first_import_oldest_first() {
         let ledger = Ledger::open_in_memory().unwrap();
         let account = create_account(&ledger, "Everyday", "GBP");
-        // Newest first, as most bank exports are.
         let lines = vec![
             line(3, -100, "Rent", None),
             line(2, -200, "Dinner", None),
@@ -830,7 +645,6 @@ mod tests {
             .map(|s| s.transaction.payee)
             .collect();
         assert_eq!(payees, ["Rent", "Dinner", "Lunch", "Bus"]);
-        // Each outcome names the transaction its own line became.
         for (line, outcome) in lines.iter().zip(&outcome.lines) {
             let LineOutcome::Added(id) = outcome else {
                 panic!("{outcome:?}")
@@ -857,7 +671,6 @@ mod tests {
             let committed = ledger.commit_import(&first, "a.csv").unwrap();
             assert_eq!(committed.added(), 3);
 
-            // A fresh preview and the stale one both find every line imported.
             let again = ledger.preview_import(account, statement(lines)).unwrap();
             assert_eq!(kinds(again.matches()), ["already"; 3]);
             for preview in [&again, &first] {
@@ -932,9 +745,6 @@ mod tests {
             panic!()
         };
 
-        // The bank renamed the payee and moved the date, but kept its id. The
-        // second line's fingerprint matches B's, yet its id matches A's, and
-        // rule 1 comes first.
         let preview = ledger
             .preview_import(
                 account,
@@ -1096,9 +906,6 @@ mod tests {
             ],
         );
 
-        // |0 and |1 match A and A2 under other ids; |2 is new and keeps its
-        // own index, so the two possible duplicates take |3 and |4, in file
-        // order.
         let outcome = import(
             &ledger,
             account,
@@ -1126,7 +933,6 @@ mod tests {
     fn the_next_free_occurrence_fills_a_gap_and_ignores_other_payees() {
         let ledger = Ledger::open_in_memory().unwrap();
         let account = create_account(&ledger, "Everyday", "GBP");
-        // `costa` |0 and |2 with no |1, plus payees that share its prefix.
         ledger
             .write(|tx| {
                 let row = |print: &str, id: &str| {
@@ -1184,8 +990,6 @@ mod tests {
         );
     }
 
-    /// ADR-0003, first case: file A holds a 9am coffee, a "since last
-    /// download" file B a second, identical one from 3pm.
     #[test]
     fn a_day_split_across_two_files_keeps_both_coffees() {
         let ledger = Ledger::open_in_memory().unwrap();
@@ -1219,8 +1023,6 @@ mod tests {
         assert_eq!(balance, -900);
     }
 
-    /// ADR-0003, the accepted risk: the same split in files with no ids
-    /// drops the 3pm coffee, because nothing tells the two apart.
     #[test]
     fn a_day_split_across_two_files_without_ids_matches_the_second_coffee_to_the_first() {
         let ledger = Ledger::open_in_memory().unwrap();
@@ -1233,8 +1035,6 @@ mod tests {
         assert_eq!(stored(&ledger, account).len(), 1);
     }
 
-    /// ADR-0003, second case: file A, oldest first, holds coffee X; file B,
-    /// newest first, holds coffee Y then X, which differ only in their memos.
     #[test]
     fn identical_lines_in_a_different_order_are_each_stored_once() {
         let ledger = Ledger::open_in_memory().unwrap();
@@ -1249,8 +1049,6 @@ mod tests {
         let preview = ledger
             .preview_import(account, statement(vec![y, x]))
             .unwrap();
-        // Y gets |0 in file B, the same as stored X, under another id; X gets
-        // |1 but matches its stored self by id.
         assert_eq!(
             preview.matches(),
             [
@@ -1299,7 +1097,6 @@ mod tests {
             .unwrap();
         assert_eq!(kinds(preview.matches()), ["new"; 3]);
 
-        // Another process imports an overlapping file in the meantime.
         let other = Ledger::open(&app.path).unwrap();
         import(
             &other,
@@ -1319,8 +1116,6 @@ mod tests {
 
     #[test]
     fn a_commit_whose_lines_now_match_differently_writes_nothing() {
-        // Each case changes the account after the preview so that a line no
-        // longer matches as the user saw it.
         let cases: [(&str, Vec<StatementLine>, &[&str], &str); 3] = [
             (
                 "new becomes a possible duplicate",
@@ -1376,7 +1171,6 @@ mod tests {
                 before,
                 "{case}"
             );
-            // Previewing again shows the line as it now stands, and commits.
             let again = app
                 .ledger
                 .preview_import(account, preview.statement().clone())
@@ -1450,7 +1244,6 @@ mod tests {
         assert_eq!(import_rows(&ledger), 1);
         assert_eq!(ledger.last_imported_account().unwrap(), Some(id));
 
-        // The account now holds the lines, so the same file adds nothing.
         let again = import(&ledger, id, lines);
         assert_eq!(outcomes(&again), ["already", "already", "already"]);
     }
@@ -1519,14 +1312,12 @@ mod tests {
         assert_eq!(ledger.last_imported_account().unwrap(), None);
         let first = create_account(&ledger, "First", "GBP");
         let second = create_account(&ledger, "Second", "GBP");
-        // Creating an account is not importing into it.
         assert_eq!(ledger.last_imported_account().unwrap(), None);
 
         import(&ledger, second, vec![line(1, -450, "Costa", None)]);
         import(&ledger, first, vec![line(2, -450, "Costa", None)]);
         assert_eq!(ledger.last_imported_account().unwrap(), Some(first));
 
-        // An import that adds nothing is still the latest.
         import(&ledger, second, vec![line(1, -450, "Costa", None)]);
         assert_eq!(ledger.last_imported_account().unwrap(), Some(second));
     }
@@ -1709,7 +1500,6 @@ mod tests {
         );
         assert_eq!(import_rows(&ledger), 1);
 
-        // Left out, it needs no index, so the commit goes through.
         preview.set_left_out(0, true).unwrap();
         ledger.commit_import(&preview, "b.csv").unwrap();
     }
@@ -1741,9 +1531,6 @@ mod tests {
         }
     }
 
-    /// The ticket's bound: a large commit spends its write matching and
-    /// inserting, not preparing. 10,000 lines, half already stored and the
-    /// rest new, in a ledger that already holds 20,000 transactions.
     #[test]
     fn a_commit_of_ten_thousand_lines_holds_the_write_lock_briefly() {
         let file = TempLedger::new();
@@ -1770,17 +1557,12 @@ mod tests {
             .unwrap();
         assert_eq!(preview.new_count(), 5_000);
 
-        // Matching, numbering and inserting happen inside the write; the rest
-        // is prepared before it. So the commit's whole time bounds how long
-        // it holds the lock that other processes wait on.
         let started = Instant::now();
         let outcome = ledger.commit_import(&preview, "big.csv").unwrap();
         let elapsed = started.elapsed();
 
         assert_eq!(outcome.added(), 5_000);
         assert_eq!(outcome.skipped(), 5_000);
-        // Debug builds of SQLite are several times slower than release ones;
-        // the bound still leaves the 5 s busy timeout far behind.
         assert!(
             elapsed < Duration::from_secs(2),
             "the commit took {elapsed:?}"

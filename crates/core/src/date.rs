@@ -1,32 +1,12 @@
-//! Calendar dates: a day in the Gregorian calendar, with no time of day and
-//! no time zone.
-//!
-//! Bank statements give the day a transaction posted, not an instant, so a
-//! [`Date`] never carries a clock time or an offset that could shift it to a
-//! neighbouring day. Its one canonical text form is ISO 8601 `YYYY-MM-DD`,
-//! which the ledger stores and which sorts correctly as plain text. This
-//! module parses only that form: each importer reads its bank's own date
-//! format and builds a `Date` with [`Date::new`]. Display formatting for
-//! people is a frontend concern.
-
 use std::fmt;
 
-/// A day in the proleptic Gregorian calendar, from 0001-01-01 to 9999-12-31.
-///
-/// Construction checks the day exists, so every `Date` is a real day: there
-/// is no 2026-02-30. The year range keeps the canonical form exactly four
-/// year digits, which is what makes text order match date order.
-///
-/// Dates order chronologically, both as values and as their canonical text.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Date {
-    // Field order matters: the derived `Ord` compares year, then month, then day.
     year: u16,
     month: u8,
     day: u8,
 }
 
-/// Why a [`Date`] could not be built or parsed.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum DateError {
     #[error("{0:?} is not a date in the form YYYY-MM-DD")]
@@ -38,25 +18,18 @@ pub enum DateError {
 }
 
 impl Date {
-    /// The earliest date Stacktite can hold, 0001-01-01.
     pub const MIN: Date = Date {
         year: 1,
         month: 1,
         day: 1,
     };
 
-    /// The latest date Stacktite can hold, 9999-12-31.
     pub const MAX: Date = Date {
         year: 9999,
         month: 12,
         day: 31,
     };
 
-    /// Builds a date from its parts, such as `Date::new(2026, 12, 12)`.
-    ///
-    /// Fails if the year is outside 1 to 9999, or if the month and day do not
-    /// name a real day in that year under the Gregorian leap-year rules:
-    /// 2024-02-29 exists, 2100-02-29 does not.
     pub fn new(year: u16, month: u8, day: u8) -> Result<Self, DateError> {
         if !(1..=9999).contains(&year) {
             return Err(DateError::YearOutOfRange(year));
@@ -67,13 +40,6 @@ impl Date {
         Ok(Self { year, month, day })
     }
 
-    /// Parses the canonical form `YYYY-MM-DD`, such as `"2026-12-12"`.
-    ///
-    /// Accepts exactly four year digits, two month digits and two day digits,
-    /// separated by `-`. Anything else is [`DateError::Malformed`]: other
-    /// separators, missing zero padding, times, offsets, surrounding spaces
-    /// and non-ASCII digits. Well-formed text naming a day that does not
-    /// exist fails as [`Date::new`] does.
     pub fn from_iso(input: &str) -> Result<Self, DateError> {
         let malformed = || DateError::Malformed(input.to_owned());
         let [y1, y2, y3, y4, b'-', m1, m2, b'-', d1, d2] = *input.as_bytes() else {
@@ -91,15 +57,9 @@ impl Date {
         ) else {
             return Err(malformed());
         };
-        // Two digits never exceed 99, so these fit in a u8.
         Self::new(year, month as u8, day as u8)
     }
 
-    /// The canonical form `YYYY-MM-DD`, zero padded, such as `"2026-12-12"`.
-    ///
-    /// [`Date::from_iso`] reads this back to the same date, and comparing two
-    /// of these strings byte by byte gives the same order as comparing the
-    /// dates. The ledger stores dates in this form for both reasons.
     pub fn to_iso_string(&self) -> String {
         self.to_string()
     }
@@ -108,18 +68,15 @@ impl Date {
         self.year
     }
 
-    /// The month, from 1 (January) to 12 (December).
     pub fn month(&self) -> u8 {
         self.month
     }
 
-    /// The day of the month, from 1.
     pub fn day(&self) -> u8 {
         self.day
     }
 }
 
-/// Writes the canonical form, the same text as [`Date::to_iso_string`].
 impl fmt::Display for Date {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:04}-{:02}-{:02}", self.year, self.month, self.day)
@@ -132,12 +89,10 @@ impl fmt::Debug for Date {
     }
 }
 
-/// Gregorian rule: every fourth year, except centuries not divisible by 400.
 fn is_leap_year(year: u16) -> bool {
     year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400))
 }
 
-/// Days in `month` (1 to 12) of `year`.
 fn days_in_month(year: u16, month: u8) -> u8 {
     match month {
         2 if is_leap_year(year) => 29,

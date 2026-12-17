@@ -1,14 +1,3 @@
-//! The import sheet in a window of its own, over an in-memory ledger, for
-//! checking it by hand without a database on disk.
-//!
-//! Run it with `cargo run -p stacktite-ui --example import_sheet -- [FILE]
-//! [--empty]`. With no file it opens the system's file picker.
-//!
-//! The ledger starts with two synthetic accounts, one of them imported into
-//! once with the columns of `crates/import/src/csv/fixtures/uk_current.csv`,
-//! so the sheet starts on it with those columns; `--empty` starts with no
-//! accounts, as a first import does. Nothing touches a database on disk.
-
 use std::path::PathBuf;
 
 use gpui::{
@@ -24,9 +13,6 @@ use stacktite_ui::import_sheet::{self, ImportSheet, ImportSheetEvent};
 use stacktite_ui::theme;
 use stacktite_ui::watch::LedgerWatch;
 
-/// The columns of the UK current account fixture: the date (day first) in
-/// the first column, the type in the second, the payee in the third and a
-/// signed amount in the fourth, under one row of titles.
 fn mapping() -> CsvMapping {
     CsvMapping {
         delimiter: CsvDelimiter::Comma,
@@ -43,7 +29,6 @@ fn mapping() -> CsvMapping {
     }
 }
 
-/// An in-memory ledger with synthetic accounts, unless `empty`.
 fn ledger(empty: bool) -> Ledger {
     let ledger = Ledger::open_in_memory().expect("an in-memory ledger opens");
     if empty {
@@ -54,7 +39,6 @@ fn ledger(empty: bool) -> Ledger {
     let saver = Account::new("Rainy day", AccountKind::Savings, gbp, None).expect("valid");
     let everyday = ledger.create_account(&everyday).expect("created");
     ledger.create_account(&saver).expect("created");
-    // One line the fixture also holds, so re-reading it shows one skipped.
     let line = StatementLine {
         posted: Date::new(2026, 12, 10).expect("a day"),
         amount: Money::from_minor(-8_520, gbp),
@@ -75,8 +59,6 @@ fn import(ledger: &Ledger, account: stacktite_ledger::AccountId, statement: Stat
         .expect("commit");
 }
 
-/// A window with the sheet over an empty ground, and a line saying what
-/// the sheet last did.
 struct Demo {
     watch: Entity<LedgerWatch>,
     sheet: Option<Entity<ImportSheet>>,
@@ -84,7 +66,6 @@ struct Demo {
 }
 
 impl Demo {
-    /// Opens the sheet on `path`, or on the file the user picks.
     fn new(
         watch: Entity<LedgerWatch>,
         path: Option<PathBuf>,

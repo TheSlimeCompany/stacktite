@@ -1,28 +1,13 @@
-//! The "nothing yet" empty state from the Empty state board in Paper: an icon
-//! in a well, one plain sentence of fact as the title, and one sentence under
-//! it. It sits on ground, where the content would be.
-//!
-//! The board allows at most one primary button under the text, in the large
-//! size, 8px further down than the gap ([`EmptyState::action`]). Give one
-//! only when its action works: the app never shows a button that does
-//! nothing.
-//!
-//! This module draws only; the view that uses it decides when it shows.
-
 use gpui::{App, IntoElement, Pixels, RenderOnce, SharedString, Window, div, prelude::*, px};
 
 use crate::button::Button;
 use crate::icon::Icon;
 use crate::theme;
 
-/// Width of the block, from the First run screen in Paper. The body wraps inside it.
 const WIDTH: Pixels = px(440.);
-/// Size of the round well behind the icon, from the Empty state board.
 const WELL: Pixels = px(40.);
-/// Size of the icon in the well, from the Empty state board.
 const ICON: Pixels = px(18.);
 
-/// A "nothing yet" empty state. Centre it in the space the content would fill.
 #[derive(IntoElement)]
 pub struct EmptyState {
     icon: Icon,
@@ -32,8 +17,6 @@ pub struct EmptyState {
 }
 
 impl EmptyState {
-    /// An empty state with `icon` in the well, `title` saying what is missing,
-    /// and `body` saying what will fill it.
     pub fn new(icon: Icon, title: impl Into<SharedString>, body: impl Into<SharedString>) -> Self {
         EmptyState {
             icon,
@@ -43,7 +26,6 @@ impl EmptyState {
         }
     }
 
-    /// The one way to fill the place: a primary button, drawn large.
     pub fn action(mut self, button: Button) -> Self {
         self.action = Some(button.large());
         self

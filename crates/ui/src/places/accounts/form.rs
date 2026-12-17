@@ -1,20 +1,10 @@
-//! The rules of the "Add account" form, apart from GPUI so they can be tested
-//! without a window: reading what was typed into an [`Account`], and the
-//! sentence each field shows when it can't be read.
-//!
-//! Every message says what to do next, as the Inputs board asks. Saving the
-//! account, and the one rule only the ledger can check (that the name is
-//! free), belong to the view.
-
 use stacktite_core::{Account, AccountError, AccountKind, Currency, CurrencyError, Date, Money};
 use stacktite_ledger::{AccountBalances, Error as LedgerError, StoredAccount};
 
 use crate::money;
 
-/// The currency the form starts with when there are no accounts yet.
 pub const FIRST_CURRENCY: &str = "GBP";
 
-/// What the form's fields hold, as typed.
 #[derive(Debug, Clone, Copy)]
 pub struct Fields<'a> {
     pub name: &'a str,
@@ -24,7 +14,6 @@ pub struct Fields<'a> {
     pub date: &'a str,
 }
 
-/// The sentence under each field that can't be read, if any.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Errors {
     pub name: Option<String>,
@@ -38,10 +27,6 @@ impl Errors {
         self == &Errors::default()
     }
 
-    /// The errors to show while the user types after a failed submit: each
-    /// field already showing an error shows its `fresh` one, or none once
-    /// fixed. A field without an error isn't judged until the next submit,
-    /// so half-typed text never turns red.
     pub fn recheck(&self, fresh: Errors) -> Errors {
         let keep = |shown: &Option<String>, fresh: Option<String>| shown.as_ref().and(fresh);
         Errors {
@@ -53,12 +38,6 @@ impl Errors {
     }
 }
 
-/// Reads the form into an account, or says what is wrong with each field.
-///
-/// The opening balance is optional, but its amount and its day go
-/// together: one without the other is an error on the missing one. When the
-/// currency can't be read the amount isn't checked, because its decimal
-/// places depend on the currency.
 pub fn validate(fields: Fields<'_>) -> Result<Account, Errors> {
     let mut errors = Errors::default();
 
@@ -104,8 +83,6 @@ pub fn validate(fields: Fields<'_>) -> Result<Account, Errors> {
         (Some(amount), Some(on)) => Some(stacktite_core::OpeningBalance { amount, on }),
         _ => None,
     };
-    // The name is checked with any currency, so its error shows alongside
-    // the others rather than only once they are fixed.
     let checked = Account::new(
         fields.name,
         fields.kind,
@@ -122,7 +99,6 @@ pub fn validate(fields: Fields<'_>) -> Result<Account, Errors> {
     }
 }
 
-/// The currency typed, in any case and with spaces around it.
 fn read_currency(text: &str) -> Result<Currency, String> {
     let text = text.trim();
     Currency::new(text).map_err(|error| match error {
@@ -135,9 +111,6 @@ fn read_currency(text: &str) -> Result<Currency, String> {
     })
 }
 
-/// The sentence for a name the account refuses. A currency mismatch can't
-/// happen here, because the form builds the opening balance in the account's
-/// own currency.
 fn name_message(error: &AccountError) -> String {
     match error {
         AccountError::EmptyName => "Give the account a name, such as Joint saver.".to_owned(),
@@ -149,8 +122,6 @@ fn name_message(error: &AccountError) -> String {
     }
 }
 
-/// The sentence under the name when the ledger refuses it because another
-/// account already has it, or `None` for any other error.
 pub fn duplicate_name_message(error: &LedgerError) -> Option<String> {
     match error {
         LedgerError::DuplicateAccountName { existing, .. } => Some(format!(
@@ -161,8 +132,6 @@ pub fn duplicate_name_message(error: &LedgerError) -> Option<String> {
     }
 }
 
-/// Reads a day typed as `30/11/2026` (day first, as in Britain) or
-/// `2026-11-30`. Day and month may have one digit or two.
 pub fn parse_date(text: &str) -> Result<Date, String> {
     let malformed = || "Write the date as 30/11/2026 or 2026-11-30.".to_owned();
     let impossible = || format!("{text} isn\u{2019}t a day in the calendar.");
@@ -194,14 +163,10 @@ pub fn parse_date(text: &str) -> Result<Date, String> {
     Date::new(year, month, day).map_err(|_| impossible())
 }
 
-/// GBP, the first account's currency.
 fn first_currency() -> Currency {
     Currency::new(FIRST_CURRENCY).expect("GBP is an ISO 4217 currency")
 }
 
-/// The currency the form starts with: the most recently added account's,
-/// or GBP when there are none. Ids are never reused and only grow, so the
-/// highest id is the newest account.
 pub fn starting_currency(balances: &AccountBalances) -> Currency {
     balances
         .accounts
@@ -210,9 +175,6 @@ pub fn starting_currency(balances: &AccountBalances) -> Currency {
         .map_or_else(first_currency, |account| account.account.currency())
 }
 
-/// The same choice from a plain list of accounts: the newest account's
-/// currency, or GBP when there are none. The import sheet's new account
-/// starts with it.
 pub fn newest_currency(accounts: &[StoredAccount]) -> Currency {
     accounts
         .iter()
@@ -220,15 +182,10 @@ pub fn newest_currency(accounts: &[StoredAccount]) -> Currency {
         .map_or_else(first_currency, |account| account.account.currency())
 }
 
-/// The amount field's placeholder in `currency`: zero with the currency's
-/// decimal places, such as "0.00", "0" or "0.000".
 pub fn amount_placeholder(currency: Option<Currency>) -> String {
     Money::from_minor(0, currency.unwrap_or_else(first_currency)).to_decimal_string()
 }
 
-/// The amount field's prefix for what the currency field holds: the symbol,
-/// the code for a currency with no clear symbol, or nothing while the code
-/// can't be read.
 pub fn amount_prefix(currency_text: &str) -> Option<String> {
     let currency = Currency::new(currency_text.trim()).ok()?;
     Some(
@@ -238,7 +195,6 @@ pub fn amount_prefix(currency_text: &str) -> Option<String> {
     )
 }
 
-/// The currency field's text read as a currency, if it is one.
 pub fn currency_of(text: &str) -> Option<Currency> {
     Currency::new(text.trim()).ok()
 }
@@ -345,7 +301,6 @@ mod tests {
             errors.date.as_deref(),
             Some("31/02/2026 isn\u{2019}t a day in the calendar.")
         );
-        // The amount can't be checked without a currency.
         assert_eq!(errors.amount, None);
     }
 
@@ -383,8 +338,6 @@ mod tests {
     #[test]
     fn rechecking_clears_fixed_fields_and_never_adds_new_errors() {
         let shown = validate(fields("", "XYZ", "", "")).unwrap_err();
-        // The name is fixed, the currency is not, and a half-typed amount
-        // now lacks its date.
         let fresh = validate(fields("Everyday", "XY", "1", "")).unwrap_err();
         let rechecked = shown.recheck(fresh);
         assert_eq!(rechecked.name, None);
@@ -461,7 +414,6 @@ mod tests {
             let account = validate(fields(name, code, "", "")).unwrap();
             ledger.create_account(&account).unwrap();
         }
-        // "Apple" lists first but was added last.
         assert_eq!(currency(&ledger), "JPY");
         assert_eq!(
             newest_currency(&ledger.list_accounts().unwrap().1).code(),

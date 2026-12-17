@@ -1,11 +1,3 @@
-//! Each account's CSV mapping: how the last CSV file imported into it was
-//! read, so the next import starts from it.
-//!
-//! The `csv_mappings` table belongs to this module. A mapping is only saved
-//! by a committed import that carries one ([`crate::ImportSource::csv`]), in
-//! the same write, so cancelling an import never saves one. The ledger
-//! stores a mapping and hands it back; it never reads a file with it.
-
 use std::collections::HashMap;
 
 use rusqlite::{Connection, Row, params};
@@ -16,8 +8,6 @@ use stacktite_core::{
 use crate::{AccountId, Ledger, Result};
 
 impl Ledger {
-    /// Every account's saved CSV mapping, by account. An account no CSV
-    /// file has been imported into has none.
     pub fn csv_mappings(&self) -> Result<HashMap<AccountId, CsvMapping>> {
         self.read(|conn| {
             let mut statement = conn.prepare(
@@ -34,8 +24,6 @@ impl Ledger {
     }
 }
 
-/// Saves `mapping` as `account`'s, replacing any it had. Called inside the
-/// write that commits a CSV import.
 pub(crate) fn save(conn: &Connection, account: AccountId, mapping: &CsvMapping) -> Result<()> {
     let (amount, money_in, money_out) = match mapping.amount {
         AmountColumns::Signed(column) => (Some(column), None, None),
@@ -93,18 +81,10 @@ pub(crate) fn save(conn: &Connection, account: AccountId, mapping: &CsvMapping) 
     Ok(())
 }
 
-/// A column number or row count as SQLite stores it. No file has more
-/// than `i64::MAX` columns or rows, so a larger number, such as a row count
-/// typed into the import sheet, is stored as `i64::MAX`: it still skips
-/// every row.
 fn stored(number: usize) -> i64 {
     i64::try_from(number).unwrap_or(i64::MAX)
 }
 
-/// Reads the mapping from a row of the query in [`Ledger::csv_mappings`],
-/// whose first column is the account. The table's checks keep every row
-/// readable; a row that somehow isn't fails the read rather than being
-/// guessed at.
 fn mapping(row: &Row<'_>) -> rusqlite::Result<CsvMapping> {
     let column = |index: usize| -> rusqlite::Result<usize> {
         let number: i64 = row.get(index)?;
@@ -247,7 +227,6 @@ mod tests {
         Statement::new(StatementAccount::default(), vec![line], vec![print]).unwrap()
     }
 
-    /// A mapping with every optional part set, and split amount columns.
     fn full() -> CsvMapping {
         CsvMapping {
             delimiter: CsvDelimiter::Semicolon,
@@ -270,7 +249,6 @@ mod tests {
         }
     }
 
-    /// The plainest mapping: one signed amount column, nothing optional.
     fn plain() -> CsvMapping {
         CsvMapping {
             delimiter: CsvDelimiter::Tab,
@@ -300,7 +278,6 @@ mod tests {
         let everyday = account(&ledger, "Everyday");
         assert!(ledger.csv_mappings().unwrap().is_empty());
 
-        // An import with no mapping, such as a file that needs none, saves none.
         let preview = ledger.preview_import(everyday, statement("costa")).unwrap();
         ledger.commit_import(&preview, "nov.ofx").unwrap();
         assert!(ledger.csv_mappings().unwrap().is_empty());

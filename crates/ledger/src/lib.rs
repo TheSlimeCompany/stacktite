@@ -1,14 +1,3 @@
-//! The ledger: Stacktite's only data API.
-//!
-//! The GUI, the MCP server and the CLI all go through [`Ledger`]; SQL never leaks
-//! out of this crate. It owns the SQLite schema and its migrations. Several
-//! processes may open the same file at once (the app and one MCP server per AI
-//! client), which SQLite's WAL mode allows. See `docs/adr/0001`.
-//!
-//! Inside one process, [`Ledger`] is a cheap, cloneable handle that any thread may
-//! use. Its connections and the locking between them stay behind it, so frontends
-//! never choose a concurrency policy of their own.
-
 mod accounts;
 mod categories;
 mod csv_mappings;
@@ -47,24 +36,14 @@ pub enum Error {
     SchemaTooNew { found: usize, supported: usize },
     #[error("SQLite could not switch to WAL mode (journal mode is {0:?})")]
     NotWal(String),
-    /// Account names are unique ignoring case, accent encoding, compatibility
-    /// forms and whitespace (see `Ledger::create_account`). `existing` is the
-    /// stored account's name as it was typed.
     #[error("an account named {existing:?} already exists, so {name:?} can't be used")]
     DuplicateAccountName { name: String, existing: String },
-    /// No account has this id.
     #[error("there is no account with id {0}")]
     UnknownAccount(AccountId),
-    /// Category names are unique by the same rule as account names (see
-    /// `Ledger::create_category`). `existing` is the stored category's name
-    /// as it was typed.
     #[error("a category named {existing:?} already exists, so {name:?} can't be used")]
     DuplicateCategoryName { name: String, existing: String },
-    /// No category has this id, perhaps because it was deleted.
     #[error("there is no category with id {0}")]
     UnknownCategory(CategoryId),
-    /// A category can't be deleted while transactions use it. `transactions`
-    /// is how many do, so the app can offer to move them first.
     #[error(
         "the category {name:?} is used by {transactions} {}, so it can't be deleted \
          until {} moved to another category",
@@ -72,16 +51,10 @@ pub enum Error {
         if *.transactions == 1 { "it is" } else { "they are" }
     )]
     CategoryInUse { name: String, transactions: usize },
-    /// No transaction has this id.
     #[error("there is no transaction with id {0}")]
     UnknownTransaction(TransactionId),
-    /// An account's balance, or the total of every account in one currency,
-    /// is too large to hold in minor units.
     #[error("a balance in {0} is too large to hold")]
     BalanceOverflow(stacktite_core::Currency),
-    /// An account holds one currency, so every transaction in it must be in
-    /// that currency. `index` is the zero-based position, in the slice given
-    /// to `insert_transactions`, of the first transaction in another currency.
     #[error(
         "transaction {index} of the batch is in {transaction}, \
          but its account is in {account}"
@@ -91,39 +64,22 @@ pub enum Error {
         account: stacktite_core::Currency,
         transaction: stacktite_core::Currency,
     },
-    /// The account already has a transaction with this fingerprint, which
-    /// must be unique within an account (ADR-0003). `index` is the zero-based
-    /// position, in the slice given to `insert_transactions`, of the
-    /// transaction whose insert failed: for a fingerprint repeated within the
-    /// slice, the later of the two.
     #[error(
         "transaction {index} of the batch has fingerprint {fingerprint:?}, \
          which the account already has"
     )]
     DuplicateFingerprint { index: usize, fingerprint: String },
-    /// A transaction has an empty fingerprint. Every transaction needs one,
-    /// because it is what stops a re-imported file from storing it twice.
     #[error("a transaction has an empty fingerprint")]
     EmptyFingerprint,
-    /// A statement can only be imported into an account in its own
-    /// currency. Nothing is converted.
     #[error("the statement is in {statement}, but its account is in {account}")]
     StatementCurrency {
         account: stacktite_core::Currency,
         statement: stacktite_core::Currency,
     },
-    /// Only a line the preview marked as a possible duplicate can be left out
-    /// of an import. `line` is the line's zero-based position in the file.
     #[error("line {line} of the statement is not a possible duplicate, so it can't be left out")]
     NotAPossibleDuplicate { line: usize },
-    /// Since the import was previewed, a line has come to match the account's
-    /// transactions differently, other than by being imported meanwhile.
-    /// Nothing was written; preview the import again so the user sees it as
-    /// it now stands.
     #[error("the account changed after this import was previewed; preview it again")]
     ImportPreviewOutdated,
-    /// A possible duplicate's fingerprint doesn't end in an occurrence index
-    /// (ADR-0003), so it can't be given the next free one.
     #[error("fingerprint {fingerprint:?} does not end in an occurrence index")]
     MalformedFingerprint { fingerprint: String },
     #[error(transparent)]
@@ -132,88 +88,42 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// How long a write waits for another process's write to finish before failing.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Read connections kept open for reuse once their read finishes. More may be
-/// open at once while many threads read; the extras close when they finish.
 const MAX_IDLE_READERS: usize = 4;
 
-/// A handle to the ledger. Cloning is cheap (one reference count), and every
-/// clone shares the same connections, so hand a clone to each thread or task.
-///
-/// Behind the handle there is one write connection and, for a file, a pool of
-/// read-only connections plus one more that only watches for commits:
-///
-/// - Writes run one at a time per process, each in an `IMMEDIATE` transaction
-///   that exists only for the duration of a synchronous closure. A write can't
-///   be held open across an `await` or a frame, which keeps it short, as
-///   ADR-0001 requires: other processes wait on the same lock.
-/// - Reads run in their own snapshot on a read-only connection, so they never
-///   wait for a write in progress and never see half of one.
-/// - [`revision`](Self::revision) never waits for a write, so polling it stays cheap.
-///
-/// Calls block the calling thread on SQLite, so the UI makes them from the
-/// background executor, not from the main thread.
-///
-/// Code inside a `read` or `write` closure must not call `read` or `write` on any
-/// ledger: that would deadlock, so it panics instead. Helpers that a use case
-/// composes take the closure's `&Connection` or `&Transaction`, never `&Ledger`.
 #[derive(Clone)]
 pub struct Ledger {
     shared: Arc<Shared>,
 }
 
 struct Shared {
-    /// The only connection that writes. Holding this lock owns the write transaction.
     writer: Mutex<Connection>,
-    /// Commits made through `writer`, counted once each has committed.
     own_commits: AtomicU64,
     reads: Reads,
 }
 
-/// Where a ledger's database stood at one moment. Two revisions from the same
-/// ledger (or its clones) are equal only if no commit landed between them, from
-/// this process or any other. Revisions from different ledgers don't compare.
-///
-/// Revisions only compare for equality: they say *that* the data changed, not
-/// how or in which order. Use cases that load data for a view return the
-/// revision they read at, so the view can poll [`Ledger::revision`] and reload
-/// when it differs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Revision {
-    /// SQLite's `data_version` on the watch connection, which moves whenever any
-    /// other connection commits. Always 0 in memory, where no other can exist.
     data_version: i64,
-    /// Covers this process's commits in memory. In a file the watch connection
-    /// already sees them; counting them anyway keeps both backends alike.
     own_commits: u64,
 }
 
 enum Reads {
-    /// Read-only connections to the database file, opened on demand.
     Pool {
         path: PathBuf,
         idle: Mutex<Vec<Connection>>,
-        /// A read-only connection used only to ask for `data_version`, so
-        /// [`Ledger::revision`] never waits for the writer or a reader.
         watch: Mutex<Connection>,
     },
-    /// An in-memory database lives in a single connection, so reads take turns
-    /// with writes on it, with writing switched off while they run.
     Writer,
 }
 
-// Frontends rely on this: the UI moves clones onto background threads and the
-// MCP server may serve tool calls concurrently.
 const _: () = {
     const fn shareable<T: Clone + Send + Sync + 'static>() {}
     shareable::<Ledger>();
 };
 
 impl Ledger {
-    /// Opens the ledger at `path`, creating the file and its directory if needed,
-    /// and brings the schema up to date.
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|source| Error::CreateDir {
@@ -232,7 +142,6 @@ impl Ledger {
         Self::configure(conn, reads)
     }
 
-    /// An in-memory ledger for tests and previews. Nothing is persisted.
     pub fn open_in_memory() -> Result<Self> {
         Self::configure(Connection::open_in_memory()?, Reads::Writer)
     }
@@ -240,7 +149,6 @@ impl Ledger {
     fn configure(mut writer: Connection, reads: Reads) -> Result<Self> {
         writer.busy_timeout(BUSY_TIMEOUT)?;
         writer.pragma_update(None, "foreign_keys", "ON")?;
-        // NORMAL is durable in WAL mode except for the last commits before a power loss.
         writer.pragma_update(None, "synchronous", "NORMAL")?;
         migrations::migrate(&mut writer, migrations::MIGRATIONS)?;
         Ok(Self {
@@ -252,19 +160,11 @@ impl Ledger {
         })
     }
 
-    /// The schema version this database is at.
     pub fn schema_version(&self) -> Result<usize> {
         self.read(migrations::user_version)
     }
 
-    /// The database's current [`Revision`]. It changes with every commit, whether
-    /// it came through this ledger's handles or from another process (such as an
-    /// MCP server). The GUI polls this to know when to refresh. It doesn't wait
-    /// for writes in progress, here or in other processes.
     pub fn revision(&self) -> Result<Revision> {
-        // Neither half needs to be read together with the other: each only moves
-        // after a commit is visible, so the worst a race can do is report a commit
-        // one poll late, never claim one a later read can't see.
         let own_commits = self.shared.own_commits.load(Ordering::Acquire);
         let data_version = match &self.shared.reads {
             Reads::Pool { watch, .. } => {
@@ -278,30 +178,16 @@ impl Ledger {
         })
     }
 
-    /// Runs `write` in one write transaction, committing if it returns `Ok` and
-    /// rolling back if it returns `Err` or panics. Other writes from this process
-    /// wait their turn; a write from another process makes this one wait up to
-    /// [`BUSY_TIMEOUT`] to start.
-    ///
-    /// Do only database work inside `write`: anything slow holds the lock that
-    /// every other process is waiting on.
     pub(crate) fn write<T>(&self, write: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         let _closure = InClosure::enter("write");
         let mut writer = lock(&self.shared.writer);
-        // IMMEDIATE takes the write lock up front, where the busy timeout applies,
-        // instead of failing at once when a read upgrades to a write mid-transaction.
         let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let value = write(&tx)?;
         tx.commit()?;
-        // Only after the commit is visible, so a revision that counts it never
-        // runs ahead of what a read can see.
         self.shared.own_commits.fetch_add(1, Ordering::Release);
         Ok(value)
     }
 
-    /// Runs `read` like [`read`](Self::read) and returns the [`Revision`] taken
-    /// just before it. Every commit after that revision changes the next one, so
-    /// a view holding both never misses a change made during the read.
     pub(crate) fn read_with_revision<T>(
         &self,
         read: impl FnOnce(&Connection) -> Result<T>,
@@ -311,8 +197,6 @@ impl Ledger {
         Ok((revision, value))
     }
 
-    /// Runs `read` against one consistent snapshot of the database. The
-    /// connection can't write: statements that try fail with an error.
     pub(crate) fn read<T>(&self, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let _closure = InClosure::enter("read");
         match &self.shared.reads {
@@ -338,14 +222,6 @@ impl Ledger {
     }
 }
 
-/// Puts the database file in WAL mode, which every process sharing it relies
-/// on (ADR-0001), or fails with [`Error::NotWal`].
-///
-/// WAL mode is stored in the file, so after the first open this is a single
-/// read. Switching a new file can meet another process switching it at the
-/// same moment. SQLite then answers `SQLITE_BUSY` at once instead of calling
-/// the busy handler, because each side holds a lock the other needs, so the
-/// switch is retried here until [`BUSY_TIMEOUT`] has passed.
 fn enable_wal(conn: &Connection) -> Result<()> {
     let mode: String = conn.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
     if mode.eq_ignore_ascii_case("wal") {
@@ -370,13 +246,10 @@ fn enable_wal(conn: &Connection) -> Result<()> {
 }
 
 fn open_reader(path: &Path) -> Result<Connection> {
-    // URI and NO_MUTEX match what `Connection::open` uses for the writer, so a
-    // path is resolved to the same file by every connection.
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY
         | OpenFlags::SQLITE_OPEN_URI
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(path, flags)?;
-    // WAL readers rarely wait, but can while another process recovers the WAL.
     conn.busy_timeout(BUSY_TIMEOUT)?;
     Ok(conn)
 }
@@ -388,22 +261,14 @@ fn in_snapshot<T>(conn: &mut Connection, read: impl FnOnce(&Connection) -> Resul
     Ok(value)
 }
 
-/// Locks `mutex`, recovering it if a thread panicked while holding it. That is
-/// sound for connections: a panic inside a transaction rolls it back on unwind,
-/// so the connection is left as it was before.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 thread_local! {
-    /// Whether this thread is running a `read` or `write` closure.
     static IN_CLOSURE: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Marks this thread as inside a ledger closure for as long as it lives, and
-/// panics if it already was. A nested `read` or `write` would wait on a lock
-/// its own thread holds (always for a write, for a read in memory), so it is
-/// refused on both backends rather than deadlocking on one.
 struct InClosure;
 
 impl InClosure {
@@ -424,8 +289,6 @@ impl Drop for InClosure {
     }
 }
 
-/// Switches a connection to read-only for as long as this guard lives, even if
-/// the read panics.
 struct QueryOnly<'c>(&'c mut Connection);
 
 impl<'c> QueryOnly<'c> {
@@ -437,8 +300,6 @@ impl<'c> QueryOnly<'c> {
 
 impl Drop for QueryOnly<'_> {
     fn drop(&mut self) {
-        // Can't fail on an open connection; if it somehow did, later writes would
-        // fail loudly with "attempt to write a readonly database".
         let _ = self.0.pragma_update(None, "query_only", false);
     }
 }
@@ -457,8 +318,6 @@ impl DerefMut for QueryOnly<'_> {
     }
 }
 
-/// A ledger backed by a real file in a temporary directory, for tests that need
-/// what an in-memory ledger can't give: WAL, several connections, other processes.
 #[cfg(test)]
 pub(crate) struct TempLedger {
     pub ledger: Ledger,
@@ -564,8 +423,6 @@ mod tests {
         Ok(())
     }
 
-    /// A write that inserts one row and stays open on another thread until
-    /// [`commit`](Self::commit) is called.
     struct OpenWrite {
         release: mpsc::Sender<()>,
         thread: thread::JoinHandle<Result<()>>,
@@ -623,7 +480,6 @@ mod tests {
         let app = TempLedger::new();
         let before = app.ledger.revision().unwrap();
 
-        // A second ledger on the same file stands in for an MCP server process.
         let mcp = Ledger::open(&app.path).unwrap();
         create_scratch(&mcp);
 
@@ -635,7 +491,6 @@ mod tests {
         let file = TempLedger::new();
         for app in [file.ledger.clone(), Ledger::open_in_memory().unwrap()] {
             let before = app.revision().unwrap();
-            // Through a clone: every handle shares one revision.
             create_scratch(&app.clone());
             assert_ne!(app.revision().unwrap(), before);
         }
@@ -710,7 +565,6 @@ mod tests {
                 ledger.read(|conn| Ok(conn.execute("INSERT INTO scratch VALUES (1)", [])?));
 
             assert!(matches!(result, Err(Error::Sqlite(_))), "{result:?}");
-            // Writes still work after a read, including a read that failed.
             ledger.write(|tx| insert(tx, 1)).unwrap();
             assert_eq!(scratch_rows(&ledger), 1);
         }
@@ -722,7 +576,6 @@ mod tests {
         create_scratch(&file.ledger);
         let write = OpenWrite::start(&file.ledger);
 
-        // Doesn't wait for the open write, and doesn't see its uncommitted row.
         assert_eq!(scratch_rows(&file.ledger), 0);
 
         write.commit();
@@ -742,7 +595,6 @@ mod tests {
             thread::spawn(move || done.send(poller.revision()).unwrap());
             let during = wait_done.recv_timeout(Duration::from_secs(2));
 
-            // Commit before asserting, so a failure doesn't leave the write hanging.
             write.commit();
             let during = during.expect("revision() waited for the open write");
             assert_eq!(during.unwrap(), before, "an uncommitted write changed it");
@@ -798,7 +650,6 @@ mod tests {
                 );
             }
 
-            // Revision is safe inside a closure, and the ledger still works after.
             ledger
                 .write(|tx| {
                     ledger.revision()?;

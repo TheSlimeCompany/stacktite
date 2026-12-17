@@ -1,14 +1,3 @@
-//! The rules of the import sheet's columns step, apart from GPUI so they are
-//! tested without a window: which column holds what, how the user's choices
-//! become a [`CsvMapping`], and the words and rows the step shows.
-//!
-//! A [`Draft`] is the mapping as the user is building it: a role for each
-//! column of the file and the file's formats. It may be incomplete; only
-//! [`Draft::mapping`] says whether the import can go on. [`read`] does the
-//! step's reading on the background executor: the file's columns with
-//! their titles and first values, and its first rows as the draft reads
-//! them. Nothing here writes.
-
 use stacktite_core::{
     AmountColumns, CsvDelimiter, CsvMapping, Currency, Date, DateOrder, DecimalSeparator, MoneyOut,
     PendingMarker,
@@ -19,18 +8,11 @@ use super::model::{file_message, problem_message};
 use crate::money;
 use crate::places::ledger::MONTHS;
 
-/// How many of a column's values the list shows.
 const FIRST_VALUES: usize = 3;
-/// How many rows after the skipped ones are read for a column's first
-/// values. More than [`FIRST_VALUES`], so a column that is often blank, such
-/// as a memo, still shows some.
 const VALUE_ROWS: usize = 12;
-/// How many rows the step reads with the draft, under the columns.
 pub const SAMPLE_ROWS: usize = 8;
-/// The status that means pending in most bank exports, offered first.
 pub const PENDING: &str = "Pending";
 
-/// What a column of the file holds, as its menu offers it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     Ignore,
@@ -45,7 +27,6 @@ pub enum Role {
 }
 
 impl Role {
-    /// Every role, in the order the menu lists them.
     pub const ALL: [Role; 9] = [
         Role::Ignore,
         Role::Date,
@@ -77,13 +58,9 @@ impl Role {
     }
 }
 
-/// Why a draft can't be read yet, in the words the footer uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Missing {
-    /// No date, payee or amount column: an amount is one Amount column, or
-    /// both a Money in and a Money out.
     Columns,
-    /// A Status column with no value that means pending.
     PendingValue,
 }
 
@@ -96,7 +73,6 @@ impl Missing {
     }
 }
 
-/// A mapping as the user is building it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Draft {
     pub delimiter: CsvDelimiter,
@@ -104,16 +80,11 @@ pub struct Draft {
     pub date_order: DateOrder,
     pub decimal_separator: DecimalSeparator,
     pub money_out: MoneyOut,
-    /// The status that means pending, as typed.
     pub pending_value: String,
-    /// Each column's role, by column. Columns past the end are ignored.
     roles: Vec<Role>,
 }
 
 impl Draft {
-    /// A draft for a file split on `delimiter` with nothing chosen: one row
-    /// of column titles, every column on Ignore, and the formats of a UK
-    /// export, Stacktite's first currency.
     pub fn new(delimiter: CsvDelimiter) -> Self {
         Draft {
             delimiter,
@@ -126,7 +97,6 @@ impl Draft {
         }
     }
 
-    /// The draft a saved mapping makes, so the step opens on it.
     pub fn from_mapping(mapping: &CsvMapping) -> Self {
         let mut draft = Draft {
             delimiter: mapping.delimiter,
@@ -166,25 +136,18 @@ impl Draft {
         draft
     }
 
-    /// The role of `column`.
     pub fn role(&self, column: usize) -> Role {
         self.roles.get(column).copied().unwrap_or(Role::Ignore)
     }
 
-    /// The column holding `role`, if any. Ignore is never asked for.
     pub fn column_of(&self, role: Role) -> Option<usize> {
         self.roles.iter().position(|each| *each == role)
     }
 
-    /// Whether "Money out is" means anything: only a single Amount column
-    /// is read by sign. Money in and Money out are read by column, so the
-    /// menu hides once either is chosen.
     pub fn asks_how_money_out_is_written(&self) -> bool {
         self.column_of(Role::MoneyIn).is_none() && self.column_of(Role::MoneyOut).is_none()
     }
 
-    /// One past the last column with a role, so a mapping saved for a wider
-    /// file still shows every column it uses.
     pub fn width(&self) -> usize {
         self.roles
             .iter()
@@ -192,9 +155,6 @@ impl Draft {
             .map_or(0, |last| last + 1)
     }
 
-    /// Gives `column` `role`. A role sits on one column, so the column that
-    /// held it goes back to Ignore; Amount and Money in or out exclude each
-    /// other the same way.
     pub fn set_role(&mut self, column: usize, role: Role) {
         if role != Role::Ignore {
             let excluded: &[Role] = match role {
@@ -218,7 +178,6 @@ impl Draft {
         self.roles[column] = role;
     }
 
-    /// The mapping the draft makes, or what is missing before it makes one.
     pub fn mapping(&self) -> Result<CsvMapping, Missing> {
         let date_column = self.column_of(Role::Date);
         let payee_column = self.column_of(Role::Payee);
@@ -268,26 +227,13 @@ impl Draft {
     }
 }
 
-/// Where the draft the step shows came from, which decides what choosing
-/// another account does to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
-    /// Nothing chosen yet: a new draft, split on the delimiter detected in
-    /// the file once it is read.
     Fresh,
-    /// An account's saved mapping, untouched since.
     Saved,
-    /// The user has changed something.
     Edited,
 }
 
-/// The draft to show after choosing an account whose saved mapping is
-/// `saved`, or `None` to keep the current one.
-///
-/// An account with saved columns brings them. One without keeps what the
-/// user has set, but not another account's saved columns: those go back to
-/// a fresh draft on the delimiter detected in the file, as a file from a new
-/// bank starts.
 pub fn draft_for_account(
     origin: Origin,
     saved: Option<&CsvMapping>,
@@ -300,8 +246,6 @@ pub fn draft_for_account(
     }
 }
 
-/// What the "Rows to skip" field holds: a whole number of rows, or `None`
-/// for anything else, which the field marks as wrong.
 pub fn rows_to_skip(text: &str) -> Option<usize> {
     let text = text.trim();
     if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
@@ -310,7 +254,6 @@ pub fn rows_to_skip(text: &str) -> Option<usize> {
     text.parse().ok()
 }
 
-/// The separator menu's options, in [`CsvDelimiter::ALL`] order.
 pub fn delimiter_label(delimiter: CsvDelimiter) -> &'static str {
     match delimiter {
         CsvDelimiter::Comma => "Commas",
@@ -319,7 +262,6 @@ pub fn delimiter_label(delimiter: CsvDelimiter) -> &'static str {
     }
 }
 
-/// The date order menu's options.
 pub const DATE_ORDERS: [DateOrder; 3] = [
     DateOrder::DayMonthYear,
     DateOrder::MonthDayYear,
@@ -334,31 +276,24 @@ pub fn date_order_label(order: DateOrder) -> &'static str {
     }
 }
 
-/// The decimal mark menu's options, each with its example.
 pub const DECIMALS: [(DecimalSeparator, &str, &str); 2] = [
     (DecimalSeparator::Point, "Point", "1,234.56"),
     (DecimalSeparator::Comma, "Comma", "1.234,56"),
 ];
 
-/// The money out menu's options, each with its example.
 pub const MONEY_OUT: [(MoneyOut, &str, &str); 2] = [
     (MoneyOut::Negative, "Negative", "\u{2212}4.50"),
     (MoneyOut::Positive, "Positive", "4.50"),
 ];
 
-/// One column of the file, as the step lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Column {
-    /// Its title from the last skipped row, or "Column 3".
     pub title: String,
-    /// Its first few values that aren't blank, trimmed.
     pub values: Vec<String>,
 }
 
-/// One of the first rows, as the draft reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SampleLine {
-    /// A row the import would add.
     Posted {
         line: String,
         date: String,
@@ -366,15 +301,11 @@ pub enum SampleLine {
         memo: Option<String>,
         amount: String,
     },
-    /// A row the file marks as pending, which is left out. Its payee is
-    /// shown as the file writes it, and its date too if it can't be read.
     Pending {
         line: String,
         date: String,
         payee: String,
     },
-    /// A row that can't be read: its date and amount as the file writes
-    /// them, and why.
     Unreadable {
         line: String,
         date: String,
@@ -383,27 +314,15 @@ pub enum SampleLine {
     },
 }
 
-/// What [`read`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Read {
-    /// The delimiter the rows were split on.
     pub delimiter: CsvDelimiter,
-    /// The columns, as wide as the widest row read, or as the draft, if it
-    /// names a column past that.
     pub columns: Vec<Column>,
-    /// The file's rows after the skipped ones, blank rows left out.
     pub rows_in_file: usize,
-    /// The first rows as the draft reads them, once it makes a mapping.
     pub sample: Option<Vec<SampleLine>>,
-    /// How many of the sample's rows can't be read.
     pub unreadable: usize,
 }
 
-/// Reads what the step shows for `draft`: the columns and their first
-/// values, and, if the draft makes a mapping, the first rows read with it
-/// in `currency`. Blocks on parsing, so the view calls it on the
-/// background executor. Returns the sentence to show if the file can't be
-/// read at all.
 pub fn read(bytes: &[u8], draft: &Draft, currency: Currency) -> Result<Read, String> {
     let preview = csv::preview(
         bytes,
@@ -437,9 +356,6 @@ pub fn read(bytes: &[u8], draft: &Draft, currency: Currency) -> Result<Read, Str
     })
 }
 
-/// The columns of `rows`, whose first `header_rows` are skipped: their
-/// titles from the last skipped row and their first values from the rest.
-/// At least `min_width` wide.
 fn columns(rows: &[PreviewRow], header_rows: usize, min_width: usize) -> Vec<Column> {
     let width = rows
         .iter()
@@ -523,7 +439,6 @@ fn sample_line(row: &SampleRow, mapping: &CsvMapping) -> SampleLine {
     }
 }
 
-/// "30 Nov 2026": the sample always shows the year, as the file does.
 fn full_date(date: Date) -> String {
     format!(
         "{} {} {}",
@@ -533,7 +448,6 @@ fn full_date(date: Date) -> String {
     )
 }
 
-/// "CSV · 6 columns · 253 rows in the file", under the file's name.
 pub fn subtitle(read: &Read) -> String {
     let count = |n: usize, one: &str, many: &str| {
         format!(
@@ -549,7 +463,6 @@ pub fn subtitle(read: &Read) -> String {
     )
 }
 
-/// The right end of the sample's head: "1 of these can't be read".
 pub fn unreadable_note(unreadable: usize) -> Option<String> {
     match unreadable {
         0 => None,
@@ -785,18 +698,14 @@ mod tests {
         let saved = harbour_draft().mapping().unwrap();
         let semicolons = CsvDelimiter::Semicolon;
 
-        // An account with saved columns always brings them.
         for origin in [Origin::Fresh, Origin::Saved, Origin::Edited] {
             let (draft, origin) = draft_for_account(origin, Some(&saved), semicolons).unwrap();
             assert_eq!(draft.mapping().as_ref(), Ok(&saved));
             assert_eq!(origin, Origin::Saved);
         }
-        // One without drops another account's columns for the file's own
-        // delimiter...
         let (draft, origin) = draft_for_account(Origin::Saved, None, semicolons).unwrap();
         assert_eq!(draft, Draft::new(semicolons));
         assert_eq!(origin, Origin::Fresh);
-        // ...but keeps what the user set, and a fresh draft as it is.
         assert_eq!(draft_for_account(Origin::Edited, None, semicolons), None);
         assert_eq!(draft_for_account(Origin::Fresh, None, semicolons), None);
     }
@@ -844,7 +753,6 @@ mod tests {
             ]
         );
         assert_eq!(read.columns[5].values[0], "2,148.36");
-        // Blank cells are passed over for the next value.
         assert_eq!(
             read.columns[2].values,
             ["CARD 4821", "CARD 4821", "CONTACTLESS"]

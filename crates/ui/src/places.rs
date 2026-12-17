@@ -1,15 +1,3 @@
-//! The app's four places, Home, Ledger, Trends and Accounts, and the
-//! keyboard shortcuts that open them.
-//!
-//! There are exactly four. A fifth is a design change, not a code decision
-//! (the "Nav · four items" board in Paper), so [`Place::ALL`] is the whole list
-//! and the tests hold it to four. Review is a sheet that opens over any place,
-//! and Import and Settings are actions, so none of them is a place.
-//!
-//! This module holds what a place is and how the keyboard reaches it, and
-//! nothing here draws: the sidebar and the shell do that. A place that has
-//! its own view keeps it in a submodule, such as [`accounts`] and [`ledger`].
-
 pub mod accounts;
 pub mod ledger;
 
@@ -17,21 +5,8 @@ use gpui::{Action, KeyBinding, actions};
 
 use crate::icon::Icon;
 
-actions!(
-    places,
-    [
-        /// Opens Home (⌘1, or Ctrl+1 off macOS).
-        OpenHome,
-        /// Opens the Ledger (⌘2, or Ctrl+2 off macOS).
-        OpenLedger,
-        /// Opens Trends (⌘3, or Ctrl+3 off macOS).
-        OpenTrends,
-        /// Opens Accounts (⌘4, or Ctrl+4 off macOS).
-        OpenAccounts,
-    ]
-);
+actions!(places, [OpenHome, OpenLedger, OpenTrends, OpenAccounts,]);
 
-/// One of the app's four places, in the order the sidebar lists them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Place {
     Home,
@@ -41,13 +16,10 @@ pub enum Place {
 }
 
 impl Place {
-    /// Every place, in sidebar order. The shortcut digit is the position here plus one.
     pub const ALL: [Place; 4] = [Place::Home, Place::Ledger, Place::Trends, Place::Accounts];
 
-    /// The place the app opens on.
     pub const FIRST: Place = Place::Home;
 
-    /// The place's name, as the sidebar and the title area show it.
     pub fn title(self) -> &'static str {
         match self {
             Place::Home => "Home",
@@ -57,7 +29,6 @@ impl Place {
         }
     }
 
-    /// The place's icon in the sidebar.
     pub fn icon(self) -> Icon {
         match self {
             Place::Home => Icon::Home,
@@ -67,12 +38,10 @@ impl Place {
         }
     }
 
-    /// The digit of the place's shortcut, 1 to 4.
     pub fn digit(self) -> usize {
         self.index() + 1
     }
 
-    /// The place's position in [`Place::ALL`].
     pub fn index(self) -> usize {
         Place::ALL
             .iter()
@@ -80,18 +49,14 @@ impl Place {
             .expect("every place is in ALL")
     }
 
-    /// The place below this one in the sidebar, or this one if it is the last.
-    /// ↓ moves keyboard focus here; it stops at the end rather than wrapping.
     pub fn below(self) -> Place {
         Place::ALL[(self.index() + 1).min(Place::ALL.len() - 1)]
     }
 
-    /// The place above this one in the sidebar, or this one if it is the first.
     pub fn above(self) -> Place {
         Place::ALL[self.index().saturating_sub(1)]
     }
 
-    /// The action that opens this place.
     pub fn open_action(self) -> Box<dyn Action> {
         match self {
             Place::Home => Box::new(OpenHome),
@@ -102,15 +67,10 @@ impl Place {
     }
 }
 
-/// Registers the shortcuts that open each place. Call it once at start-up.
-///
-/// They are bound in no key context, so they work wherever focus is,
-/// including inside a text input, which binds no digits.
 pub fn bind_keys(cx: &mut gpui::App) {
     cx.bind_keys(key_bindings(cfg!(target_os = "macos")));
 }
 
-/// ⌘1–⌘4 on macOS, Ctrl+1–4 elsewhere, one per place in sidebar order.
 fn key_bindings(macos: bool) -> Vec<KeyBinding> {
     let keys: [&'static str; 4] = if macos {
         ["cmd-1", "cmd-2", "cmd-3", "cmd-4"]

@@ -1,30 +1,17 @@
-//! Accounts: the places money is held, such as a current account or a credit
-//! card. Every transaction will belong to exactly one account.
-//!
-//! This module only holds and checks an account's details. The ledger stores
-//! accounts, gives them ids and enforces that names are unique.
-
 use std::fmt;
 
 use crate::name::{NameProblem, check_name};
 use crate::{Currency, Date, Money};
 
-/// What sort of account it is. Only these four exist: the ledger's schema
-/// refuses any other value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum AccountKind {
-    /// An everyday bank account that payments go in and out of.
     Current,
-    /// A savings account.
     Savings,
-    /// A credit card. Its balance is usually negative: money owed.
     CreditCard,
-    /// Physical cash, such as a wallet.
     Cash,
 }
 
 impl AccountKind {
-    /// Every kind, in the order the app lists them.
     pub const ALL: [AccountKind; 4] = [
         AccountKind::Current,
         AccountKind::Savings,
@@ -32,8 +19,6 @@ impl AccountKind {
         AccountKind::Cash,
     ];
 
-    /// The stable code the ledger stores, such as `"credit_card"`. These
-    /// codes are part of the schema: never change one.
     pub fn code(self) -> &'static str {
         match self {
             AccountKind::Current => "current",
@@ -43,7 +28,6 @@ impl AccountKind {
         }
     }
 
-    /// The kind with this stored code, or `None` if no kind has it.
     pub fn from_code(code: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|kind| kind.code() == code)
     }
@@ -55,37 +39,16 @@ impl fmt::Display for AccountKind {
     }
 }
 
-/// What an account held at the end of a given day: the account's starting
-/// point.
-///
-/// Because it is the balance at the end of [`on`](Self::on), it already
-/// includes every transaction on or before that day. An account's balance is
-/// its opening balance plus only the transactions posted after that day.
-/// Transactions on or before the opening day can still be stored, but they
-/// are left out of the balance.
-///
-/// An account with no opening balance has no starting point. Its balance is
-/// then the sum of all its transactions, and it is reported as having no
-/// starting point, so a view can say the figure is only a running total.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct OpeningBalance {
-    /// The amount, in the account's own currency. Negative for money owed.
     pub amount: Money,
-    /// The day the amount applies on, at the end of that day.
     pub on: Date,
 }
 
-/// Why an [`Account`] could not be built.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum AccountError {
-    /// The name is empty or holds only whitespace, control characters and
-    /// invisible characters, so there is nothing to see.
     #[error("an account needs a name")]
     EmptyName,
-    /// The name holds a character that has no place in a name: a control
-    /// character, a line break or an invisible character (see
-    /// [`Account::new`]). The character is given so the message can say
-    /// which one, since an invisible one can't be seen.
     #[error(
         "an account name can't contain U+{:04X}, a control, line break or invisible character",
         u32::from(*.0)
@@ -98,14 +61,6 @@ pub enum AccountError {
     },
 }
 
-/// An account's details: its name, kind, currency and optional opening
-/// balance.
-///
-/// Construction checks them, so every `Account` has a non-blank name with no
-/// surrounding whitespace and no hidden characters (see [`Account::new`]),
-/// and an opening balance (if any) in the account's own currency. An
-/// account holds one currency; it never mixes amounts in different
-/// currencies.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Account {
     name: String,
@@ -115,28 +70,6 @@ pub struct Account {
 }
 
 impl Account {
-    /// Builds an account. Whitespace around `name` is trimmed; nothing else
-    /// about the name is changed.
-    ///
-    /// Fails with [`AccountError::EmptyName`] if the name holds nothing but
-    /// whitespace and hidden characters, and with
-    /// [`AccountError::HiddenCharacter`] if it holds a hidden character
-    /// anywhere else. Hidden characters are control characters (Unicode
-    /// category Cc, such as NUL, or a tab or line feed inside the name), the
-    /// line and paragraph separators (U+2028, U+2029), and the invisible
-    /// characters U+00AD soft hyphen, U+200B zero-width space, U+2060 word
-    /// joiner and U+FEFF byte-order mark. They are refused rather than
-    /// removed, so the stored name is what the user typed, and two names
-    /// that look the same can't differ by one. Category names follow the
-    /// same rules.
-    ///
-    /// Other format characters are allowed, because some writing relies on
-    /// them: the zero-width joiner and non-joiner (U+200D, U+200C) join
-    /// emoji and shape Persian and Indic text, and the bidirectional marks
-    /// order mixed Arabic, Hebrew and Latin text.
-    ///
-    /// Also fails if the opening balance is in a currency other than
-    /// `currency`.
     pub fn new(
         name: &str,
         kind: AccountKind,
@@ -163,7 +96,6 @@ impl Account {
         })
     }
 
-    /// The name, trimmed, as the user typed it otherwise.
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -176,8 +108,6 @@ impl Account {
         self.currency
     }
 
-    /// The opening balance, or `None` if the account has none. `None` is not
-    /// the same as a balance of zero: it means no starting point was given.
     pub fn opening_balance(&self) -> Option<OpeningBalance> {
         self.opening_balance
     }

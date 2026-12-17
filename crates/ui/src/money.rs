@@ -1,22 +1,7 @@
-//! How the app writes amounts: a currency symbol or code, thousands grouped
-//! with commas, and a true minus sign (U+2212) for money out, as in
-//! "−£1,204.62".
-//!
-//! The digits always come from [`Money::to_decimal_string`], the canonical
-//! amount, so the app shows the same figure the ledger and the MCP server
-//! report; this module only decorates it. It also reads amounts a person
-//! types, which may be grouped and may use either minus sign.
-//!
-//! This module formats and parses text only. It must not draw anything.
-
 use stacktite_core::{Currency, Money, ParseAmountError};
 
-/// The minus sign the design uses for negative amounts.
 pub const MINUS: char = '\u{2212}';
 
-/// The symbol written before amounts in `currency`, for the currencies whose
-/// symbol can't be mistaken for another's. Any other currency is written
-/// with its code, so "$" always means US dollars.
 pub fn symbol(currency: Currency) -> Option<&'static str> {
     match currency.code() {
         "GBP" => Some("£"),
@@ -27,7 +12,6 @@ pub fn symbol(currency: Currency) -> Option<&'static str> {
     }
 }
 
-/// What goes before the digits: the symbol, or the code and a space.
 fn prefix(currency: Currency) -> String {
     match symbol(currency) {
         Some(symbol) => symbol.to_owned(),
@@ -35,8 +19,6 @@ fn prefix(currency: Currency) -> String {
     }
 }
 
-/// `money` as the app shows it: "£2,148.36", "−£1,204.62", "¥1,000",
-/// "CHF 12.50", "KWD 1.234". Zero has no sign.
 pub fn format(money: Money) -> String {
     let canonical = money.to_decimal_string();
     let (negative, digits) = match canonical.strip_prefix('-') {
@@ -60,7 +42,6 @@ pub fn format(money: Money) -> String {
     text
 }
 
-/// `whole`, a run of ASCII digits, with a comma between each group of three.
 pub(crate) fn group(whole: &str) -> String {
     let mut grouped = String::with_capacity(whole.len() + whole.len() / 3);
     for (index, digit) in whole.chars().enumerate() {
@@ -72,14 +53,10 @@ pub(crate) fn group(whole: &str) -> String {
     grouped
 }
 
-/// Why typed text is not an amount.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AmountError {
-    /// It isn't a number the app can read.
     NotANumber,
-    /// It has more decimal places than the currency allows.
     TooPrecise { currency: Currency },
-    /// It is too large to store.
     TooLarge,
 }
 
@@ -102,12 +79,6 @@ impl std::fmt::Display for AmountError {
     }
 }
 
-/// Reads an amount typed into a money field, in `currency`.
-///
-/// Accepts what a person types: surrounding spaces, a leading `-`, `−`
-/// (U+2212) or `+`, and commas between groups of three digits
-/// (`1,234,567.89`). A comma anywhere else is refused rather than guessed
-/// at, so `10,50` is never read as a thousand and fifty.
 pub fn parse_amount(text: &str, currency: Currency) -> Result<Money, AmountError> {
     let text = text.trim();
     let (negative, unsigned) = match text.chars().next() {
@@ -115,8 +86,6 @@ pub fn parse_amount(text: &str, currency: Currency) -> Result<Money, AmountError
         Some('+') => (false, &text[1..]),
         _ => (false, text),
     };
-    // `Money::from_decimal` reads a sign of its own, so a second one is
-    // refused here rather than read as `+-20`.
     if unsigned.starts_with(['+', '-', MINUS]) {
         return Err(AmountError::NotANumber);
     }
@@ -141,9 +110,6 @@ pub fn parse_amount(text: &str, currency: Currency) -> Result<Money, AmountError
     })
 }
 
-/// `whole` with its grouping commas removed, or `None` if it has a comma that
-/// doesn't sit between groups of three digits. Whether the digits are digits
-/// is left to [`Money::from_decimal`].
 fn ungroup(whole: &str) -> Option<String> {
     if !whole.contains(',') {
         return Some(whole.to_owned());

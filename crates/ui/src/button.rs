@@ -1,23 +1,3 @@
-//! Buttons, drawn to the Buttons board in Paper: a primary (accent fill) for
-//! the one next step on a surface, and a quiet one (hairline only) for
-//! everything else.
-//!
-//! Both are [`theme::SPACING_CONTROL`] tall with a 13px label. Empty states
-//! use the large size, [`theme::SPACING_CONTROL_LG`] with a 14px label
-//! ([`Button::large`]); nothing else does. Hover darkens
-//! the primary and gives the quiet one a surface fill; pressing goes one step
-//! further. Keyboard focus draws the 2px accent-text ring outside the button,
-//! with a 2px gap in the ground colour. A button with a key shows it: in a
-//! cap at the primary's right edge, as faint text on a quiet one. The key is
-//! only shown here; whoever owns the shortcut binds it.
-//!
-//! Labels are verbs that say what happens ("Add account"), never "OK".
-//! A disabled button shows at [`theme::OPACITY_DISABLED`] and does nothing.
-//!
-//! The view that owns a button keeps its [`FocusHandle`], so focus survives
-//! from one frame to the next. ↵ and space press a focused button. Call
-//! [`bind_keys`] once at start-up.
-
 use std::rc::Rc;
 
 use gpui::{
@@ -28,18 +8,10 @@ use gpui::{
 use crate::icon::Icon;
 use crate::theme;
 
-/// The key context a focused button's keys live in.
 pub const KEY_CONTEXT: &str = "Button";
 
-actions!(
-    button,
-    [
-        /// Presses the focused button, as a click would.
-        Press,
-    ]
-);
+actions!(button, [Press,]);
 
-/// Registers ↵ and space for focused buttons. Call it once at start-up.
 pub fn bind_keys(cx: &mut App) {
     let context = Some(KEY_CONTEXT);
     cx.bind_keys([
@@ -48,18 +20,14 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
-/// Which of the board's variants a button is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Variant {
-    /// Accent fill, on-accent 13/500. One per surface, for the next step.
     Primary,
-    /// Hairline only, ink-2 13. The default.
     Quiet,
 }
 
 type Handler = Rc<dyn Fn(&mut Window, &mut App)>;
 
-/// A button. Build it with [`Button::primary`] or [`Button::quiet`].
 #[derive(IntoElement)]
 pub struct Button {
     id: ElementId,
@@ -74,7 +42,6 @@ pub struct Button {
 }
 
 impl Button {
-    /// A primary button: the one next step on its surface.
     pub fn primary(
         id: impl Into<ElementId>,
         label: impl Into<SharedString>,
@@ -83,7 +50,6 @@ impl Button {
         Self::new(id, Variant::Primary, label, focus)
     }
 
-    /// A quiet button, for every other action.
     pub fn quiet(
         id: impl Into<ElementId>,
         label: impl Into<SharedString>,
@@ -111,19 +77,16 @@ impl Button {
         }
     }
 
-    /// An icon before the label, 14px in muted, as on "Add an account".
     pub fn icon(mut self, icon: Icon) -> Self {
         self.icon = Some(icon);
         self
     }
 
-    /// The key that also does this, shown after the label, such as "esc".
     pub fn key(mut self, key: impl Into<SharedString>) -> Self {
         self.key = Some(key.into());
         self
     }
 
-    /// The large size, for the one primary in an empty state.
     pub fn large(mut self) -> Self {
         self.large = true;
         self
@@ -134,18 +97,14 @@ impl Button {
         self
     }
 
-    /// What a click, ↵ or space does.
     pub fn on_press(mut self, handler: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_press = Some(Rc::new(handler));
         self
     }
 }
 
-/// Size of the icon before a label, from the "Add an account" button.
 const ICON: gpui::Pixels = px(14.);
-/// Height of the key cap on a primary button, from the board.
 const KEY_CAP: gpui::Pixels = px(18.);
-/// Height of the key cap on a large primary button, from the First run screen.
 const KEY_CAP_LG: gpui::Pixels = px(20.);
 
 impl RenderOnce for Button {
@@ -267,7 +226,6 @@ impl RenderOnce for Button {
     }
 }
 
-/// A shadow with no blur or offset: an edge or a ring.
 fn ring(colour: impl Into<Hsla>, spread: f32, inset: bool) -> BoxShadow {
     BoxShadow {
         color: colour.into(),
@@ -278,8 +236,6 @@ fn ring(colour: impl Into<Hsla>, spread: f32, inset: bool) -> BoxShadow {
     }
 }
 
-/// The shadows a button has at rest: the primary's 1px top highlight, the
-/// quiet one's hairline edge.
 fn resting_shadow(variant: Variant) -> Vec<BoxShadow> {
     match variant {
         Variant::Primary => vec![BoxShadow {
@@ -290,10 +246,6 @@ fn resting_shadow(variant: Variant) -> Vec<BoxShadow> {
     }
 }
 
-/// The shadows of a focused button: the quiet one keeps its hairline, and
-/// both get the 2px accent-text ring outside a 2px gap in ground. The ring
-/// is listed first because GPUI paints later shadows on top, so the gap
-/// covers its inner half.
 fn focus_shadow(variant: Variant) -> Vec<BoxShadow> {
     let mut shadows = vec![
         ring(theme::COLOR_ACCENT_TEXT, 4., false),

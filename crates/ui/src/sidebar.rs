@@ -1,37 +1,3 @@
-//! The sidebar, drawn to the "Nav · four items" board in Paper: the wordmark,
-//! the four places and the foot.
-//!
-//! Each place is an item. The current place has the surface-hover fill and a
-//! top highlight, with its label in medium ink: "you are here", not the accent
-//! of a selection. Hovering another item gives it the surface fill and inks its
-//! label and icon. Keyboard focus draws a 2px accent-text ring inside the
-//! item, which replaces the highlight on the current one.
-//!
-//! The keyboard follows the board's rules: Tab reaches the nav, landing on
-//! the current place; ↑ and ↓ move focus between items without opening them;
-//! ↵ opens the focused one. Only one item is a tab stop at a time, so Tab
-//! leaves the nav rather than walking through it.
-//!
-//! The foot keeps the board's layout: actions stacked at the bottom above the
-//! status lines. "Import a file" is the only action so far; Review and
-//! Settings join it when they do something, in a later release. An action
-//! is its own tab stop and presses with ↵ or space, as a button does. Like
-//! the places, it doesn't print its shortcut (⌘I).
-//!
-//! The board's window controls draw only on macOS, in a title bar merged into
-//! the window. The app keeps the system title bar on every platform for now,
-//! so the sidebar draws none.
-//!
-//! The items don't print their ⌘1–⌘4 shortcuts: the labels cluttered the nav,
-//! so the shortcuts are left to be discovered. They work all the same.
-//!
-//! The actions only dispatch: opening the import sheet belongs to the shell,
-//! so the action and ⌘I take one path.
-//!
-//! This module draws the sidebar and moves focus within it. Which place is
-//! open belongs to the shell: a click or ↵ dispatches the same action as the
-//! place's shortcut, so every way of opening a place takes one path.
-
 use gpui::{
     App, BoxShadow, FocusHandle, IntoElement, KeyBinding, Pixels, RenderOnce, SharedString, Window,
     actions, div, point, prelude::*, px,
@@ -43,27 +9,13 @@ use crate::icon::Icon;
 use crate::places::Place;
 use crate::theme;
 
-/// The key context the nav's arrow and Enter bindings live in.
 pub const KEY_CONTEXT: &str = "Nav";
 
-/// Size of the mark beside the wordmark, from the board's wordmark rule.
 const MARK: Pixels = px(18.);
-/// Size of the icon on the storage line, from the board.
 const STATUS_ICON: Pixels = px(13.);
 
-actions!(
-    nav,
-    [
-        /// Moves keyboard focus to the item above.
-        FocusAbove,
-        /// Moves keyboard focus to the item below.
-        FocusBelow,
-        /// Opens the focused item's place.
-        OpenFocused,
-    ]
-);
+actions!(nav, [FocusAbove, FocusBelow, OpenFocused,]);
 
-/// Registers the nav's keys: ↑, ↓ and ↵. Call it once at start-up.
 pub fn bind_keys(cx: &mut App) {
     let context = Some(KEY_CONTEXT);
     cx.bind_keys([
@@ -73,20 +25,15 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
-/// The sidebar. The shell keeps the focus handles, one per place in
-/// [`Place::ALL`] order, so focus survives from one frame to the next.
 #[derive(IntoElement)]
 pub struct Sidebar {
     current: Place,
     focus: [FocusHandle; 4],
     import: FocusHandle,
-    /// Why the last import couldn't start, shown in the foot until the next.
     import_failure: Option<SharedString>,
 }
 
 impl Sidebar {
-    /// A sidebar showing `current` as the open place. `import` is the focus
-    /// handle of the foot's "Import a file" action.
     pub fn new(current: Place, focus: [FocusHandle; 4], import: FocusHandle) -> Self {
         Sidebar {
             current,
@@ -96,15 +43,12 @@ impl Sidebar {
         }
     }
 
-    /// Shows why the last import couldn't start, such as a file picker that
-    /// failed to open, under the actions.
     pub fn import_failure(mut self, failure: Option<SharedString>) -> Self {
         self.import_failure = failure;
         self
     }
 }
 
-/// The place whose item has keyboard focus, if any.
 fn focused_place(focus: &[FocusHandle; 4], window: &Window) -> Option<Place> {
     Place::ALL
         .into_iter()
@@ -112,8 +56,6 @@ fn focused_place(focus: &[FocusHandle; 4], window: &Window) -> Option<Place> {
         .find_map(|(place, handle)| handle.is_focused(window).then_some(place))
 }
 
-/// The item Tab lands on: the focused one while the nav has focus, otherwise
-/// the current place.
 fn tab_stop(current: Place, focused: Option<Place>) -> Place {
     focused.unwrap_or(current)
 }
@@ -177,8 +119,6 @@ impl RenderOnce for Sidebar {
     }
 }
 
-/// The mark in ink at 18px, a 4px gap, then "Stacktite" in JetBrains Mono at
-/// title size. The board also tracks it +0.08em, which waits on GPUI.
 fn wordmark() -> impl IntoElement {
     div()
         .flex()
@@ -197,7 +137,6 @@ fn wordmark() -> impl IntoElement {
         )
 }
 
-/// One place in the nav: icon and label, 32px tall.
 fn item(place: Place, current: bool, tab_stop: bool, focus: &FocusHandle) -> impl IntoElement {
     let group = SharedString::from(format!("nav-item-{}", place.digit()));
     let icon_colour = if current {
@@ -257,8 +196,6 @@ fn item(place: Place, current: bool, tab_stop: bool, focus: &FocusHandle) -> imp
         )
 }
 
-/// The foot: actions at the bottom, above a hairline and the status lines.
-/// Each action is 32px tall and they sit 2px apart.
 fn foot(import: &FocusHandle, import_failure: Option<SharedString>) -> impl IntoElement {
     let actions = div()
         .flex()
@@ -299,9 +236,6 @@ fn foot(import: &FocusHandle, import_failure: Option<SharedString>) -> impl Into
         .child(status)
 }
 
-/// One action in the foot, from the board's "Action · Import a file": a
-/// muted icon and an ink-2 label, inked on hover, with the items' focus
-/// ring. A click, ↵ or space runs `run`.
 fn action(
     id: &'static str,
     icon: Icon,
@@ -345,8 +279,6 @@ fn action(
         )
 }
 
-/// "Stored on this computer", which is all that is true today. The board
-/// allows "Encrypted" only once database encryption ships.
 fn storage_line() -> impl IntoElement {
     div()
         .flex()
@@ -360,7 +292,6 @@ fn storage_line() -> impl IntoElement {
         .child("Stored on this computer")
 }
 
-/// The current item's 1px highlight along its top edge.
 fn top_highlight() -> BoxShadow {
     BoxShadow {
         color: theme::COLOR_HIGHLIGHT.into(),
@@ -371,7 +302,6 @@ fn top_highlight() -> BoxShadow {
     }
 }
 
-/// The 2px accent-text keyboard focus ring, inside the item.
 fn focus_ring() -> BoxShadow {
     BoxShadow {
         color: theme::COLOR_ACCENT_TEXT.into(),

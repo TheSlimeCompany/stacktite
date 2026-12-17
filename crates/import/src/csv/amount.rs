@@ -1,40 +1,17 @@
-//! Reads the amounts in a CSV file's amount columns, written the way the
-//! mapping says, into exact [`Money`].
-//!
-//! Amounts never pass through a float: the text is normalised to a plain
-//! decimal such as `-1234.56` and handed to [`Money::from_decimal`].
-
 use stacktite_core::{Currency, DecimalSeparator, Money, ParseAmountError};
 
-/// Why an amount cell could not be read.
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
 pub enum AmountError {
-    /// The text is not an amount written with the mapped decimal separator.
     #[error("{0:?} is not an amount written with the mapped decimal separator")]
     Malformed(String),
-    /// The text is an amount, but not one the currency can hold exactly.
     #[error(transparent)]
     Money(#[from] ParseAmountError),
 }
 
-/// Currency symbols accepted before or after an amount, such as `£4.50` or
-/// `4,50 €`. The currency's own code (`4.50 GBP`) is accepted too. Nothing
-/// checks that the symbol matches the currency: `$` alone names a dozen.
 const SYMBOLS: [char; 15] = [
     '£', '€', '$', '¥', '₹', '₩', '₽', '₺', '₪', '₱', '฿', '₦', '₴', '₫', '¢',
 ];
 
-/// Reads an amount such as `-1,234.56`, `1.234,56-`, `(4.50)`, `£4.50` or
-/// `4,50 EUR` in `currency`, with `separator` between the whole and
-/// fractional parts.
-///
-/// The sign is a leading `+`, `-` or `−` (U+2212), a trailing `+` or `-`, or
-/// brackets round the amount, and may sit inside or outside a currency
-/// symbol. The thousands separator is the other of `.` and `,`, a space of
-/// any width, or `'`; one kind per amount, between groups of exactly three
-/// digits, so `1,23.45` and a decimal comma misread as a thousands separator
-/// (`4,50` with [`DecimalSeparator::Point`]) are refused. Surrounding
-/// whitespace is ignored.
 pub(super) fn parse_amount(
     text: &str,
     separator: DecimalSeparator,
@@ -50,9 +27,6 @@ pub(super) fn parse_amount(
         negative = true;
         signed = true;
     }
-    // A sign and a currency symbol come in either order at each end:
-    // `-£4.50`, `£-4.50`, `4.50- €`, `4.50 €-`. One sign in all, and at most
-    // one symbol at each end.
     rest = take_sign(rest, leading_sign, &mut negative, &mut signed);
     rest = strip_currency_prefix(rest, currency).trim();
     rest = take_sign(rest, leading_sign, &mut negative, &mut signed);
@@ -91,8 +65,6 @@ pub(super) fn parse_amount(
     })
 }
 
-/// Removes the sign `find` finds in `text`, unless the amount already has
-/// one, and records whether it was negative.
 fn take_sign<'a>(
     text: &'a str,
     find: fn(&'a str) -> Option<(bool, &'a str)>,
@@ -112,8 +84,6 @@ fn take_sign<'a>(
     }
 }
 
-/// A leading `-`, `−` (U+2212) or `+`, as whether it is negative and the
-/// text after it.
 fn leading_sign(text: &str) -> Option<(bool, &str)> {
     let first = text.chars().next()?;
     match first {
@@ -123,7 +93,6 @@ fn leading_sign(text: &str) -> Option<(bool, &str)> {
     }
 }
 
-/// A trailing `-` or `+`, as whether it is negative and the text before it.
 fn trailing_sign(text: &str) -> Option<(bool, &str)> {
     if let Some(before) = text.strip_suffix('-') {
         Some((true, before))
@@ -144,16 +113,10 @@ fn strip_currency_suffix(text: &str, currency: Currency) -> &str {
         .unwrap_or(text)
 }
 
-/// The digits of a whole part such as `1,234,567`, with its thousands
-/// separators removed, or `None` if it holds anything but digits and one
-/// kind of separator, or if a separator isn't between groups of three
-/// digits. An empty whole part gives an empty string.
 fn ungroup(whole: &str, grouping: &[char]) -> Option<String> {
     let is_group_separator = |c: char| grouping.contains(&c) || c.is_whitespace();
     let mut separator = None;
     for c in whole.chars().filter(|&c| is_group_separator(c)) {
-        // All whitespace counts as one kind: a space, a no-break space or a
-        // thin space.
         let kind = if c.is_whitespace() { ' ' } else { c };
         if separator.is_some_and(|s| s != kind) {
             return None;

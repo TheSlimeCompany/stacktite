@@ -45,7 +45,6 @@ fn run() -> Result<ExitCode> {
     }
 }
 
-/// `$XDG_DATA_HOME/stacktite/stacktite.db` on Linux; the platform equivalent elsewhere.
 fn database_path() -> Result<PathBuf> {
     let dirs = directories::ProjectDirs::from("", "", "stacktite")
         .context("could not find a home directory for the data file")?;

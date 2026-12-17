@@ -1,10 +1,4 @@
-/* The design tokens of the stacktite Paper file, exported with the Paper MCP
-   tool get_tokens (format "css") on 2026-12-12, token content hash 29569a40.
-   https://app.paper.design/file/01M9KXSZTZJCSFPMXKHQN434RN/p-1-0
-
-   src/theme.rs holds one constant per token here, and its tests check the two
-   agree. When the tokens change in Paper, export them again over this file and
-   update theme.rs until the tests pass. */
+/* https://app.paper.design/file/01M9KXSZTZJCSFPMXKHQN434RN/p-1-0 */
 :root {
   --color-ground: #020203;
   --color-sidebar: #080A0C;
