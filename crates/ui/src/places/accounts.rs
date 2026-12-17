@@ -1,25 +1,3 @@
-//! The Accounts place: every account with its balance, and the form that
-//! adds one.
-//!
-//! The list follows the "Account row" board in Paper, with the columns the
-//! ledger can fill today: the account, its kind and currency on the second
-//! line, and its balance. The board's Last import and Statement columns, and
-//! its bank and last four digits, wait until the ledger records them, so no
-//! column says the same thing on every row. Below the rows, one total per
-//! currency: amounts in different currencies are never added together.
-//!
-//! "Add an account" opens the form in place, under the list, as on the
-//! Accounts screen in Paper. Its rules live in [`form`]. ↵ in any of its
-//! fields adds the account, and esc closes it.
-//!
-//! With no accounts the place shows the "nothing yet" empty state, whose one
-//! button opens the form.
-//!
-//! The view loads on the background executor and keeps only a small view
-//! model. It observes the app's [`LedgerWatch`] and reloads when another
-//! process (or this one) has written, so an account added anywhere shows up
-//! here. It adds accounts through the watch, so the list reloads at once.
-
 pub mod form;
 
 use gpui::{
@@ -38,18 +16,10 @@ use crate::segmented::Segmented;
 use crate::theme;
 use crate::watch::{Freshness, LedgerWatch};
 
-/// The key context the form's own keys live in.
 pub const FORM_KEY_CONTEXT: &str = "AccountForm";
 
-actions!(
-    accounts,
-    [
-        /// Closes the "Add account" form without adding anything.
-        CancelAccount,
-    ]
-);
+actions!(accounts, [CancelAccount,]);
 
-/// Registers the form's keys: esc closes it. Call it once at start-up.
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([KeyBinding::new(
         "escape",
@@ -58,7 +28,6 @@ pub fn bind_keys(cx: &mut App) {
     )]);
 }
 
-/// What an account kind is called in the app.
 pub fn kind_name(kind: AccountKind) -> &'static str {
     match kind {
         AccountKind::Current => "Current account",
@@ -68,7 +37,6 @@ pub fn kind_name(kind: AccountKind) -> &'static str {
     }
 }
 
-/// A kind's label in the form's segmented control, where space is short.
 pub(crate) fn kind_label(kind: AccountKind) -> &'static str {
     match kind {
         AccountKind::Current => "Current",
@@ -78,29 +46,23 @@ pub(crate) fn kind_label(kind: AccountKind) -> &'static str {
     }
 }
 
-/// One account as the list shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
     name: SharedString,
-    /// The second line: kind, currency, and whether the balance has a
-    /// starting point.
     detail: SharedString,
     balance: SharedString,
 }
 
-/// One currency's total under the list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TotalRow {
     label: SharedString,
     total: SharedString,
 }
 
-/// What the view shows, built from what the ledger returned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Model {
     rows: Vec<Row>,
     totals: Vec<TotalRow>,
-    /// The currency a new account's form starts with.
     starting_currency: Currency,
 }
 
@@ -151,20 +113,13 @@ impl Model {
     }
 }
 
-/// Where loading stands.
 enum Load {
-    /// Nothing has loaded yet. Reading takes milliseconds, so this draws
-    /// nothing rather than flashing a message.
     Loading,
     Loaded(Model),
-    /// The ledger couldn't be read. The message says why.
     Failed(SharedString),
 }
 
-/// The "Add account" form while it is open.
 struct AccountForm {
-    /// Tells this form apart from any opened before it, so a save's result
-    /// only ever lands on the form that started it.
     id: u64,
     name: Entity<TextInput>,
     kind: AccountKind,
@@ -172,29 +127,21 @@ struct AccountForm {
     amount: Entity<TextInput>,
     date: Entity<TextInput>,
     errors: form::Errors,
-    /// Why saving failed, when it isn't about one field.
     failure: Option<SharedString>,
-    /// True while the account is being written.
     saving: bool,
     _subscriptions: Vec<Subscription>,
 }
 
-/// The Accounts place.
 pub struct AccountsView {
     watch: Entity<LedgerWatch>,
     load: Load,
-    /// When to load again.
     freshness: Freshness,
     form: Option<AccountForm>,
-    /// The id the next form opened gets.
     next_form_id: u64,
-    /// Focus for "Add an account", in the list's actions or the empty state.
     add_focus: FocusHandle,
     kind_focus: FocusHandle,
     submit_focus: FocusHandle,
     cancel_focus: FocusHandle,
-    /// The scroll position of the list and form, so an opened form can be
-    /// brought into view.
     scroll: ScrollHandle,
     _watch: Subscription,
 }
@@ -227,9 +174,6 @@ impl AccountsView {
         view
     }
 
-    /// Reads every account and its balance on the background executor, then
-    /// shows them. Call it only when [`Freshness`] says to, so one load runs
-    /// at a time.
     fn load(&mut self, cx: &mut Context<Self>) {
         let ledger = self.watch.read(cx).ledger().clone();
         cx.spawn(async move |this, cx| {
@@ -243,8 +187,6 @@ impl AccountsView {
                     Ok((revision, balances)) => {
                         (Some(revision), Load::Loaded(Model::new(&balances)))
                     }
-                    // Tried again once the data moves on from the revision
-                    // that failed, not every time the watch looks.
                     Err(error) => (before, Load::Failed(error.to_string().into())),
                 };
                 let again = view.freshness.loaded(read_at);
@@ -272,7 +214,6 @@ impl AccountsView {
         }
     }
 
-    /// Opens the form, empty but for the currency, with focus on the name.
     fn open_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.form.is_some() {
             return;
@@ -311,14 +252,10 @@ impl AccountsView {
             _subscriptions: subscriptions,
         });
         window.focus(&focus, cx);
-        // The form opens under the list, which may run past the window.
         self.scroll.scroll_to_bottom();
         cx.notify();
     }
 
-    /// Closes the form without adding anything, from Cancel or esc. While
-    /// the account is being written the form stays, because the write can't
-    /// be called back: closing would claim nothing was added.
     fn cancel_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.form.as_ref().is_some_and(|form| form.saving) {
             return;
@@ -326,7 +263,6 @@ impl AccountsView {
         self.close_form(window, cx);
     }
 
-    /// Closes the form and puts focus back on "Add an account".
     fn close_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.form.take().is_some() {
             window.focus(&self.add_focus, cx);
@@ -354,8 +290,6 @@ impl AccountsView {
         }
     }
 
-    /// Keeps the amount field's symbol and decimal places in step with the
-    /// currency typed.
     fn currency_changed(&mut self, cx: &mut Context<Self>) {
         let Some(form) = &self.form else { return };
         let text = form.currency.read(cx).text().to_owned();
@@ -367,9 +301,6 @@ impl AccountsView {
         });
     }
 
-    /// While a field shows an error, checks it again as the user types, so
-    /// the error goes as soon as the field is fixed. Fields without an error
-    /// aren't judged until the form is submitted.
     fn recheck(&mut self, cx: &mut Context<Self>) {
         let Some(form) = &self.form else { return };
         if form.errors.is_empty() {
@@ -395,7 +326,6 @@ impl AccountsView {
         })
     }
 
-    /// Marks each field with an error invalid, and the rest valid.
     fn show_errors(&mut self, cx: &mut Context<Self>) {
         let Some(form) = &self.form else { return };
         for (input, error) in [
@@ -414,9 +344,6 @@ impl AccountsView {
         cx.notify();
     }
 
-    /// Checks the form and, if it holds an account, adds it on the
-    /// background executor. On success the form closes and the list reloads
-    /// at once; on failure the form says why and nothing is added.
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(form) = &self.form else { return };
         if form.saving {
@@ -450,45 +377,39 @@ impl AccountsView {
         form.errors = form::Errors::default();
         self.show_errors(cx);
 
-        // Through the watch, which checks the revision straight after, so the
-        // new account is listed without waiting for the next check.
         let write = self.watch.update(cx, |watch, cx| {
             watch.write(move |ledger| ledger.create_account(&account), cx)
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = write.await;
-            this.update_in(cx, |view, window, cx| {
-                match result {
-                    // Cancel waits for the write, so the form that started
-                    // it is still open, unless the place was torn down.
-                    Ok(_) => {
-                        if view.form.as_ref().is_some_and(|form| form.id == id) {
-                            view.close_form(window, cx);
-                        }
+            this.update_in(cx, |view, window, cx| match result {
+                Ok(_) => {
+                    if view.form.as_ref().is_some_and(|form| form.id == id) {
+                        view.close_form(window, cx);
                     }
-                    Err(error) => {
-                        let Some(form) = view.form.as_mut().filter(|form| form.id == id) else {
-                            return;
-                        };
-                        form.saving = false;
-                        match form::duplicate_name_message(&error) {
-                            Some(message) => {
-                                form.errors.name = Some(message);
-                                let focus = form.name.focus_handle(cx);
-                                window.focus(&focus, cx);
-                            }
-                            None => {
-                                form.failure = Some(
-                                    format!(
-                                        "Stacktite couldn\u{2019}t save the account, so nothing \
+                }
+                Err(error) => {
+                    let Some(form) = view.form.as_mut().filter(|form| form.id == id) else {
+                        return;
+                    };
+                    form.saving = false;
+                    match form::duplicate_name_message(&error) {
+                        Some(message) => {
+                            form.errors.name = Some(message);
+                            let focus = form.name.focus_handle(cx);
+                            window.focus(&focus, cx);
+                        }
+                        None => {
+                            form.failure = Some(
+                                format!(
+                                    "Stacktite couldn\u{2019}t save the account, so nothing \
                                          was added: {error}."
-                                    )
-                                    .into(),
-                                );
-                            }
+                                )
+                                .into(),
+                            );
                         }
-                        view.show_errors(cx);
                     }
+                    view.show_errors(cx);
                 }
             })
             .ok();
@@ -543,9 +464,6 @@ impl Render for AccountsView {
                             .into_any_element()
                     }
                 };
-                // Scrolling clips to the container on both sides, so it
-                // reaches 4px past the content each side, room for the
-                // focus rings and field glows that sit outside a control.
                 div()
                     .id("accounts-content")
                     .track_scroll(&self.scroll)
@@ -649,14 +567,9 @@ impl AccountsView {
     }
 }
 
-/// Width of the currency field: a three-letter code, from the short end of
-/// the column widths.
 const CURRENCY_FIELD: gpui::Pixels = theme::CONTAINER_COLUMN_FIGURE;
-/// Width of the opening balance's date field.
 const DATE_FIELD: gpui::Pixels = theme::CONTAINER_COLUMN_AMOUNT;
 
-/// The opening balance: the amount and its day side by side, their errors
-/// under both, then what the figure means.
 fn opening_balance(form: &AccountForm) -> impl IntoElement {
     div()
         .flex()
@@ -695,7 +608,6 @@ fn opening_balance(form: &AccountForm) -> impl IntoElement {
         ))
 }
 
-/// A field's label: muted 12, as on the Inputs board.
 fn label(text: &'static str) -> impl IntoElement {
     div()
         .text_size(theme::TEXT_META)
@@ -704,7 +616,6 @@ fn label(text: &'static str) -> impl IntoElement {
         .child(text)
 }
 
-/// A line of help under a field, in muted 12.
 fn help(text: &'static str) -> impl IntoElement {
     div()
         .text_size(theme::TEXT_META)
@@ -713,7 +624,6 @@ fn help(text: &'static str) -> impl IntoElement {
         .child(text)
 }
 
-/// A control with its label above it, 6px apart.
 fn labelled(text: &'static str, control: impl IntoElement) -> impl IntoElement {
     div()
         .flex()
@@ -723,7 +633,6 @@ fn labelled(text: &'static str, control: impl IntoElement) -> impl IntoElement {
         .child(control)
 }
 
-/// A text field with its label above and its error, if any, below.
 fn field(text: &'static str, input: Entity<TextInput>, error: &Option<String>) -> impl IntoElement {
     div()
         .flex()
@@ -734,8 +643,6 @@ fn field(text: &'static str, input: Entity<TextInput>, error: &Option<String>) -
         .children(error.clone().map(error_line))
 }
 
-/// The error under a field: the broken icon and a sentence in broken 12,
-/// so colour is never the only cue. The Ledger uses it too.
 pub(crate) fn error_line(message: impl Into<SharedString>) -> impl IntoElement {
     div()
         .flex()
@@ -753,10 +660,6 @@ pub(crate) fn error_line(message: impl Into<SharedString>) -> impl IntoElement {
         .child(div().flex_1().min_w_0().child(message.into()))
 }
 
-/// `element` in the middle of the place, as the First run screen centres
-/// its empty state: the bottom padding matches the title area, so it sits
-/// in the middle of the window rather than of the space under the title.
-/// The Ledger uses it too.
 pub(super) fn centred(element: impl IntoElement) -> impl IntoElement {
     div()
         .flex_1()
@@ -769,8 +672,6 @@ pub(super) fn centred(element: impl IntoElement) -> impl IntoElement {
         .child(element)
 }
 
-/// The place when the ledger can't be read: what went wrong, and that
-/// nothing changed. It is an error, not an empty state.
 fn failed(message: SharedString) -> impl IntoElement {
     centred(
         div()
@@ -782,7 +683,6 @@ fn failed(message: SharedString) -> impl IntoElement {
     )
 }
 
-/// The account list: column heads, one row per account, then the totals.
 fn list(model: &Model) -> impl IntoElement {
     div()
         .flex()
@@ -813,12 +713,8 @@ fn list(model: &Model) -> impl IntoElement {
         .children(model.totals.iter().map(total))
 }
 
-/// Height of the column heads, from the "Account row" board.
 const LIST_HEAD: gpui::Pixels = gpui::px(28.);
 
-/// One account: name over its detail, and its balance. 44px, with a soft
-/// hairline under it. The board's hover fill and focus bar wait until a row
-/// opens the account, so a row never looks clickable when it isn't.
 fn row(row: &Row) -> impl IntoElement {
     div()
         .h(theme::SPACING_ROW_CHECKLIST)
@@ -857,7 +753,6 @@ fn row(row: &Row) -> impl IntoElement {
         .child(figure(row.balance.clone()))
 }
 
-/// One currency's total: how many accounts, and their balances added up.
 fn total(total: &TotalRow) -> impl IntoElement {
     div()
         .h(theme::SPACING_ROW_CHECKLIST)
@@ -878,8 +773,6 @@ fn total(total: &TotalRow) -> impl IntoElement {
         .child(figure(total.total.clone()))
 }
 
-/// A balance: medium 14/18 in ink, right-aligned in the amount column. It
-/// may be wider than the column for a very large figure, so it never wraps.
 fn figure(text: SharedString) -> impl IntoElement {
     div()
         .min_w(theme::CONTAINER_COLUMN_AMOUNT)

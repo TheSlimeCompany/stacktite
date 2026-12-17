@@ -1,21 +1,5 @@
-//! Exact money: currencies, amounts in minor units, and the one place that
-//! converts between decimal text and minor units.
-//!
-//! A currency knows its ISO 4217 minor-unit exponent (2 for GBP, 0 for JPY,
-//! 3 for KWD), so no caller ever multiplies or divides by 100. Importers hand
-//! [`Money::from_decimal`] a plain decimal string and frontends render with
-//! [`Money::to_decimal_string`], so the app, the MCP server and dedupe
-//! fingerprints all see the same digits. This module never uses floats and
-//! does no locale formatting (symbols, grouping): that is a frontend concern
-//! layered on top of the canonical string.
-
 use std::fmt;
 
-/// An ISO 4217 currency code, such as `GBP` or `EUR`, with its minor-unit exponent.
-///
-/// Only codes in Stacktite's ISO 4217 table can be constructed, so every
-/// `Currency` has a known exponent. Codes with no minor unit defined (gold,
-/// SDRs, testing codes) are refused rather than guessed at.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Currency {
     code: [u8; 3],
@@ -31,9 +15,6 @@ pub enum CurrencyError {
 }
 
 impl Currency {
-    /// Parses a three-letter code. Lowercase input is accepted and stored in uppercase.
-    ///
-    /// Fails if the code is malformed or not in the ISO 4217 table.
     pub fn new(code: &str) -> Result<Self, CurrencyError> {
         let bytes = code.as_bytes();
         let upper = match bytes {
@@ -54,12 +35,9 @@ impl Currency {
     }
 
     pub fn code(&self) -> &str {
-        // Construction guarantees three ASCII letters.
         std::str::from_utf8(&self.code).expect("currency code is ASCII")
     }
 
-    /// The number of decimal places in this currency's minor unit, as ISO 4217
-    /// defines it: 2 for GBP (pence), 0 for JPY, 3 for KWD.
     pub fn minor_exponent(&self) -> u8 {
         self.exponent
     }
@@ -77,7 +55,6 @@ impl fmt::Debug for Currency {
     }
 }
 
-/// An exact amount in a currency's minor units (pence, cents). Never a float.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Money {
     minor: i64,
@@ -92,7 +69,6 @@ pub enum MoneyError {
     Overflow,
 }
 
-/// Why a decimal string could not become [`Money`].
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
 pub enum ParseAmountError {
     #[error("{0:?} is not a plain decimal amount such as -1234.56")]
@@ -108,21 +84,10 @@ pub enum ParseAmountError {
 }
 
 impl Money {
-    /// An amount already in minor units, such as a value read back from storage.
     pub fn from_minor(minor: i64, currency: Currency) -> Self {
         Self { minor, currency }
     }
 
-    /// Parses a plain decimal amount exactly, using the currency's exponent.
-    ///
-    /// Accepts an optional leading `+` or `-`, at least one digit, and an
-    /// optional `.` followed by at least one digit: `"-10.5"` in GBP is
-    /// -1050 pence, `"1050"` in JPY is 1050 yen. Extra decimal places are
-    /// accepted only if they are zeros (`"10.500"` GBP), because anything
-    /// else would silently lose money; `"10.505"` GBP is
-    /// [`ParseAmountError::TooPrecise`]. Thousands separators, currency
-    /// symbols, spaces and decimal commas are refused: importers normalise
-    /// those before calling this.
     pub fn from_decimal(input: &str, currency: Currency) -> Result<Self, ParseAmountError> {
         let malformed = || ParseAmountError::Malformed(input.to_owned());
         let (negative, unsigned) = match input.as_bytes().first() {
@@ -150,7 +115,6 @@ impl Money {
             });
         }
 
-        // Accumulate in i128 so i64::MIN parses and overflow is detected once.
         let overflow = || ParseAmountError::Overflow(input.to_owned());
         let mut magnitude: i128 = 0;
         let padding = std::iter::repeat_n(b'0', exponent - kept.len());
@@ -165,12 +129,6 @@ impl Money {
         Ok(Self::from_minor(minor, currency))
     }
 
-    /// The canonical decimal rendering: optional `-`, the whole part without
-    /// grouping, then exactly the currency's number of decimal places.
-    /// `-1050` GBP renders as `"-10.50"`, `1050` JPY as `"1050"`.
-    ///
-    /// [`Money::from_decimal`] reads this back to the same value. Fingerprints
-    /// and every frontend use this string, so they always agree on the digits.
     pub fn to_decimal_string(&self) -> String {
         let exponent = u32::from(self.currency.minor_exponent());
         let magnitude = self.minor.unsigned_abs();
@@ -206,17 +164,6 @@ impl Money {
     }
 }
 
-/// ISO 4217 codes and their minor-unit exponents, sorted by code for binary search.
-///
-/// Includes active codes plus a few recently withdrawn ones (ANG, CUC, HRK,
-/// SLL, ZWL) because old statements still contain them. Codes whose minor unit
-/// ISO lists as "N.A." (XAU, XDR, XTS, …) are left out on purpose.
-///
-/// Codes are only ever added, never removed, even after ISO withdraws them.
-/// The ledger stores each account's currency as its code, and listing
-/// accounts fails if a stored code no longer resolves, so removing a code
-/// would break every database with an account in that currency. Never change a code's exponent either: stored
-/// amounts are minor units of the exponent they were saved with.
 const ISO_4217: &[(&[u8; 3], u8)] = &[
     (b"AED", 2),
     (b"AFN", 2),
@@ -437,7 +384,6 @@ mod tests {
 
     #[test]
     fn withdrawn_codes_kept_on_purpose_still_resolve() {
-        // Old statements and stored accounts may use these; see `ISO_4217`.
         for (code, exponent) in [("ANG", 2), ("CUC", 2), ("HRK", 2), ("SLL", 2), ("ZWL", 2)] {
             assert_eq!(cur(code).minor_exponent(), exponent, "{code}");
         }

@@ -1,9 +1,3 @@
-//! Stacktite's domain types: money, dates, statements, CSV column mappings,
-//! accounts, transactions, categories and rules.
-//!
-//! This crate does no I/O. Parsing lives in `stacktite-import` and storage in
-//! `stacktite-ledger`.
-
 mod account;
 mod category;
 mod csv_mapping;

@@ -1,27 +1,5 @@
-//! A single-line text input, drawn to the Inputs spec in the Paper design
-//! file: a well with a ground fill and a hairline edge, which lights up with
-//! an accent edge and a soft accent glow when focused. An input the form has
-//! marked invalid keeps a broken edge, focused or not, and its focus glow is
-//! broken-edge instead of accent-soft (the "Inputs · focused with error"
-//! board, option A).
-//!
-//! It handles typing, input-method composition (IME), caret movement by
-//! grapheme and by word, selection with the mouse and the keyboard, copy, cut
-//! and paste, and scrolls sideways to keep the caret in view. It knows nothing
-//! about what the text means: labels, validation and error messages belong to
-//! the form that uses it, which reads the text and listens for
-//! [`TextInputEvent`]s.
-//!
-//! Call [`bind_keys`] once at start-up so its keyboard shortcuts work.
-//!
-//! The editing rules live in [`edit`], apart from GPUI, so they can be tested
-//! without a window. This module adapts them to GPUI: actions, mouse
-//! handling, the platform input handler and painting.
-//!
-//! The structure follows the `input` example in the GPUI repository
-//! (Apache-2.0, <https://github.com/zed-industries/gpui>). The component is
-//! kept small so it can be swapped for `gpui-base`'s input if that crate moves
-//! to official `gpui`.
+// The structure follows the `input` example in the GPUI repository
+// (Apache-2.0, https://github.com/zed-industries/gpui).
 
 mod edit;
 
@@ -39,73 +17,44 @@ use gpui::{
 use crate::theme;
 use edit::{EditState, right_align_offset, scroll_to_show};
 
-/// The key context the input's shortcuts are bound in.
 pub const KEY_CONTEXT: &str = "TextInput";
 
-/// Width of the caret, from the Paper Inputs board.
 const CARET_WIDTH: Pixels = px(1.);
-/// Height of the caret, from the Paper Inputs board; it is centred on the line.
 const CARET_HEIGHT: Pixels = px(14.);
-/// Height of a [`TextInput::compact`] field, from the "Import sheet" board.
 const COMPACT_HEIGHT: Pixels = px(26.);
 
 actions!(
     text_input,
     [
-        /// Deletes the selection, or the grapheme before the caret.
         Backspace,
-        /// Deletes the selection, or the grapheme after the caret.
         Delete,
-        /// Deletes the selection, or the word before the caret.
         DeleteWordLeft,
-        /// Deletes the selection, or the word after the caret.
         DeleteWordRight,
-        /// Moves the caret back one grapheme, or to the start of the selection.
         Left,
-        /// Moves the caret on one grapheme, or to the end of the selection.
         Right,
-        /// Moves the caret to the start of the word before it.
         WordLeft,
-        /// Moves the caret to the end of the word after it.
         WordRight,
-        /// Extends the selection back one grapheme.
         SelectLeft,
-        /// Extends the selection on one grapheme.
         SelectRight,
-        /// Extends the selection to the start of the word before the caret.
         SelectWordLeft,
-        /// Extends the selection to the end of the word after the caret.
         SelectWordRight,
-        /// Moves the caret to the start of the text.
         Home,
-        /// Moves the caret to the end of the text.
         End,
-        /// Extends the selection to the start of the text.
         SelectToHome,
-        /// Extends the selection to the end of the text.
         SelectToEnd,
-        /// Selects the whole text.
         SelectAll,
-        /// Copies the selection to the clipboard.
         Copy,
-        /// Copies the selection to the clipboard and deletes it.
         Cut,
-        /// Replaces the selection with the clipboard's text, on one line.
         Paste,
-        /// Emits [`TextInputEvent::Submitted`], for the form to act on.
         Submit,
-        /// Opens the platform's character palette, where it has one.
         ShowCharacterPalette,
     ]
 );
 
-/// Registers the input's keyboard shortcuts. Call it once at start-up.
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys(key_bindings());
 }
 
-/// The input's keyboard shortcuts, following each platform's own conventions:
-/// ⌘ and ⌥ on macOS, Ctrl elsewhere.
 fn key_bindings() -> Vec<KeyBinding> {
     let context = Some(KEY_CONTEXT);
     let mut bindings = vec![
@@ -160,50 +109,26 @@ fn key_bindings() -> Vec<KeyBinding> {
     bindings
 }
 
-/// What a [`TextInput`] tells the view that owns it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextInputEvent {
-    /// The text changed, by typing, deleting, pasting, composing or [`TextInput::set_text`].
     Changed,
-    /// The user pressed Enter.
     Submitted,
-    /// The input lost focus.
     Blurred,
 }
 
-/// A single-line text input. Create it with `cx.new(|cx| TextInput::new(window, cx))`,
-/// render it as a child, and read it with [`TextInput::text`].
-///
-/// It fills the width its parent gives it and is [`theme::SPACING_CONTROL`]
-/// tall, or 26px when [`compact`](TextInput::compact). A disabled input shows at [`theme::OPACITY_DISABLED`], cannot take
-/// focus and ignores the mouse and keyboard. An invalid input (see
-/// [`TextInput::set_invalid`]) draws a broken edge. An enabled input is a
-/// tab stop.
-///
-/// For money, the Inputs board's labelled field puts the currency symbol
-/// before the text as a faint prefix ([`TextInput::with_prefix`]) and
-/// right-aligns the figure ([`TextInput::align_right`]).
 pub struct TextInput {
     focus_handle: FocusHandle,
     state: EditState,
     placeholder: SharedString,
-    /// Faint text before the field's text, such as a currency symbol.
     prefix: Option<SharedString>,
-    /// Whether the text sits against the right edge, as money does.
     align_right: bool,
-    /// Whether the field is the compact one set inside a line of text.
     compact: bool,
     disabled: bool,
     invalid: bool,
-    /// How far the text is scrolled left to keep the caret in view.
     scroll_x: Pixels,
-    /// How far right-aligned text that fits is moved right, from the last frame.
     align_x: Pixels,
-    /// The line and where it was painted, from the last frame, for mapping
-    /// pointer positions and input-method queries to offsets.
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
-    /// True while the left button is held after pressing it in the input.
     is_selecting: bool,
     _blur: Subscription,
 }
@@ -217,7 +142,6 @@ impl Focusable for TextInput {
 }
 
 impl TextInput {
-    /// An empty, enabled input with no placeholder.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         let blur = cx.on_blur(&focus_handle, window, |input, _, cx| {
@@ -243,48 +167,35 @@ impl TextInput {
         }
     }
 
-    /// Sets the placeholder, shown in faint ink while the input is empty. It
-    /// says what goes there ("Account name"), never "Enter value".
     pub fn with_placeholder(mut self, placeholder: impl Into<SharedString>) -> Self {
         self.placeholder = placeholder.into();
         self
     }
 
-    /// Sets faint text shown before the field's text, such as "£". It is
-    /// not part of the text.
     pub fn with_prefix(mut self, prefix: impl Into<SharedString>) -> Self {
         self.prefix = Some(prefix.into());
         self
     }
 
-    /// Sets the text, the placeholder and the caret against the right edge,
-    /// as money is on the Inputs board. Text too long for the field scrolls
-    /// as it does when left-aligned.
     pub fn align_right(mut self) -> Self {
         self.align_right = true;
         self
     }
 
-    /// Makes the field the compact one set inside a sentence, such as the
-    /// import sheet's pending status: 26px tall with 8px sides, from the
-    /// "Import sheet" board, rather than [`theme::SPACING_CONTROL`].
     pub fn compact(mut self) -> Self {
         self.compact = true;
         self
     }
 
-    /// Sets the starting text, with the caret at its end.
     pub fn with_text(mut self, text: &str) -> Self {
         self.state = EditState::new(text);
         self
     }
 
-    /// The text as typed. It is never trimmed and never holds a line break.
     pub fn text(&self) -> &str {
         self.state.text()
     }
 
-    /// Replaces the text, puts the caret at its end and emits [`TextInputEvent::Changed`].
     pub fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.state = EditState::new(text);
         self.text_changed(window, cx);
@@ -299,7 +210,6 @@ impl TextInput {
         cx.notify();
     }
 
-    /// Replaces the prefix, or removes it with `None`.
     pub fn set_prefix(&mut self, prefix: Option<SharedString>, cx: &mut Context<Self>) {
         self.prefix = prefix;
         cx.notify();
@@ -313,18 +223,11 @@ impl TextInput {
         self.invalid
     }
 
-    /// Marks the text as wrong, or right again. An invalid input draws a
-    /// broken edge until it is cleared, whether or not it has focus; focus
-    /// adds a broken-edge glow. The input never sets this itself, and it
-    /// never shows why the text is wrong: the form that validates the text
-    /// calls this and shows the error sentence and icon under the field, so
-    /// colour is never the only cue.
     pub fn set_invalid(&mut self, invalid: bool, cx: &mut Context<Self>) {
         self.invalid = invalid;
         cx.notify();
     }
 
-    /// Enables or disables the input. Disabling a focused input blurs it.
     pub fn set_disabled(&mut self, disabled: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.disabled = disabled;
         if disabled {
@@ -336,20 +239,17 @@ impl TextInput {
         cx.notify();
     }
 
-    /// Call after any change to the text: tells the platform, the owner and the renderer.
     fn text_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.notify_text_input_changed(&self.focus_handle);
         cx.emit(TextInputEvent::Changed);
         cx.notify();
     }
 
-    /// Call after a change to the selection alone.
     fn selection_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.notify_text_selection_changed(&self.focus_handle);
         cx.notify();
     }
 
-    /// Applies a selection change made by `change`.
     fn select(
         &mut self,
         window: &mut Window,
@@ -360,8 +260,6 @@ impl TextInput {
         self.selection_changed(window, cx);
     }
 
-    /// Applies a deletion made by `delete`, which returns false when there
-    /// was nothing to delete; then the platform's bell sounds instead.
     fn delete_with(
         &mut self,
         window: &mut Window,
@@ -511,8 +409,6 @@ impl TextInput {
         window.show_character_palette();
     }
 
-    /// One click places the caret (or, with Shift, extends the selection),
-    /// two select a word and three select everything.
     fn on_mouse_down(
         &mut self,
         event: &MouseDownEvent,
@@ -534,9 +430,6 @@ impl TextInput {
         self.is_selecting = false;
     }
 
-    /// Extends a drag selection. It is called for moves anywhere in the
-    /// window, so dragging past either end of the field keeps selecting and
-    /// scrolls the text.
     fn on_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
@@ -549,7 +442,6 @@ impl TextInput {
         }
     }
 
-    /// The text offset nearest a pointer position, allowing for scrolling.
     fn index_for_mouse_position(&self, position: Point<Pixels>) -> usize {
         let (Some(bounds), Some(line)) = (self.last_bounds, self.last_layout.as_ref()) else {
             return 0;
@@ -560,23 +452,16 @@ impl TextInput {
         line.closest_index_for_x(position.x - bounds.left() + self.line_shift())
     }
 
-    /// How far left of the text area's left edge the line starts: the scroll,
-    /// less the room right-aligned text leaves before it.
     fn line_shift(&self) -> Pixels {
         self.scroll_x - self.align_x
     }
 
-    /// The last painted line, if it still shows the current text (not the placeholder).
     fn current_layout(&self) -> Option<&ShapedLine> {
         self.last_layout
             .as_ref()
             .filter(|line| line.text.as_ref() == self.state.text())
     }
 
-    /// The field's edge, drawn as box shadows as in the Paper spec: a 1px
-    /// inset edge, plus a 3px glow when focused. The edge is a hairline, or
-    /// accent when focused; an invalid field's edge is broken either way, and
-    /// its glow is broken-edge, so focus never changes the edge's colour.
     fn edge(focused: bool, invalid: bool) -> Vec<BoxShadow> {
         let shadow = |colour: gpui::Rgba, spread: f32, inset: bool| BoxShadow {
             color: colour.into(),
@@ -785,10 +670,6 @@ impl Render for TextInput {
     }
 }
 
-/// The line of text inside the field, with its selection and caret. It is
-/// one line tall and takes the width the field's content box has left after
-/// any prefix, and registers the input as the window's text input handler
-/// while it is painted.
 struct TextElement {
     input: Entity<TextInput>,
     focused: bool,
@@ -796,7 +677,6 @@ struct TextElement {
 
 struct PrepaintState {
     line: ShapedLine,
-    /// Where to paint the line: the element's origin, less the scroll.
     origin: Point<Pixels>,
     selection: Option<PaintQuad>,
     caret: Option<PaintQuad>,
@@ -858,7 +738,6 @@ impl Element for TextElement {
             underline: None,
             strikethrough: None,
         };
-        // Text the input method is still composing is underlined.
         let runs = match state.marked() {
             Some(marked) => vec![
                 TextRun {
@@ -902,8 +781,6 @@ impl Element for TextElement {
             f32::from(text_width),
             f32::from(bounds.size.width),
         ));
-        // Right-aligned text that fits sits against the right edge, leaving
-        // room for the caret after it. An empty field's caret sits there too.
         let align = |width: Pixels| {
             px(right_align_offset(
                 f32::from(width),
@@ -917,8 +794,6 @@ impl Element for TextElement {
             px(0.)
         };
         let left = bounds.left() - scroll_x + align_x;
-        // The placeholder isn't the text, so it lines up on its own: against
-        // the caret on the right, or at the start on the left.
         let line_left = if state.text().is_empty() && input.align_right {
             bounds.left() + align(line.width)
         } else {
@@ -985,8 +860,6 @@ impl Element for TextElement {
                 }
             });
         }
-        // Text scrolled out of the field is clipped. The caret may sit just
-        // past the last glyph, so the mask leaves room for it.
         let mask = ContentMask {
             bounds: Bounds::new(
                 bounds.origin,
@@ -998,8 +871,6 @@ impl Element for TextElement {
             if let Some(selection) = prepaint.selection.take() {
                 window.paint_quad(selection);
             }
-            // Painting fails only if a glyph cannot be rasterised; the line
-            // is then left out of this frame rather than taking the app down.
             prepaint
                 .line
                 .paint(
@@ -1030,7 +901,6 @@ mod tests {
 
     #[test]
     fn every_key_binding_parses() {
-        // KeyBinding::new panics on a keystroke it cannot parse.
         let bindings = key_bindings();
         assert!(bindings.len() > 20);
     }

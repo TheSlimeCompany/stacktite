@@ -1,28 +1,8 @@
-//! The design tokens of the stacktite Paper file, as Rust constants, and the
-//! fonts they name.
-//!
-//! Views take every colour, size, space and radius from here, never from a
-//! literal, so the app stays in step with the design. There is one constant
-//! per Paper token, named after it mechanically: `--color-ink-2` becomes
-//! [`COLOR_INK_2`] and `--spacing-0_5` becomes [`SPACING_0_5`]. The tokens
-//! were read with the Paper MCP tools, and `assets/paper-tokens.css` keeps that
-//! export; the tests check every token there has a constant here with the same
-//! name and value, and that every constant here is a token there.
-//!
-//! The design is dark only, so there is one set of tokens and no light mode.
-//!
-//! Inter and JetBrains Mono are embedded in the binary, so text renders in the
-//! design's faces offline and on a machine that has neither installed. Call
-//! [`load_fonts`] once at start-up, before any window opens.
-//!
-//! This module holds values only. It must not hold views, layout or state.
-
 use std::borrow::Cow;
 use std::sync::Arc;
 
 use gpui::{App, FontFeatures, FontWeight, Pixels, Rgba, px};
 
-/// Builds an [`Rgba`] from `0xRRGGBBAA`, in a `const` context.
 const fn hex(rgba: u32) -> Rgba {
     Rgba {
         r: ((rgba >> 24) & 0xFF) as f32 / 255.0,
@@ -32,18 +12,13 @@ const fn hex(rgba: u32) -> Rgba {
     }
 }
 
-/// Passes a value through unchanged, for tokens whose Rust type is the plain number or string.
 const fn same<T: Copy>(value: T) -> T {
     value
 }
 
-/// Declares one constant per token, each documented with its Paper name. Under
-/// test it also lists them, with their raw values, for the check against the
-/// Paper export.
 macro_rules! tokens {
     ($list:ident: $ty:ty = $make:ident($raw:ty); $($name:ident = $css:literal, $value:expr;)*) => {
         $(
-            #[doc = concat!("Paper token `--", $css, "`.")]
             pub const $name: $ty = $make($value);
         )*
 
@@ -54,8 +29,6 @@ macro_rules! tokens {
     };
 }
 
-// Colours, as `0xRRGGBBAA`. Text sits at 4.5:1 or better against
-// surface-hover, the lightest place it appears; indicators at 3:1 or better.
 tokens! { colour_tokens: Rgba = hex(u32);
     COLOR_GROUND = "color-ground", 0x020203FF;
     COLOR_SIDEBAR = "color-sidebar", 0x080A0CFF;
@@ -101,20 +74,16 @@ tokens! { colour_tokens: Rgba = hex(u32);
     COLOR_BROKEN_EDGE = "color-broken-edge", 0xF2645A59;
 }
 
-// Font families. Inter for everything but the wordmark, amounts in the Ledger
-// and code a user copies, which are in JetBrains Mono.
 tokens! { family_tokens: &str = same(&'static str);
     FONT_SANS = "font-sans", "Inter";
     FONT_MONO = "font-mono", "JetBrains Mono";
 }
 
-// Font weights. Inter and JetBrains Mono are each used at these two weights only.
 tokens! { weight_tokens: FontWeight = FontWeight(f32);
     FONT_WEIGHT_REGULAR = "font-weight-regular", 400.0;
     FONT_WEIGHT_MEDIUM = "font-weight-medium", 500.0;
 }
 
-// Type scale: font sizes.
 tokens! { text_tokens: Pixels = px(f32);
     TEXT_KEY_CAP = "text-key-cap", 11.0;
     TEXT_META = "text-meta", 12.0;
@@ -130,8 +99,6 @@ tokens! { text_tokens: Pixels = px(f32);
     TEXT_CODE = "text-code", 12.0;
 }
 
-// Letter spacing, in ems of the font size. GPUI 0.3 cannot apply letter
-// spacing yet, so these wait until it can.
 tokens! { tracking_tokens: f32 = same(f32);
     TRACKING_HERO = "tracking-hero", -0.045;
     TRACKING_DISPLAY = "tracking-display", -0.025;
@@ -140,7 +107,6 @@ tokens! { tracking_tokens: f32 = same(f32);
     TRACKING_KEY = "tracking-key", 0.04;
 }
 
-// Line heights.
 tokens! { leading_tokens: Pixels = px(f32);
     LEADING_KEY_CAP = "leading-key-cap", 14.0;
     LEADING_LABEL = "leading-label", 16.0;
@@ -155,18 +121,15 @@ tokens! { leading_tokens: Pixels = px(f32);
     LEADING_DISPLAY_LG = "leading-display-lg", 52.0;
 }
 
-// Opacities, from 0.0 to 1.0.
 tokens! { opacity_tokens: f32 = same(f32);
     OPACITY_DISABLED = "opacity-disabled", 0.4;
 }
 
-// Window widths.
 tokens! { breakpoint_tokens: Pixels = px(f32);
     BREAKPOINT_MIN_WINDOW = "breakpoint-min-window", 960.0;
     BREAKPOINT_DESKTOP = "breakpoint-desktop", 1440.0;
 }
 
-// Column, panel and control widths.
 tokens! { container_tokens: Pixels = px(f32);
     CONTAINER_COLUMN_DATE = "container-column-date", 52.0;
     CONTAINER_COLUMN_DELTA = "container-column-delta", 64.0;
@@ -186,8 +149,6 @@ tokens! { container_tokens: Pixels = px(f32);
     CONTAINER_DIALOG = "container-dialog", 760.0;
 }
 
-// Spacing on a 4px base with half steps for controls, then named sizes for
-// particular parts (icons, rows, controls).
 tokens! { spacing_tokens: Pixels = px(f32);
     SPACING_0_5 = "spacing-0_5", 2.0;
     SPACING_1 = "spacing-1", 4.0;
@@ -218,7 +179,6 @@ tokens! { spacing_tokens: Pixels = px(f32);
     SPACING_REVIEW_ROW = "spacing-review-row", 52.0;
 }
 
-// Corner radii. Hairlines, not shadows, separate things.
 tokens! { radius_tokens: Pixels = px(f32);
     RADIUS_SWATCH = "radius-swatch", 2.0;
     RADIUS_SM = "radius-sm", 4.0;
@@ -228,19 +188,10 @@ tokens! { radius_tokens: Pixels = px(f32);
     RADIUS_FULL = "radius-full", 999.0;
 }
 
-/// Font features for all text: tabular numerals (`tnum`).
-///
-/// The design sets every figure in tabular numerals, so amounts line up in
-/// columns. Set this once on the root view and every text element inherits it.
 pub fn font_features() -> FontFeatures {
     FontFeatures(Arc::new(vec![("tnum".into(), 1)]))
 }
 
-/// The embedded font files: Inter and JetBrains Mono, each at 400 and 500,
-/// the only faces and weights the design uses. JetBrains Mono's 500 sets
-/// money in apart from money out in the Ledger.
-///
-/// Their SIL Open Font License texts sit beside them in `assets/fonts/`.
 pub fn fonts() -> Vec<Cow<'static, [u8]>> {
     vec![
         Cow::Borrowed(include_bytes!("../assets/fonts/inter/Inter-Regular.ttf").as_slice()),
@@ -254,11 +205,6 @@ pub fn fonts() -> Vec<Cow<'static, [u8]>> {
     ]
 }
 
-/// Registers the embedded fonts with the app's text system, so [`FONT_SANS`]
-/// and [`FONT_MONO`] resolve whether or not the machine has them installed.
-///
-/// Call it once at start-up, before any window opens. It fails only if a font
-/// file cannot be parsed, which the tests rule out.
 pub fn load_fonts(cx: &App) -> gpui::Result<()> {
     cx.text_system().add_fonts(fonts())
 }
@@ -269,10 +215,8 @@ mod tests {
 
     use super::*;
 
-    /// The Paper export these constants must match.
     const PAPER_TOKENS: &str = include_str!("../assets/paper-tokens.css");
 
-    /// A token's raw value, in the form shared by the Rust declarations and the CSS export.
     #[derive(Debug, PartialEq)]
     pub(super) enum Value {
         Colour(u32),
@@ -298,7 +242,6 @@ mod tests {
         }
     }
 
-    /// One declared constant: its Rust name, the Paper name it documents, and its raw value.
     pub(super) struct Token {
         rust: &'static str,
         css: &'static str,
@@ -334,7 +277,6 @@ mod tests {
         .collect()
     }
 
-    /// Reads `--name: value;` pairs from the Paper export, in order.
     fn exported() -> Vec<(&'static str, &'static str)> {
         let body = PAPER_TOKENS
             .split_once(":root {")
@@ -353,8 +295,6 @@ mod tests {
             .collect()
     }
 
-    /// Parses a CSS token value into the raw form the Rust declarations use.
-    /// The unit must be the one the token's group uses.
     fn parse(name: &str, value: &'static str) -> Value {
         let group = name.split('-').next().unwrap();
         let number = |text: &str| -> f32 {
@@ -378,7 +318,6 @@ mod tests {
         }
     }
 
-    /// Parses `#RRGGBB`, `#RRGGBBAA` or `rgb(R G B / A%)` into `0xRRGGBBAA`.
     fn parse_colour(value: &str) -> u32 {
         if let Some(hex) = value.strip_prefix('#') {
             let rgba = u32::from_str_radix(hex, 16).expect("a hex colour");
@@ -462,9 +401,6 @@ mod tests {
         assert_eq!(parse_colour("rgb(255 255 255 / 6%)"), 0xFFFFFF0F);
     }
 
-    /// Registers the embedded fonts with this platform's real text system and
-    /// checks both families are then available. On a machine without either
-    /// font installed this proves they come from the binary.
     #[test]
     fn embedded_fonts_provide_both_families() {
         let text_system = gpui_platform::current_platform(true).text_system();

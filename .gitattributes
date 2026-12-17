@@ -1,2 +1,1 @@
-# Bank file fixtures are byte-exact: their line endings and encodings are what the tests check.
 crates/import/src/csv/fixtures/** -text

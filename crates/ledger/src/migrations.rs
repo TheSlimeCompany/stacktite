@@ -1,36 +1,8 @@
-//! Forward-only schema migrations, tracked in SQLite's `user_version`.
-//!
-//! Each entry is applied once, in order, inside its own transaction. Never edit or
-//! reorder a migration that has shipped; add a new one instead.
-//!
-//! Several processes (the app and MCP servers) may open one database at the same
-//! time. Migrating is safe because each migration runs in an IMMEDIATE
-//! transaction that reads `user_version` after taking the write lock: a process
-//! that lost the race waits (up to the busy timeout), then sees the new version
-//! and skips the migration. A database that is already current is recognised
-//! without taking any lock.
-//!
-//! Migrations run with foreign keys off, so a migration can rebuild a table
-//! that others refer to (ADR-0004). Before each commit `PRAGMA
-//! foreign_key_check` must find no broken reference, or the migration rolls
-//! back; afterwards the connection's setting is put back. While a migration
-//! runs, foreign key actions such as `ON DELETE CASCADE` don't fire, so a
-//! migration that relies on one leaves orphans and is rolled back.
-
 use rusqlite::{Connection, TransactionBehavior};
 
 use crate::{Error, Result};
 
-/// The schema, one migration per entry. Migration `n` brings the database to
-/// `user_version = n + 1`.
 pub(crate) const MIGRATIONS: &[&str] = &[
-    // 1: accounts. `name_key` is the text that must be unique among names,
-    // built in Rust because SQLite can't fold case beyond ASCII. The rule is
-    // `accounts::name_key`'s (normalised, case-folded, whitespace collapsed);
-    // this table was first written with `str::to_lowercase` as the key, and
-    // development rows from then keep it. Kind codes are `AccountKind::code`.
-    // An opening balance is in the account's own currency, in minor units,
-    // on a `YYYY-MM-DD` date; it has both parts or neither.
     "CREATE TABLE accounts (
         id INTEGER PRIMARY KEY,
         name TEXT NOT NULL CHECK (name <> '' AND name = trim(name)),
@@ -43,12 +15,6 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         ),
         CHECK ((opening_balance_minor IS NULL) = (opening_balance_on IS NULL))
     ) STRICT;",
-    // 2: transactions, posted only. The amount is in minor units of the
-    // account's currency (money out is negative), so no currency is stored
-    // here. `posted` is a `YYYY-MM-DD` date, so text order is date order.
-    // Paging walks `(posted, id)` newest first: one index serves a single
-    // account and another the whole ledger. The fingerprint (ADR-0003) is
-    // unique within an account.
     "CREATE TABLE transactions (
         id INTEGER PRIMARY KEY,
         account_id INTEGER NOT NULL REFERENCES accounts (id),
@@ -65,24 +31,6 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         ON transactions (account_id, fingerprint);
     CREATE INDEX transactions_account_posted ON transactions (account_id, posted, id);
     CREATE INDEX transactions_posted ON transactions (posted, id);",
-    // 3: ids are never reused, and the date and name checks are tightened.
-    // AUTOINCREMENT makes SQLite remember the highest id each table has ever
-    // used (in `sqlite_sequence`), so a deleted row's id is never handed out
-    // again (ADR-0004). It can't be added to an existing table, so both
-    // tables are rebuilt, keeping every row and id. Each is created under a
-    // temporary name, filled, the old one dropped, and the new one renamed:
-    // renaming the old table aside instead would make SQLite rewrite
-    // `transactions`' foreign key to point at it. The runner runs migrations
-    // with foreign keys off and checks them before committing.
-    //
-    // Dates must be real calendar dates in canonical form, from 0001-01-01
-    // to 9999-12-31: `date(x)` gives NULL for an impossible date such as
-    // 2026-99-99 and moves one such as 2026-02-30 to 2026-03-02, and either
-    // way differs from `x`. `IS` is needed because a CHECK that evaluates to
-    // NULL passes. SQLite accepts year 0000, which the lower bound refuses.
-    // Names must be non-empty and must not start or end with a character
-    // Rust's `str::trim` removes (Unicode White_Space). A row that breaks
-    // these checks fails the migration; no row is dropped.
     "CREATE TABLE accounts_new (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT NOT NULL CHECK (
@@ -131,18 +79,6 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         ON transactions (account_id, fingerprint);
     CREATE INDEX transactions_account_posted ON transactions (account_id, posted, id);
     CREATE INDEX transactions_posted ON transactions (posted, id);",
-    // 4: imports. One row per committed import of a statement into an
-    // account: when (UTC, to the second), the file's name, and how many of
-    // its lines were added and how many skipped. Its id leaves the ledger
-    // (an import is what a later undo names), so it never reuses one
-    // (ADR-0004). Each transaction an import adds points back at it;
-    // transactions stored before this migration, or not by an import, have
-    // none, and that index leaves them out.
-    //
-    // Matching an import looks a line up by its bank transaction id in its
-    // account (ADR-0003 rule 1). Only lines from files with ids have one, so
-    // that index is partial too; a lookup by `bank_transaction_id = ?` can
-    // use it, because `=` never matches NULL.
     "CREATE TABLE imports (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         account_id INTEGER NOT NULL REFERENCES accounts (id),
@@ -160,23 +96,6 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     CREATE INDEX transactions_account_bank_transaction_id
         ON transactions (account_id, bank_transaction_id)
         WHERE bank_transaction_id IS NOT NULL;",
-    // 5: categories. Flat: none sits inside another. `name_key` follows
-    // `accounts::name_key`, as account names do. `swatch` is the colour,
-    // 1 to 8 (`Swatch`). Ids leave the ledger, so they are never reused
-    // (ADR-0004); the next swatch is worked out from the highest id ever
-    // used, so a new category keeps taking the next one in turn even after
-    // deletions.
-    //
-    // The starter set is inserted here, so it reaches every database exactly
-    // once and a category the user deletes stays deleted. It is inserted in
-    // the order of its name keys, the order the ledger lists categories in,
-    // with swatches 1 to 8 and round again, so neighbours in the list differ.
-    // These keys are `name_key` of each name; a test checks that.
-    //
-    // A transaction has at most one category. The foreign key has no ON
-    // DELETE action, so a category in use can't be deleted; the ledger
-    // checks first to say how many transactions use it. The index is
-    // partial because most transactions start uncategorised.
     "CREATE TABLE categories (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT NOT NULL CHECK (
@@ -203,15 +122,6 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ALTER TABLE transactions ADD COLUMN category_id INTEGER REFERENCES categories (id);
     CREATE INDEX transactions_category ON transactions (category_id)
         WHERE category_id IS NOT NULL;",
-    // 6: CSV mappings. At most one per account: the `CsvMapping` the last
-    // CSV import into it was read with, saved in the same write as that
-    // import, so the next one starts from it. Columns count from 0. The
-    // codes are `csv_mappings`' own. The amount is one signed column or a
-    // money-in and a money-out column, never both and never one column
-    // twice; a pending marker has its column and its value or neither. The
-    // account's id is the key and no id of this table leaves the ledger.
-    // The foreign key has no ON DELETE action, so whatever deletes an
-    // account must delete its mapping first.
     "CREATE TABLE csv_mappings (
         account_id INTEGER PRIMARY KEY REFERENCES accounts (id),
         delimiter TEXT NOT NULL CHECK (delimiter IN ('comma', 'semicolon', 'tab')),
@@ -243,40 +153,18 @@ pub(crate) const MIGRATIONS: &[&str] = &[
 
 pub(crate) fn user_version(conn: &Connection) -> Result<usize> {
     let version: i64 = conn.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    // SQLite stores user_version as a 32-bit signed int; ours never goes negative.
     Ok(usize::try_from(version).unwrap_or(0))
 }
 
-/// Brings the database up to `migrations.len()`, applying each missing migration
-/// in its own transaction, so a failure leaves `user_version` at the last good
-/// one.
-///
-/// Safe when other connections or processes migrate the same database
-/// concurrently: whether to run a migration is decided from a version read under
-/// the write lock, so no migration runs twice. Refuses a database from a newer
-/// build with [`Error::SchemaTooNew`]. The connection's busy timeout should be set
-/// first, as it bounds the wait for another migrator.
-///
-/// Each migration runs with foreign keys off and must leave no broken
-/// reference, or it rolls back. The connection's `foreign_keys` setting is the
-/// same afterwards as before, whether migrating succeeded or failed.
 pub(crate) fn migrate(conn: &mut Connection, migrations: &[&str]) -> Result<()> {
     migrate_after_unlocked_read(conn, migrations, || {})
 }
 
-/// [`migrate`], running `after_unlocked_read` between the unlocked version check
-/// and taking the write lock, which is the window another process can migrate in.
-/// Tests use it to make that race happen on purpose.
 fn migrate_after_unlocked_read(
     conn: &mut Connection,
     migrations: &[&str],
     after_unlocked_read: impl FnOnce(),
 ) -> Result<()> {
-    // Fast path: a database that is already current is the usual case, and
-    // checking it takes no lock, so an ordinary open never waits on another
-    // process's write. It only decides to skip or refuse; it never decides to
-    // migrate. Versions only move forward, so a version that is already too
-    // new can be refused without the lock too.
     let current = user_version(conn)?;
     if current > migrations.len() {
         return Err(Error::SchemaTooNew {
@@ -288,10 +176,6 @@ fn migrate_after_unlocked_read(
         return Ok(());
     }
     after_unlocked_read();
-    // A migration may rebuild a table that others refer to, which needs foreign
-    // keys off, and the setting can't change inside a transaction. So they are
-    // off for every migration, checked before each commit, and put back as
-    // they were afterwards, on success and on error alike.
     let foreign_keys_were_on: bool =
         conn.pragma_query_value(None, "foreign_keys", |row| row.get(0))?;
     if foreign_keys_were_on {
@@ -307,13 +191,8 @@ fn migrate_after_unlocked_read(
     result
 }
 
-/// Applies every missing migration, each in its own IMMEDIATE transaction, and
-/// refuses to commit one that leaves a foreign key violation. The connection's
-/// foreign keys must already be off.
 fn apply_pending(conn: &mut Connection, migrations: &[&str]) -> Result<()> {
     loop {
-        // IMMEDIATE takes the write lock before the version is read, so the
-        // version cannot change under us, and the busy timeout covers the wait.
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = user_version(&tx)?;
         if current > migrations.len() {
@@ -333,8 +212,6 @@ fn apply_pending(conn: &mut Connection, migrations: &[&str]) -> Result<()> {
     }
 }
 
-/// Fails if any row refers to a row that does not exist, so the migration that
-/// caused it rolls back instead of committing a broken database.
 fn refuse_foreign_key_violations(conn: &Connection) -> Result<()> {
     let mut check = conn.prepare("PRAGMA foreign_key_check")?;
     let mut rows = check.query([])?;
@@ -448,7 +325,6 @@ mod tests {
         for _ in 0..100 {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path().join("stacktite.db");
-            // Switch to WAL up front so only the migration is racing.
             let setup = Connection::open(&path).unwrap();
             let _: String = setup
                 .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
@@ -599,7 +475,6 @@ mod tests {
         .collect()
     }
 
-    /// A schema version 2 database with gaps in its ids.
     fn version_two_ledger() -> Connection {
         let mut conn = Connection::open_in_memory().unwrap();
         conn.pragma_update(None, "foreign_keys", "ON").unwrap();
@@ -690,8 +565,6 @@ mod tests {
             ]
         );
 
-        // The copied rows carry each table's highest id into its sequence, so
-        // deleting the highest rows doesn't free their ids, in either table.
         conn.execute_batch(
             "DELETE FROM transactions WHERE id = 11;
              DELETE FROM accounts WHERE id = 9;",
@@ -732,10 +605,8 @@ mod tests {
             .unwrap()
             .map(|row| row.unwrap())
             .collect();
-        // `imports` is migration 4's and `categories` migration 5's.
         assert_eq!(parents, ["accounts", "categories", "imports"]);
 
-        // The key is enforced, not just recorded.
         assert!(insert_transaction(&conn, 404, "2026-01-01", "orphan").is_err());
         let leftovers: i64 = conn
             .query_row(
@@ -899,8 +770,6 @@ mod tests {
             assert!(insert_account(&conn, 1, name).is_err(), "{name:?}");
         }
 
-        // Every character Rust's `str::trim` removes, not only a sample, so
-        // the schema's list can't drift from Rust's.
         for c in (0..=char::MAX as u32)
             .filter_map(char::from_u32)
             .filter(|c| c.is_whitespace())
@@ -1083,7 +952,6 @@ mod tests {
         migrate(&mut conn, MIGRATIONS).unwrap();
 
         assert!(insert_transaction(&conn, 2, "2026-03-01", "fp-1").is_err());
-        // The same fingerprint in another account is fine.
         insert_transaction(&conn, 5, "2026-03-01", "fp-1").unwrap();
     }
 }

@@ -10,8 +10,6 @@ fn currency(code: &str) -> Currency {
     Currency::new(code).unwrap()
 }
 
-/// A plain comma-separated mapping: date, payee, signed amount, in columns
-/// 0, 1 and 2, with one header row.
 fn simple_mapping() -> CsvMapping {
     CsvMapping {
         delimiter: CsvDelimiter::Comma,
@@ -41,8 +39,6 @@ fn uk_current_mapping() -> CsvMapping {
 fn eu_split_columns_mapping() -> CsvMapping {
     CsvMapping {
         delimiter: CsvDelimiter::Semicolon,
-        // Two lines about the account and the column titles; the blank line
-        // between them doesn't count.
         header_rows: 3,
         date_column: 0,
         date_order: DateOrder::DayMonthYear,
@@ -82,8 +78,6 @@ fn parse_gbp(text: &str, mapping: &CsvMapping) -> ParsedCsv {
     parse(text.as_bytes(), mapping, currency("GBP")).unwrap()
 }
 
-/// Each line as `(posted, amount, payee, memo, id)`, for comparing whole
-/// statements at a glance.
 type Summary = (String, String, String, Option<String>, Option<String>);
 
 fn summary(parsed: &ParsedCsv) -> Vec<Summary> {
@@ -200,7 +194,6 @@ fn reads_a_european_style_file_with_split_columns_in_windows_1252() {
             ),
         ]
     );
-    // The footer total has no date, so it is reported, not imported.
     assert_eq!(problems(&parsed), [(10, RowProblem::Date(String::new()))]);
     assert_eq!(
         parsed.unreadable_rows[0].fields,
@@ -254,9 +247,6 @@ fn reads_a_us_style_card_file_with_pending_lines_and_transaction_ids() {
     );
 }
 
-/// Parser output is part of the fingerprint format (ADR-0003). These
-/// expected values were recorded when the CSV parser was written and must
-/// never change: a change here means users' earlier imports stop matching.
 #[test]
 fn produces_the_recorded_fingerprints() {
     let uk = parse(UK_CURRENT, &uk_current_mapping(), currency("GBP")).unwrap();
@@ -270,7 +260,6 @@ fn produces_the_recorded_fingerprints() {
         ]
     );
 
-    // Windows-1252 payees.
     let eu = parse(
         EU_SPLIT_COLUMNS,
         &eu_split_columns_mapping(),
@@ -287,7 +276,6 @@ fn produces_the_recorded_fingerprints() {
         ]
     );
 
-    // A leading byte-order mark, and transaction ids.
     let us = parse(US_CARD, &us_card_mapping(), currency("USD")).unwrap();
     assert_eq!(
         fingerprint_texts(&us),
@@ -371,8 +359,6 @@ fn reads_utf8_with_or_without_a_byte_order_mark_and_windows_1252_alike() {
 
 #[test]
 fn reads_the_first_column_of_a_file_with_a_byte_order_mark() {
-    // A byte-order mark left in place would end up in the first column's
-    // first cell, so a status or date there would no longer match.
     let mut bytes = b"\xEF\xBB\xBF".to_vec();
     bytes.extend_from_slice(b"12/12/2026,Costa,-4.50\n");
     let mapping = CsvMapping {
@@ -665,9 +651,6 @@ fn reads_split_amount_columns() {
     );
 }
 
-/// A tab-separated file with a title line and split "Paid out" and "Paid
-/// in" columns, writing each paid-out amount with `out_sign` before it and
-/// each paid-in amount with `in_sign`.
 fn kestrel(out_sign: &str, in_sign: &str) -> String {
     format!(
         "Kestrel Bank statement\n\
@@ -839,8 +822,6 @@ fn reports_split_amounts_whose_sign_differs_from_the_rest_of_their_column() {
         ]
     );
 
-    // The first row alone has the minority sign, so a sample of just that
-    // row marks it too.
     let rows = sample(text.as_bytes(), &mapping, currency("GBP"), 1).unwrap();
     assert_eq!(
         rows[0].reading,
@@ -1025,8 +1006,6 @@ fn detects_each_fixture_s_delimiter() {
 
 #[test]
 fn detects_semicolons_in_a_file_with_decimal_commas() {
-    // Splitting on commas gives a steady three fields here too, but
-    // semicolons give more.
     let text = "12.12.2026;Costa;-4,50;1.234,56\n13.12.2026;Pret;-3,00;1.231,56\n";
     assert_eq!(
         preview(text.as_bytes(), None, 10).unwrap().delimiter,
@@ -1128,7 +1107,6 @@ fn a_sample_refuses_what_parse_refuses() {
 
 #[test]
 fn counts_the_rows_that_are_not_blank_headers_included() {
-    // The quoted memo's line break is inside one row.
     assert_eq!(count_rows(US_CARD, CsvDelimiter::Comma).unwrap(), 8);
     assert_eq!(count_rows(b"", CsvDelimiter::Comma).unwrap(), 0);
     assert_eq!(

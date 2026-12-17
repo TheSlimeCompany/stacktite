@@ -1,26 +1,3 @@
-//! A select: a control showing one choice from a list, which opens a menu of
-//! the others, such as the account the import sheet imports into.
-//!
-//! The control is drawn to the import sheet's "Into" picker: a surface fill
-//! with a top highlight and a hairline edge, [`theme::SPACING_CONTROL`] tall,
-//! the choice in ink 13/500, its detail in faint and a chevron. The menu is
-//! drawn to the period picker's popover: 272px wide, 4px under the control
-//! with left edges aligned, its options 30px tall with the detail at the
-//! right in faint, and a hint line under them. Paper has no board for a
-//! select of its own, so the highlighted option takes the surface-hover fill
-//! of a hovered item.
-//!
-//! Keys follow the sidebar's: ↵, space or ↓ open the menu on the chosen
-//! option; ↑ and ↓ move through it, stopping at the ends; ↵ picks; esc
-//! closes it without choosing. A click outside the menu, or focus leaving
-//! the control, closes it too. While the menu is closed esc is left to
-//! whatever is around the control, such as a sheet that closes. Keyboard
-//! focus draws the buttons' ring. Call [`bind_keys`] once at start-up.
-//!
-//! The rules for moving through the menu live in [`Menu`], apart from GPUI,
-//! so they are tested without a window. The view that owns a select hears
-//! about a choice through [`SelectEvent`].
-
 use gpui::{
     App, BoxShadow, Context, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement, KeyBinding,
     MouseButton, Pixels, SharedString, Subscription, Window, actions, anchored, deferred, div,
@@ -30,32 +7,16 @@ use gpui::{
 use crate::icon::Icon;
 use crate::theme;
 
-/// The key context of a select whose menu is closed.
 pub const KEY_CONTEXT: &str = "Select";
-/// The key context of a select whose menu is open, so esc closes the menu
-/// rather than whatever holds the select.
 pub const MENU_KEY_CONTEXT: &str = "SelectMenu";
 
-/// Size of the chevron, from the "Into" picker.
 const CHEVRON: gpui::Pixels = px(12.);
 
 actions!(
     select,
-    [
-        /// Opens the menu on the chosen option.
-        OpenMenu,
-        /// Highlights the option above.
-        HighlightPrevious,
-        /// Highlights the option below.
-        HighlightNext,
-        /// Chooses the highlighted option and closes the menu.
-        Pick,
-        /// Closes the menu without choosing.
-        CloseMenu,
-    ]
+    [OpenMenu, HighlightPrevious, HighlightNext, Pick, CloseMenu,]
 );
 
-/// Registers the select's keys. Call it once at start-up.
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys(key_bindings());
 }
@@ -75,16 +36,10 @@ fn key_bindings() -> Vec<KeyBinding> {
     ]
 }
 
-/// One choice in a select.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectOption {
-    /// What the option is called, in the control and the menu.
     pub label: SharedString,
-    /// A little more about it in faint, such as an account's currency.
     pub detail: Option<SharedString>,
-    /// Whether the control shows the option, once chosen, in faint regular
-    /// rather than ink: a choice that means "nothing", such as a CSV
-    /// column's Ignore.
     pub faint: bool,
 }
 
@@ -102,23 +57,18 @@ impl SelectOption {
         self
     }
 
-    /// Shows the option in faint in the control once chosen.
     pub fn faint(mut self) -> Self {
         self.faint = true;
         self
     }
 }
 
-/// The open menu: which option the keyboard or the pointer has highlighted.
-/// It holds no GPUI state, so its rules are tested without a window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Menu {
     highlighted: usize,
 }
 
 impl Menu {
-    /// A menu of `len` options opened on `chosen`, or on the first option
-    /// when nothing is chosen yet. `None` when there is nothing to choose.
     pub fn open(chosen: Option<usize>, len: usize) -> Option<Menu> {
         (len > 0).then(|| Menu {
             highlighted: chosen.filter(|&index| index < len).unwrap_or(0),
@@ -129,8 +79,6 @@ impl Menu {
         self.highlighted
     }
 
-    /// Moves the highlight `delta` options, stopping at the ends of the
-    /// `len` options, as the sidebar does.
     pub fn step(self, delta: isize, len: usize) -> Menu {
         Menu {
             highlighted: self
@@ -140,7 +88,6 @@ impl Menu {
         }
     }
 
-    /// Highlights `index`, as the pointer moving over an option does.
     pub fn hover(self, index: usize, len: usize) -> Menu {
         if index < len {
             Menu { highlighted: index }
@@ -150,35 +97,20 @@ impl Menu {
     }
 }
 
-/// What a [`Select`] tells the view that owns it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectEvent {
-    /// The user chose the option at this index, which differs from the one
-    /// chosen before.
     Chosen(usize),
 }
 
-/// A select. Create it with `cx.new`, give it options with
-/// [`set_options`](Self::set_options), and subscribe to its
-/// [`SelectEvent`]s.
 pub struct Select {
     focus: FocusHandle,
     options: Vec<SelectOption>,
     chosen: Option<usize>,
-    /// What the control says while nothing is chosen.
     placeholder: SharedString,
-    /// The menu, while it is open.
     menu: Option<Menu>,
-    /// Set while the press that closed the menu from outside it is still
-    /// being handled, so a press on the control itself closes the menu
-    /// rather than closing and opening it again.
     closed_by_press: bool,
     disabled: bool,
-    /// A fixed width, with the chevron at the right edge, or `None` to fit
-    /// the choice.
     width: Option<Pixels>,
-    /// Whether the chosen label is regular rather than medium, as a format
-    /// setting's is beside the account it goes into.
     regular: bool,
     _blur: Subscription,
 }
@@ -215,21 +147,16 @@ impl Select {
         }
     }
 
-    /// Gives the control a fixed width, with the chevron at its right edge,
-    /// so a column of selects lines up whatever each one shows.
     pub fn with_width(mut self, width: Pixels) -> Self {
         self.width = Some(width);
         self
     }
 
-    /// Shows the chosen label in regular weight rather than medium.
     pub fn regular(mut self) -> Self {
         self.regular = true;
         self
     }
 
-    /// Replaces the options and which one is chosen. An open menu closes,
-    /// because the option it highlights may have moved.
     pub fn set_options(
         &mut self,
         options: Vec<SelectOption>,
@@ -242,13 +169,10 @@ impl Select {
         cx.notify();
     }
 
-    /// The index of the chosen option, if any.
     pub fn chosen(&self) -> Option<usize> {
         self.chosen
     }
 
-    /// Chooses the option at `index` without telling the owner, which
-    /// already knows.
     pub fn set_chosen(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
         let index = index.filter(|&index| index < self.options.len());
         if self.chosen != index {
@@ -257,8 +181,6 @@ impl Select {
         }
     }
 
-    /// A disabled select shows at [`theme::OPACITY_DISABLED`] and doesn't
-    /// open.
     pub fn set_disabled(&mut self, disabled: bool, cx: &mut Context<Self>) {
         if self.disabled != disabled {
             self.disabled = disabled;
@@ -300,8 +222,6 @@ impl Select {
         }
     }
 
-    /// Chooses `index`, closes the menu and, if the choice changed, tells
-    /// the owner.
     fn choose(&mut self, index: usize, cx: &mut Context<Self>) {
         self.menu = None;
         if index < self.options.len() && self.chosen != Some(index) {
@@ -389,8 +309,6 @@ impl Select {
             .shadow(popover_shadow())
             .on_mouse_down_out(cx.listener(|select, _, _window, cx| {
                 select.close(cx);
-                // The press reaches the control after this, if it landed
-                // there; forget it once the press is handled.
                 select.closed_by_press = true;
                 let this = cx.entity().downgrade();
                 cx.defer(move |cx| {
@@ -474,8 +392,6 @@ impl Render for Select {
                     .text_color(theme::COLOR_FAINT)
                     .child(detail)
             }))
-            // With a fixed width the room left goes before the chevron, so
-            // it sits at the right edge.
             .when(self.width.is_some(), |control| {
                 control.child(div().flex_1().min_w_0())
             })
@@ -493,7 +409,6 @@ impl Render for Select {
                     MouseButton::Left,
                     cx.listener(|select, _, window, cx| {
                         window.focus(&select.focus, cx);
-                        // A press that just closed the menu leaves it closed.
                         if !std::mem::take(&mut select.closed_by_press) {
                             select.open(cx);
                         }
@@ -509,9 +424,6 @@ impl Render for Select {
                 .on_action(cx.listener(|select, _: &CloseMenu, _window, cx| select.close(cx)))
         };
 
-        // The menu hangs from a zero-height box under the control, so it opens
-        // 4px below with left edges aligned, and is drawn above everything
-        // else in the window.
         div()
             .flex_none()
             .flex()
@@ -529,7 +441,6 @@ impl Render for Select {
     }
 }
 
-/// A shadow with no blur or offset: an edge or a ring.
 fn ring(colour: impl Into<Hsla>, spread: f32, inset: bool) -> BoxShadow {
     BoxShadow {
         color: colour.into(),
@@ -540,7 +451,6 @@ fn ring(colour: impl Into<Hsla>, spread: f32, inset: bool) -> BoxShadow {
     }
 }
 
-/// The 1px highlight along a raised surface's top edge.
 fn top_highlight() -> BoxShadow {
     BoxShadow {
         offset: point(px(0.), px(1.)),
@@ -548,14 +458,10 @@ fn top_highlight() -> BoxShadow {
     }
 }
 
-/// The control at rest: the top highlight and a hairline edge.
 fn resting_shadow() -> Vec<BoxShadow> {
     vec![top_highlight(), ring(theme::COLOR_HAIRLINE, 1., true)]
 }
 
-/// The control with keyboard focus: the buttons' 2px accent-text ring
-/// outside a 2px gap, then its resting edge. GPUI paints later shadows on
-/// top, so the ring comes first.
 fn focused_shadow() -> Vec<BoxShadow> {
     let mut shadows = vec![
         ring(theme::COLOR_ACCENT_TEXT, 4., false),
@@ -565,7 +471,6 @@ fn focused_shadow() -> Vec<BoxShadow> {
     shadows
 }
 
-/// The popover's edges and its drop shadow, from the period picker.
 fn popover_shadow() -> Vec<BoxShadow> {
     vec![
         BoxShadow {
@@ -593,7 +498,6 @@ mod tests {
     fn a_menu_opens_on_the_chosen_option_or_the_first() {
         assert_eq!(Menu::open(Some(2), 4).map(Menu::highlighted), Some(2));
         assert_eq!(Menu::open(None, 4).map(Menu::highlighted), Some(0));
-        // A choice past the end, after the options shrank, starts at the top.
         assert_eq!(Menu::open(Some(9), 4).map(Menu::highlighted), Some(0));
     }
 

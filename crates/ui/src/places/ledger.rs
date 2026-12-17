@@ -1,28 +1,3 @@
-//! The Ledger place: every transaction, newest first, one 32px row each.
-//!
-//! The rows follow the "Ledger row" board in Paper, with the columns the
-//! ledger can fill today: the date, the bank's description, the account and
-//! the amount. The board's Category column waits until the ledger records
-//! categories, so no column says the same thing on every row, and its hover
-//! fill, focus bar and select box wait until a row does something. Amounts
-//! are in JetBrains Mono, money in at medium weight; dates read `12 Dec`, with
-//! the year added for any other year (`12 Dec 2025`).
-//!
-//! The list is virtualised with GPUI's `uniform_list`, so only the rows on
-//! screen are built, and it reads the ledger a page at a time: the first page
-//! when the place opens, and the next whenever the rows on screen come within
-//! [`FETCH_AHEAD`] of the end of what has been read. Every read runs on the
-//! background executor; the view keeps only the rows' text.
-//!
-//! The view observes the app's [`LedgerWatch`] and reloads from the top when
-//! the ledger moves on, reading as many rows as it had, so new transactions
-//! appear without a restart and a deep scroll position isn't lost. A page
-//! that comes back read at another revision than the rows above it is
-//! dropped, because keyset pages only join up within one revision: the
-//! reload that follows replaces it.
-//!
-//! With no transactions the place shows the "nothing yet" empty state.
-
 use std::collections::HashMap;
 use std::ops::Range;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -43,37 +18,24 @@ use crate::money;
 use crate::theme;
 use crate::watch::{Freshness, LedgerWatch};
 
-/// How many transactions one read asks for: the most a page holds, so
-/// scrolling through a large ledger takes as few reads as it can.
 const PAGE_SIZE: usize = MAX_PAGE_SIZE;
 
-/// How close to the end of the rows read so far the rows on screen come
-/// before the next page is read, so it is usually in before it is reached.
 const FETCH_AHEAD: usize = 100;
 
-/// Width of the date column: wide enough for a date with its year, such as
-/// "28 May 2025" (about 84px at 13px Inter), on every row, so the columns
-/// never shift while scrolling. The board's 52px
-/// (`--container-column-date`) fits only a date without one; agreed with the
-/// developer on 2026-12-15 for SLI-247 until the board has a token for it.
 const DATE_COLUMN: Pixels = px(88.);
 
-/// Size of the sort arrow beside "Date", from the "Ledger row" board.
 const SORT_ICON: Pixels = px(10.);
 
-/// Short month names, as dates are written in the Ledger.
 pub(crate) const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
-/// One transaction as a row shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
     date: SharedString,
     description: SharedString,
     account: SharedString,
     amount: SharedString,
-    /// Money in, which the board sets apart at medium weight.
     money_in: bool,
 }
 
@@ -87,8 +49,6 @@ impl Row {
         Row {
             date: date_label(transaction.posted, this_year).into(),
             description: description(transaction),
-            // Accounts are never removed or renamed and their names are read
-            // after the rows, so every row's account is there.
             account: accounts.get(&stored.account).cloned().unwrap_or_default(),
             amount: money::format(transaction.amount).into(),
             money_in: transaction.amount.minor() > 0,
@@ -96,9 +56,6 @@ impl Row {
     }
 }
 
-/// `date` as the Ledger writes it: day and short month (`12 Dec`), and the
-/// year as well when it isn't `this_year` (`12 Dec 2025`). Month names rule
-/// out reading the day and month the wrong way round.
 pub(crate) fn date_label(date: Date, this_year: u16) -> String {
     let month = MONTHS[usize::from(date.month() - 1)];
     if date.year() == this_year {
@@ -108,8 +65,6 @@ pub(crate) fn date_label(date: Date, this_year: u16) -> String {
     }
 }
 
-/// What the Description column shows: who was paid or who paid, as the bank
-/// wrote it, or the bank's further description when it gave no payee.
 pub(crate) fn description(transaction: &Transaction) -> SharedString {
     if transaction.payee.trim().is_empty() {
         transaction.memo.clone().unwrap_or_default().into()
@@ -118,9 +73,6 @@ pub(crate) fn description(transaction: &Transaction) -> SharedString {
     }
 }
 
-/// The current year, from the system clock in UTC. Only the year is needed,
-/// to decide whether a date shows its year, so the hours around New Year
-/// when UTC and local time are in different years make no other difference.
 pub(crate) fn current_year() -> u16 {
     let days = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -128,49 +80,30 @@ pub(crate) fn current_year() -> u16 {
     year_of_day(days)
 }
 
-/// The Gregorian year of the day `days` after 1 January 1970 (Howard
-/// Hinnant's `civil_from_days`, for days on or after the epoch).
 fn year_of_day(days: u64) -> u16 {
-    // Counted from 1 March 0000, so the leap day ends each year.
     let days = days + 719_468;
     let era = days / 146_097;
     let day_of_era = days % 146_097;
     let year_of_era =
         (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
     let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    // Months from March: 10 and 11 are January and February of the next year.
     let month_from_march = (5 * day_of_year + 2) / 153;
     let year = era * 400 + year_of_era + u64::from(month_from_march >= 10);
     u16::try_from(year).unwrap_or(u16::MAX)
 }
 
-/// The rows read so far, all at one revision.
 #[derive(Debug)]
 struct Register {
-    /// The revision every row was read at.
     revision: Revision,
     rows: Vec<Row>,
-    /// Where the next page starts, or `None` once the oldest transaction has
-    /// been read.
     next: Option<TransactionCursor>,
-    /// Every account's name, for the rows still to come.
     accounts: HashMap<AccountId, SharedString>,
-    /// The year whose dates are written without it.
     this_year: u16,
-    /// Why the next page couldn't be read, if it couldn't. No more pages are
-    /// read until the ledger moves on and the register is read again.
     stalled: Option<SharedString>,
-    /// True once a page has come back read at a later revision: the rows no
-    /// longer join up with the ledger, and a reload is due.
     stale: bool,
 }
 
 impl Register {
-    /// Reads the newest transactions, at least `at_least` of them when the
-    /// ledger holds that many, and every account's name. Stops early, with
-    /// what it has, if the ledger moves on between pages: the rows it
-    /// returns all come from one revision, and the reload that the move
-    /// brings about reads the rest.
     fn read(ledger: &Ledger, at_least: usize, this_year: u16) -> stacktite_ledger::Result<Self> {
         let (revision, first) = ledger.list_transactions(None, None, PAGE_SIZE)?;
         let mut transactions = first.transactions;
@@ -185,7 +118,6 @@ impl Register {
             transactions.extend(page.transactions);
             next = page.next;
         }
-        // After the rows, so every account a row names is here.
         let (_, accounts) = ledger.list_accounts()?;
         let accounts: HashMap<_, _> = accounts
             .into_iter()
@@ -211,14 +143,10 @@ impl Register {
         })
     }
 
-    /// Whether the next page should be read now.
     fn wants_more(&self) -> bool {
         self.next.is_some() && self.stalled.is_none() && !self.stale
     }
 
-    /// Adds the page that follows the rows, read at `read_at`. A page from
-    /// another revision is dropped and marks the register stale, and the
-    /// result is false: the view should reload.
     fn append(
         &mut self,
         read_at: Revision,
@@ -239,29 +167,19 @@ impl Register {
     }
 }
 
-/// Where loading stands.
 enum Load {
-    /// Nothing has loaded yet. Reading takes milliseconds, so this draws
-    /// nothing rather than flashing a message.
     Loading,
     Loaded(Register),
-    /// The ledger couldn't be read. The message says why.
     Failed(SharedString),
 }
 
-/// The Ledger place.
 pub struct LedgerView {
     watch: Entity<LedgerWatch>,
     load: Load,
-    /// When to read the register again.
     freshness: Freshness,
-    /// Counts finished loads, so a page asked for before a reload is never
-    /// added to the register that replaced its own.
     generation: u64,
-    /// True while the next page is being read.
     fetching: bool,
     scroll: UniformListScrollHandle,
-    /// The empty state's "Import a file" button.
     import_focus: FocusHandle,
     _watch: Subscription,
 }
@@ -291,9 +209,6 @@ impl LedgerView {
         view
     }
 
-    /// Reads the register from the top on the background executor, as many
-    /// rows as are shown now and at least a page, then shows it. Call it only
-    /// when [`Freshness`] says to, so one load runs at a time.
     fn load(&mut self, cx: &mut Context<Self>) {
         let ledger = self.watch.read(cx).ledger().clone();
         let at_least = match &self.load {
@@ -310,8 +225,6 @@ impl LedgerView {
             this.update(cx, |view, cx| {
                 let (read_at, load) = match result {
                     Ok(register) => (Some(register.revision), Load::Loaded(register)),
-                    // Tried again once the data moves on from the revision
-                    // that failed, not every time the watch looks.
                     Err(error) => (before, Load::Failed(error.to_string().into())),
                 };
                 let again = view.freshness.loaded(read_at);
@@ -333,8 +246,6 @@ impl LedgerView {
         .detach();
     }
 
-    /// Reads the page after the rows on the background executor and adds it,
-    /// unless one is being read already or there is nothing more to read.
     fn fetch_more(&mut self, cx: &mut Context<Self>) {
         if self.fetching {
             return;
@@ -379,8 +290,6 @@ impl LedgerView {
         .detach();
     }
 
-    /// The rows in `range`, for the list. Reads the next page when they come
-    /// near the end of what has been read.
     fn rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Load::Loaded(register) = &self.load else {
             return Vec::new();
@@ -389,7 +298,6 @@ impl LedgerView {
         let elements = range
             .map(|index| match register.rows.get(index) {
                 Some(row) => ledger_row(row).into_any_element(),
-                // The one item past the rows: why no more could be read.
                 None => {
                     stalled_row(register.stalled.clone().unwrap_or_default()).into_any_element()
                 }
@@ -422,9 +330,6 @@ impl Render for LedgerView {
             .into_any_element(),
             Load::Loaded(register) => {
                 let count = register.rows.len() + usize::from(register.stalled.is_some());
-                // Full bleed, as on the Ledger screen: the hairlines run to
-                // the window's edges and the rows pad themselves back in line
-                // with the title.
                 div()
                     .flex_1()
                     .min_h_0()
@@ -457,8 +362,6 @@ impl Render for LedgerView {
     }
 }
 
-/// The place when the ledger can't be read: what went wrong, and that
-/// nothing changed. It is an error, not an empty state.
 fn failed(message: SharedString) -> impl IntoElement {
     centred(
         div()
@@ -470,9 +373,6 @@ fn failed(message: SharedString) -> impl IntoElement {
     )
 }
 
-/// A row's frame: 32px, the board's lanes and gaps, and a soft hairline
-/// under it. Full width: `uniform_list` lays each row out on its own, and a
-/// row left to size itself shrinks to its content and breaks the lanes.
 fn frame() -> gpui::Div {
     div()
         .w_full()
@@ -485,13 +385,10 @@ fn frame() -> gpui::Div {
         .border_b_1()
 }
 
-/// The select box's lane, empty until rows can be selected.
 fn select_slot() -> impl IntoElement {
     div().w(theme::SPACING_4).flex_none()
 }
 
-/// The column heads: "Date" in ink-2 with the newest-first arrow, the rest
-/// in faint.
 fn column_heads() -> impl IntoElement {
     frame()
         .border_color(theme::COLOR_HAIRLINE)
@@ -526,7 +423,6 @@ fn column_heads() -> impl IntoElement {
         )
 }
 
-/// One transaction, as the board's default and money-in rows draw it.
 fn ledger_row(row: &Row) -> impl IntoElement {
     let weight = if row.money_in {
         theme::FONT_WEIGHT_MEDIUM
@@ -561,7 +457,6 @@ fn ledger_row(row: &Row) -> impl IntoElement {
                 .text_color(theme::COLOR_MUTED)
                 .child(row.account.clone()),
         )
-        // A very large amount may be wider than the column, so it never wraps.
         .child(
             div()
                 .min_w(theme::CONTAINER_COLUMN_AMOUNT)
@@ -575,7 +470,6 @@ fn ledger_row(row: &Row) -> impl IntoElement {
         )
 }
 
-/// The item after the last row when the next page couldn't be read.
 fn stalled_row(message: SharedString) -> impl IntoElement {
     frame()
         .border_color(theme::COLOR_HAIRLINE_SOFT)
@@ -606,7 +500,6 @@ mod tests {
             .unwrap()
     }
 
-    /// Imports `lines` of (date, minor units, payee) into `account`.
     fn import(ledger: &Ledger, account: AccountId, code: &str, lines: &[(Date, i64, &str)]) {
         let currency = Currency::new(code).unwrap();
         let lines: Vec<_> = lines
@@ -627,7 +520,6 @@ mod tests {
         ledger.commit_import(&preview, "synthetic.csv").unwrap();
     }
 
-    /// `count` transactions in one GBP account, one a day back from 2026.
     fn ledger_with(count: usize) -> Ledger {
         let ledger = Ledger::open_in_memory().unwrap();
         let everyday = account(&ledger, "Everyday", "GBP");
@@ -675,7 +567,6 @@ mod tests {
         assert_eq!(year_of_day(0), 1970);
         assert_eq!(year_of_day(364), 1970);
         assert_eq!(year_of_day(365), 1971);
-        // 2000 was a leap year: 29 February is still 2000, 31 December too.
         assert_eq!(year_of_day(11_016), 2000);
         assert_eq!(year_of_day(11_322), 2000);
         assert_eq!(year_of_day(11_323), 2001);

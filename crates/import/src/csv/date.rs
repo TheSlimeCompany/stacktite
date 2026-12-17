@@ -1,21 +1,5 @@
-//! Reads the dates in a CSV file's date column, in the order the mapping
-//! gives.
-
 use stacktite_core::{Date, DateOrder};
 
-/// Reads a date such as `03/04/2026`, `3.4.26`, `03 Apr 2026` or
-/// `2026-04-03T10:15:00` with its parts in `order`.
-///
-/// The three parts are runs of digits or of letters, separated by one of
-/// `/`, `-`, `.` or a space. The day and a numeric month are one or two
-/// digits; the month may instead be an English month name or its first
-/// three letters, in any case (`Sept` is accepted too). The year is four
-/// digits, or two digits for a year from 2000 to 2099. A time of day may
-/// follow after a space or a `T`, as long as it starts with a digit and
-/// holds a `:`; it is ignored,
-/// because the posted date is a day, not an instant.
-///
-/// Returns `None` for anything else, including a day that doesn't exist.
 pub(super) fn parse_date(text: &str, order: DateOrder) -> Option<Date> {
     let text = text.trim();
     let mut parts: Vec<&str> = Vec::with_capacity(3);
@@ -55,15 +39,11 @@ pub(super) fn parse_date(text: &str, order: DateOrder) -> Option<Date> {
     Date::new(year, u8::try_from(month).ok()?, u8::try_from(day).ok()?).ok()
 }
 
-/// Whether `rest`, what follows a date, is a time of day: a space or `T`,
-/// then a digit, with a `:` somewhere after it.
 fn is_time_of_day(rest: &str) -> bool {
     rest.strip_prefix([' ', 'T'])
         .is_some_and(|time| time.starts_with(|c: char| c.is_ascii_digit()) && time.contains(':'))
 }
 
-/// The value of `digits` if it is all ASCII digits and its length is in
-/// `lengths`.
 fn number(digits: &str, lengths: std::ops::RangeInclusive<usize>) -> Option<u16> {
     if !lengths.contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -71,8 +51,6 @@ fn number(digits: &str, lengths: std::ops::RangeInclusive<usize>) -> Option<u16>
     digits.parse().ok()
 }
 
-/// The month a part names: one or two digits, or an English month name or
-/// its first three letters.
 fn month_number(part: &str) -> Option<u16> {
     if part.starts_with(|c: char| c.is_ascii_digit()) {
         return number(part, 1..=2);

@@ -1,80 +1,32 @@
-//! Statements: what one bank file says about one account, normalised so every
-//! importer produces the same shape.
-//!
-//! `stacktite-import` builds a [`Statement`] from CSV, OFX or QFX bytes, and
-//! `stacktite-ledger` previews and commits it. Each line arrives with the
-//! dedupe [`Fingerprint`] the importer computed for it (ADR-0003), because
-//! the ledger matches lines on it but must not depend on the importer. This
-//! module only holds and checks the data: it parses nothing and computes no
-//! fingerprints.
-
 use std::collections::HashMap;
 use std::fmt;
 
 use crate::{Currency, Date, Money};
 
-/// What a file says about the account its lines belong to. Each field is
-/// `None` when the file doesn't say.
-///
-/// These are the bank's own details, as written in the file. They can help
-/// match the statement to a Stacktite account, but they are not that
-/// account.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StatementAccount {
-    /// The account's currency, when the file states one (OFX `CURDEF`).
     pub currency: Option<Currency>,
-    /// The bank's account number (OFX `ACCTID`).
     pub account_number: Option<String>,
-    /// The sort code, or the bank's equivalent branch code outside the UK
-    /// (OFX `BANKID`).
     pub sort_code: Option<String>,
 }
 
-/// One transaction as a statement gives it.
-///
-/// A line holds what the file says, after the importer has read the bank's
-/// own date and amount formats: nothing here is matched, categorised or
-/// tidied for display.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StatementLine {
-    /// The day the transaction posted to the account.
     pub posted: Date,
-    /// Signed from the account's point of view: money out is negative.
     pub amount: Money,
-    /// Who was paid or who paid, as the bank wrote it. May be empty.
     pub payee: String,
-    /// Any further description the bank gives, such as a reference.
     pub memo: Option<String>,
-    /// The bank's own id for the transaction, when the file has one (OFX
-    /// `FITID`, or a CSV file's transaction id column). Not part of the fingerprint, but the ledger matches on it
-    /// before the fingerprint when importing (ADR-0003), so it is kept as
-    /// the file wrote it.
     pub bank_transaction_id: Option<String>,
 }
 
-/// The dedupe fingerprint of a statement line: readable canonical text such
-/// as `2026-12-12|-4.50|costa coffee|0`.
-///
-/// A line whose fingerprint its account already holds is already imported,
-/// unless the line and the stored transaction both have a bank transaction
-/// id and the ids differ: then the ledger imports it as a possible
-/// duplicate. A matching bank transaction id settles it first, whatever the
-/// fingerprint says. `stacktite-import` computes
-/// fingerprints; the format and its guarantees are in ADR-0003. This type
-/// only carries the text, so the ledger can store it and compare it.
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Fingerprint(String);
 
 impl Fingerprint {
-    /// Wraps fingerprint text, such as text the ledger read back from
-    /// storage. It is not checked: only `stacktite-import` should build new
-    /// fingerprints.
     pub fn from_text(text: String) -> Self {
         Self(text)
     }
 
-    /// The fingerprint's canonical text, exactly as it was built or stored,
-    /// for the ledger to store and compare.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -92,17 +44,6 @@ impl fmt::Debug for Fingerprint {
     }
 }
 
-/// The lines of one file for one account, each with its fingerprint.
-///
-/// Construction guarantees that:
-///
-/// - every line is in one currency, which is the account's stated currency
-///   when the file gives one;
-/// - every line has exactly one fingerprint;
-/// - no two lines share a fingerprint, so the ledger can commit the lines
-///   without tripping over its own unique index.
-///
-/// A file that holds several accounts becomes several statements.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Statement {
     account: StatementAccount,
@@ -110,48 +51,21 @@ pub struct Statement {
     fingerprints: Vec<Fingerprint>,
 }
 
-/// Why a [`Statement`] could not be built.
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum StatementError {
-    /// The lines and fingerprints were not one to one.
     #[error("{lines} lines were given {fingerprints} fingerprints")]
-    FingerprintCount {
-        /// How many lines were given.
-        lines: usize,
-        /// How many fingerprints were given.
-        fingerprints: usize,
-    },
-    /// A line is not in the statement's currency.
+    FingerprintCount { lines: usize, fingerprints: usize },
     #[error("line {line} is in {found}, but the statement is in {expected}")]
     MixedCurrencies {
-        /// The index of the first line in the wrong currency.
         line: usize,
-        /// The account's stated currency, or the first line's when none is
-        /// stated.
         expected: Currency,
-        /// The currency of the line at `line`.
         found: Currency,
     },
-    /// Two lines were given the same fingerprint, so the ledger could not
-    /// tell them apart. Fingerprints built by `stacktite-import` never do
-    /// this, because identical lines get different occurrence indices.
     #[error("lines {first} and {repeat} have the same fingerprint")]
-    RepeatedFingerprint {
-        /// The index of the first line with the fingerprint.
-        first: usize,
-        /// The index of the first later line that repeats it.
-        repeat: usize,
-    },
+    RepeatedFingerprint { first: usize, repeat: usize },
 }
 
 impl Statement {
-    /// Builds a statement from its lines, in file order, and the fingerprint
-    /// of each line, in the same order.
-    ///
-    /// Fails if the counts differ, if any line's currency differs from the
-    /// account's stated currency or, when none is stated, from the first
-    /// line's, or if two lines have the same fingerprint. A statement with no
-    /// lines is allowed: a file may cover a period with no transactions.
     pub fn new(
         account: StatementAccount,
         lines: Vec<StatementLine>,
@@ -193,42 +107,22 @@ impl Statement {
         })
     }
 
-    /// What the file says about the account, as the importer read it.
     pub fn account(&self) -> &StatementAccount {
         &self.account
     }
 
-    /// The lines in file order.
     pub fn lines(&self) -> &[StatementLine] {
         &self.lines
     }
 
-    /// The fingerprints, one per line, in the same order as [`Statement::lines`].
     pub fn fingerprints(&self) -> &[Fingerprint] {
         &self.fingerprints
     }
 
-    /// Each line with its fingerprint, in file order.
     pub fn entries(&self) -> impl ExactSizeIterator<Item = (&StatementLine, &Fingerprint)> {
         self.lines.iter().zip(&self.fingerprints)
     }
 
-    /// Each line with its fingerprint, oldest first, whichever direction the
-    /// file was written in.
-    ///
-    /// The direction is read from the dates: if the first line's posted date
-    /// is later than the last line's, the file is newest first and this
-    /// reverses it; if the first is earlier, the file is oldest first and
-    /// this keeps file order. When the first and last lines are on the same
-    /// day the dates cannot tell, so the file is taken to be newest first, as
-    /// bank exports more often are, and is reversed. This is an assumption to
-    /// revisit if a real bank's file disproves it.
-    ///
-    /// The ledger lists a day's transactions by id, highest first, so it
-    /// inserts a statement's lines in this order for each day to list newest
-    /// first. Each line stays paired with the fingerprint it was given:
-    /// fingerprints are counted in file order (ADR-0003) and are never
-    /// recomputed or reassigned here. An empty statement yields nothing.
     pub fn entries_oldest_first(
         &self,
     ) -> impl DoubleEndedIterator<Item = (&StatementLine, &Fingerprint)> + ExactSizeIterator {
@@ -236,9 +130,6 @@ impl Statement {
             .map(|index| (&self.lines[index], &self.fingerprints[index]))
     }
 
-    /// The file-order index of each line, oldest first: the order
-    /// [`Statement::entries_oldest_first`] yields the lines in, for a caller
-    /// that also needs to know where each line sits in the file.
     pub fn indices_oldest_first(
         &self,
     ) -> impl DoubleEndedIterator<Item = usize> + ExactSizeIterator + use<> {
@@ -256,9 +147,6 @@ impl Statement {
         })
     }
 
-    /// The currency every line is in, or the stated currency of a statement
-    /// with no lines. `None` only for an empty statement from a file that
-    /// states no currency.
     pub fn currency(&self) -> Option<Currency> {
         self.account
             .currency
