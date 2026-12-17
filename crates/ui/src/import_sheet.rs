@@ -1230,7 +1230,9 @@ impl ImportSheet {
             order.push(step.skip.focus_handle(cx));
             order.push(step.date_order.focus_handle(cx));
             order.push(step.decimal.focus_handle(cx));
-            order.push(step.money_out.focus_handle(cx));
+            if step.draft.asks_how_money_out_is_written() {
+                order.push(step.money_out.focus_handle(cx));
+            }
             let shown = step.read.as_ref().map_or(0, |read| read.columns.len());
             for (column, select) in step.roles.iter().take(shown).enumerate() {
                 order.push(select.focus_handle(cx));
@@ -1621,7 +1623,9 @@ impl ImportSheet {
             ))
             .child(labelled("Dates read as", step.date_order.clone()))
             .child(labelled("Decimal mark", step.decimal.clone()))
-            .child(labelled("Money out is", step.money_out.clone()));
+            .when(step.draft.asks_how_money_out_is_written(), |format| {
+                format.child(labelled("Money out is", step.money_out.clone()))
+            });
         let settings = div()
             .flex_none()
             .flex()

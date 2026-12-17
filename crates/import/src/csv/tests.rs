@@ -665,25 +665,211 @@ fn reads_split_amount_columns() {
     );
 }
 
+/// A tab-separated file with a title line and split "Paid out" and "Paid
+/// in" columns, writing each paid-out amount with `out_sign` before it and
+/// each paid-in amount with `in_sign`.
+fn kestrel(out_sign: &str, in_sign: &str) -> String {
+    format!(
+        "Kestrel Bank statement\n\
+         Txn ID\tDate\tMerchant\tPaid out\tPaid in\tNotes\n\
+         K-104\t2026-12-04\tCorner Cafe\t{out_sign}3.20\t\tFlat white\n\
+         K-103\t2026-12-03\tPayroll\t\t{in_sign}1850.00\tDecember\n\
+         K-102\t2026-12-02\tBookshop\t{out_sign}29.99\t\t\n\
+         K-101\t2026-12-01\tBookshop refund\t\t{in_sign}5.00\t\n"
+    )
+}
+
+fn kestrel_mapping(money_out: MoneyOut) -> CsvMapping {
+    CsvMapping {
+        delimiter: CsvDelimiter::Tab,
+        header_rows: 2,
+        date_column: 1,
+        date_order: DateOrder::YearMonthDay,
+        amount: AmountColumns::Split {
+            money_in: 4,
+            money_out: 3,
+        },
+        money_out,
+        decimal_separator: DecimalSeparator::Point,
+        payee_column: 2,
+        memo_column: Some(5),
+        pending: None,
+        transaction_id_column: Some(0),
+    }
+}
+
+fn kestrel_amounts(text: &str) -> Vec<(String, String)> {
+    let expected = [MoneyOut::Negative, MoneyOut::Positive].map(|money_out| {
+        let parsed = parse_gbp(text, &kestrel_mapping(money_out));
+        assert_eq!(problems(&parsed), []);
+        summary(&parsed)
+            .into_iter()
+            .map(|(_, amount, payee, _, _)| (payee, amount))
+            .collect::<Vec<_>>()
+    });
+    let [negative, positive] = expected;
+    assert_eq!(
+        negative, positive,
+        "the money out setting changed the amounts"
+    );
+    negative
+}
+
+fn pairs(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(payee, amount)| ((*payee).to_owned(), (*amount).to_owned()))
+        .collect()
+}
+
 #[test]
-fn reads_a_split_money_out_column_that_is_already_negative() {
-    let text = "Date,Payee,In,Out\n12/12/2026,Costa,,-4.50\n12/12/2026,Refund,,1.00\n";
+fn reads_a_split_money_out_column_written_as_positive_as_money_out() {
+    assert_eq!(
+        kestrel_amounts(&kestrel("", "")),
+        pairs(&[
+            ("Corner Cafe", "-3.20"),
+            ("Payroll", "1850.00"),
+            ("Bookshop", "-29.99"),
+            ("Bookshop refund", "5.00"),
+        ])
+    );
+}
+
+#[test]
+fn reads_a_split_money_out_column_written_as_negative_as_money_out() {
+    assert_eq!(
+        kestrel_amounts(&kestrel("-", "")),
+        pairs(&[
+            ("Corner Cafe", "-3.20"),
+            ("Payroll", "1850.00"),
+            ("Bookshop", "-29.99"),
+            ("Bookshop refund", "5.00"),
+        ])
+    );
+}
+
+#[test]
+fn reads_a_split_money_in_column_as_money_in_whichever_sign_it_is_written_with() {
+    let expected = pairs(&[
+        ("Corner Cafe", "-3.20"),
+        ("Payroll", "1850.00"),
+        ("Bookshop", "-29.99"),
+        ("Bookshop refund", "5.00"),
+    ]);
+    assert_eq!(kestrel_amounts(&kestrel("", "-")), expected);
+    assert_eq!(kestrel_amounts(&kestrel("-", "-")), expected);
+}
+
+#[test]
+fn split_columns_read_before_with_the_right_setting_keep_their_fingerprints() {
+    let fingerprints = |text: &str, money_out| {
+        let parsed = parse_gbp(text, &kestrel_mapping(money_out));
+        fingerprint_texts(&parsed)
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    let recorded = [
+        "2026-12-04|-3.20|corner cafe|0",
+        "2026-12-03|1850.00|payroll|0",
+        "2026-12-02|-29.99|bookshop|0",
+        "2026-12-01|5.00|bookshop refund|0",
+    ];
+    assert_eq!(fingerprints(&kestrel("", ""), MoneyOut::Positive), recorded);
+    assert_eq!(
+        fingerprints(&kestrel("-", ""), MoneyOut::Negative),
+        recorded
+    );
+
+    let eu = parse(
+        EU_SPLIT_COLUMNS,
+        &CsvMapping {
+            money_out: MoneyOut::Negative,
+            ..eu_split_columns_mapping()
+        },
+        currency("EUR"),
+    )
+    .unwrap();
+    assert_eq!(
+        fingerprint_texts(&eu),
+        [
+            "2026-12-03|-3.20|bäckerei müller|0",
+            "2026-12-02|-12.50|café zentral|0",
+            "2026-12-01|3150.00|arbeitgeber gmbh|0",
+            "2026-11-30|-1200.00|hausverwaltung|0",
+        ]
+    );
+}
+
+#[test]
+fn reports_split_amounts_whose_sign_differs_from_the_rest_of_their_column() {
+    let text = "Date,Payee,In,Out\n\
+                12/12/2026,Refund,,-5.00\n\
+                12/12/2026,Costa,,4.50\n\
+                12/12/2026,Tesco,,30.00\n\
+                12/12/2026,Fee waived,,0.00\n\
+                12/12/2026,Salary,100.00,\n\
+                12/12/2026,Clawback,-20.00,\n";
     let mapping = CsvMapping {
         amount: AmountColumns::Split {
             money_in: 2,
             money_out: 3,
         },
-        money_out: MoneyOut::Negative,
         ..simple_mapping()
     };
     let parsed = parse_gbp(text, &mapping);
-    let amounts: Vec<_> = parsed
-        .statement
-        .lines()
-        .iter()
-        .map(|line| line.amount.to_decimal_string())
+    let amounts: Vec<_> = summary(&parsed)
+        .into_iter()
+        .map(|(_, amount, payee, _, _)| (payee, amount))
         .collect();
-    assert_eq!(amounts, ["-4.50", "1.00"]);
+    assert_eq!(
+        amounts,
+        pairs(&[
+            ("Costa", "-4.50"),
+            ("Tesco", "-30.00"),
+            ("Fee waived", "0.00")
+        ])
+    );
+    assert_eq!(
+        problems(&parsed),
+        [
+            (2, RowProblem::BothSigns(SplitColumn::MoneyOut)),
+            (6, RowProblem::BothSigns(SplitColumn::MoneyIn)),
+            (7, RowProblem::BothSigns(SplitColumn::MoneyIn)),
+        ]
+    );
+
+    // The first row alone has the minority sign, so a sample of just that
+    // row marks it too.
+    let rows = sample(text.as_bytes(), &mapping, currency("GBP"), 1).unwrap();
+    assert_eq!(
+        rows[0].reading,
+        Reading::Unreadable(RowProblem::BothSigns(SplitColumn::MoneyOut))
+    );
+}
+
+#[test]
+fn a_split_amount_reported_for_its_sign_leaves_its_transaction_id_free() {
+    let text = "Id,Date,Payee,In,Out\n\
+                T1,12/12/2026,Refund,,-5.00\n\
+                T1,12/12/2026,Costa,,4.50\n\
+                T2,12/12/2026,Tesco,,30.00\n";
+    let mapping = CsvMapping {
+        date_column: 1,
+        payee_column: 2,
+        amount: AmountColumns::Split {
+            money_in: 3,
+            money_out: 4,
+        },
+        transaction_id_column: Some(0),
+        ..simple_mapping()
+    };
+    let parsed = parse_gbp(text, &mapping);
+    assert_eq!(
+        problems(&parsed),
+        [(2, RowProblem::BothSigns(SplitColumn::MoneyOut))]
+    );
+    assert_eq!(parsed.statement.lines().len(), 2);
 }
 
 #[test]

@@ -26,7 +26,8 @@ pub struct CsvMapping {
     pub date_order: DateOrder,
     /// Which column or columns hold the amount.
     pub amount: AmountColumns,
-    /// Whether the file writes money out as a negative or a positive number.
+    /// Whether the file writes money out as a negative or a positive number,
+    /// in a single amount column. Split columns don't use it.
     pub money_out: MoneyOut,
     /// The character between the whole and fractional parts of an amount.
     pub decimal_separator: DecimalSeparator,
@@ -93,7 +94,8 @@ pub enum AmountColumns {
     /// One column holds every amount, signed.
     Signed(usize),
     /// Money in and money out have a column each, and a row fills one of
-    /// them.
+    /// them. They are read by column, not by sign: an amount in the money-out
+    /// column is money out whether the bank writes it as `4.50` or `-4.50`.
     Split {
         /// The column holding money into the account.
         money_in: usize,
@@ -105,9 +107,8 @@ pub enum AmountColumns {
 /// How a CSV file writes money out of the account.
 ///
 /// Stacktite's own amounts are always negative for money out; this says
-/// whether the file's need turning round. With [`AmountColumns::Split`] it
-/// applies to the money-out column, whose numbers some banks write as
-/// `4.50` and others as `-4.50`.
+/// whether the file's need turning round. Only [`AmountColumns::Signed`]
+/// uses it: with split columns, the column says which way the money went.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MoneyOut {
     /// Money out is negative, as Stacktite writes it: a £4.50 coffee is

@@ -84,6 +84,13 @@ pub enum RowProblem {
     /// other than zero, so the row's amount is ambiguous.
     #[error("both the money-in and the money-out columns hold an amount")]
     BothAmounts,
+    /// With money in and money out in separate columns, the row's amount
+    /// has a different sign from most of the others in its column, or the
+    /// column has as many of each sign. The file then doesn't say which way
+    /// this amount went: it may be a refund written as a negative money-out
+    /// amount, or the usual money out.
+    #[error("the {0} column holds amounts of both signs")]
+    BothSigns(SplitColumn),
     /// An earlier row of the file has the same transaction id. Only the
     /// first is kept: the ledger would otherwise take this one as already
     /// imported (ADR-0003, rule 1) without a word.
@@ -94,6 +101,24 @@ pub enum RowProblem {
         /// The line of the row that was kept.
         first_line: u64,
     },
+}
+
+/// One of the two amount columns of [`AmountColumns::Split`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SplitColumn {
+    /// The column holding money into the account.
+    MoneyIn,
+    /// The column holding money out of the account.
+    MoneyOut,
+}
+
+impl std::fmt::Display for SplitColumn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            SplitColumn::MoneyIn => "money-in",
+            SplitColumn::MoneyOut => "money-out",
+        })
+    }
 }
 
 /// Why a CSV file couldn't be read at all.
@@ -282,19 +307,34 @@ fn check_mapping(mapping: &CsvMapping) -> Result<(), CsvError> {
 /// Every row of `text` after the mapping's header rows, read with the
 /// mapping. A transaction id already seen on an earlier row makes the row
 /// unreadable, so only the first is kept.
+///
+/// Split amount columns are read by column, not by sign: whichever way the
+/// file writes them, money in becomes positive and money out negative. The
+/// sign a column usually has is counted over the whole file first, so a
+/// sample of the first rows marks the same rows as [`parse`] does.
 fn readings<'a>(
     text: &'a str,
     mapping: &'a CsvMapping,
     currency: Currency,
 ) -> impl Iterator<Item = Result<SampleRow, CsvError>> + 'a {
+    let signs = match mapping.amount {
+        AmountColumns::Signed(_) => ColumnSigns::default(),
+        AmountColumns::Split { .. } => ColumnSigns::count(text, mapping, currency),
+    };
     let mut first_line_of_id: HashMap<String, u64> = HashMap::new();
     rows(text, mapping.delimiter)
         .skip(mapping.header_rows)
         .map(move |row| {
             let (line, fields) = row?;
-            let reading = match read_row(&fields, mapping, currency) {
+            let read = read_row(&fields, mapping, currency).and_then(|row| match row {
+                Row::Posted(statement_line, split) => signs
+                    .settle(statement_line, split)
+                    .map(|statement_line| Row::Posted(statement_line, None)),
+                pending => Ok(pending),
+            });
+            let reading = match read {
                 Ok(Row::Pending(posted)) => Reading::Pending(posted),
-                Ok(Row::Posted(statement_line)) => match &statement_line.bank_transaction_id {
+                Ok(Row::Posted(statement_line, _)) => match &statement_line.bank_transaction_id {
                     Some(id) => match first_line_of_id.get(id) {
                         Some(&first_line) => {
                             Reading::Unreadable(RowProblem::RepeatedTransactionId {
@@ -321,8 +361,95 @@ fn readings<'a>(
 
 /// What one row of a file turned out to be.
 enum Row {
-    Posted(StatementLine),
+    /// A posted line. With split amount columns, its amount is as the file
+    /// writes it until [`ColumnSigns::settle`] turns it the right way round.
+    Posted(StatementLine, Option<SplitAmount>),
     Pending(Option<Date>),
+}
+
+/// Which split amount column a line's amount came from, and its text there.
+struct SplitAmount {
+    column: SplitColumn,
+    text: String,
+}
+
+/// How many amounts of each sign each split amount column holds.
+#[derive(Clone, Copy, Debug, Default)]
+struct ColumnSigns {
+    money_in: SignCount,
+    money_out: SignCount,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct SignCount {
+    positive: usize,
+    negative: usize,
+}
+
+impl SignCount {
+    fn add(&mut self, minor: i64) {
+        match minor.signum() {
+            1 => self.positive += 1,
+            -1 => self.negative += 1,
+            _ => {}
+        }
+    }
+
+    /// Whether an amount of this sign is what the column usually holds.
+    fn usual(self, minor: i64) -> bool {
+        match minor.signum() {
+            1 => self.positive > self.negative,
+            -1 => self.negative > self.positive,
+            _ => true,
+        }
+    }
+}
+
+impl ColumnSigns {
+    /// Counts the signs of the amounts in every row of `text` that reads as
+    /// a posted line. Rows that can't be read don't count.
+    fn count(text: &str, mapping: &CsvMapping, currency: Currency) -> Self {
+        let mut signs = ColumnSigns::default();
+        for row in rows(text, mapping.delimiter).skip(mapping.header_rows) {
+            let Ok((_, fields)) = row else { continue };
+            if let Ok(Row::Posted(line, Some(split))) = read_row(&fields, mapping, currency) {
+                let count = match split.column {
+                    SplitColumn::MoneyIn => &mut signs.money_in,
+                    SplitColumn::MoneyOut => &mut signs.money_out,
+                };
+                count.add(line.amount.minor());
+            }
+        }
+        signs
+    }
+
+    fn of(&self, column: SplitColumn) -> SignCount {
+        match column {
+            SplitColumn::MoneyIn => self.money_in,
+            SplitColumn::MoneyOut => self.money_out,
+        }
+    }
+
+    /// `line` with its amount made positive if it came from the money-in
+    /// column and negative if from money out, or why it can't be.
+    fn settle(
+        &self,
+        mut line: StatementLine,
+        split: Option<SplitAmount>,
+    ) -> Result<StatementLine, RowProblem> {
+        let Some(SplitAmount { column, text }) = split else {
+            return Ok(line);
+        };
+        let minor = line.amount.minor();
+        if !self.of(column).usual(minor) {
+            return Err(RowProblem::BothSigns(column));
+        }
+        let money_out = column == SplitColumn::MoneyOut;
+        if minor != 0 && (minor > 0) == money_out {
+            line.amount = negate(line.amount, &text)?;
+        }
+        Ok(line)
+    }
 }
 
 fn read_row(
@@ -362,46 +489,52 @@ fn read_row(
     let date_text = cell(mapping.date_column)?;
     let posted = date::parse_date(date_text, mapping.date_order)
         .ok_or_else(|| RowProblem::Date(date_text.to_owned()))?;
-    let amount = match mapping.amount {
+    let (amount, split) = match mapping.amount {
         AmountColumns::Signed(column) => {
             let text = cell(column)?;
             let amount = read_amount(text, mapping, currency)?;
-            match mapping.money_out {
+            let amount = match mapping.money_out {
                 MoneyOut::Negative => amount,
                 MoneyOut::Positive => negate(amount, text)?,
-            }
+            };
+            (amount, None)
         }
         AmountColumns::Split {
             money_in,
             money_out,
         } => {
-            let money_in = optional_amount(cell(money_in)?, mapping, currency)?;
+            let in_text = cell(money_in)?;
             let out_text = cell(money_out)?;
-            let money_out = match optional_amount(out_text, mapping, currency)? {
-                Some(amount) if mapping.money_out == MoneyOut::Positive => {
-                    Some(negate(amount, out_text)?)
-                }
-                other => other,
-            };
-            match (money_in, money_out) {
+            let money_in = optional_amount(in_text, mapping, currency)?;
+            let money_out = optional_amount(out_text, mapping, currency)?;
+            let (amount, column, text) = match (money_in, money_out) {
                 (None, None) => return Err(RowProblem::NoAmount),
-                (Some(only), None) | (None, Some(only)) => only,
+                (Some(only), None) => (only, SplitColumn::MoneyIn, in_text),
+                (None, Some(only)) => (only, SplitColumn::MoneyOut, out_text),
                 (Some(money_in), Some(money_out)) => match (money_in.minor(), money_out.minor()) {
-                    (_, 0) => money_in,
-                    (0, _) => money_out,
+                    (_, 0) => (money_in, SplitColumn::MoneyIn, in_text),
+                    (0, _) => (money_out, SplitColumn::MoneyOut, out_text),
                     _ => return Err(RowProblem::BothAmounts),
                 },
-            }
+            };
+            let split = SplitAmount {
+                column,
+                text: text.to_owned(),
+            };
+            (amount, Some(split))
         }
     };
 
-    Ok(Row::Posted(StatementLine {
-        posted,
-        amount,
-        payee: cell(mapping.payee_column)?.to_owned(),
-        memo: optional_cell(mapping.memo_column)?,
-        bank_transaction_id: optional_cell(mapping.transaction_id_column)?,
-    }))
+    Ok(Row::Posted(
+        StatementLine {
+            posted,
+            amount,
+            payee: cell(mapping.payee_column)?.to_owned(),
+            memo: optional_cell(mapping.memo_column)?,
+            bank_transaction_id: optional_cell(mapping.transaction_id_column)?,
+        },
+        split,
+    ))
 }
 
 fn read_amount(text: &str, mapping: &CsvMapping, currency: Currency) -> Result<Money, RowProblem> {
