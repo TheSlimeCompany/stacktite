@@ -14,7 +14,9 @@ use stacktite_core::{
     Account, CsvDelimiter, CsvMapping, Currency, Date, ParseAmountError, StatementLine,
 };
 use stacktite_import::DecodeError;
-use stacktite_import::csv::{self, AmountError, CsvError, ParsedCsv, RowProblem, UnreadableRow};
+use stacktite_import::csv::{
+    self, AmountError, CsvError, ParsedCsv, RowProblem, SplitColumn, UnreadableRow,
+};
 use stacktite_ledger::{
     AccountId, Error as LedgerError, ImportOutcome, ImportPreview, ImportSource, Ledger, LineMatch,
 };
@@ -441,6 +443,12 @@ pub fn problem_message(problem: &RowProblem) -> String {
         }
         RowProblem::NoAmount => "No amount in either column".to_owned(),
         RowProblem::BothAmounts => "An amount in both money in and money out".to_owned(),
+        RowProblem::BothSigns(SplitColumn::MoneyIn) => {
+            "Money in holds amounts of both signs".to_owned()
+        }
+        RowProblem::BothSigns(SplitColumn::MoneyOut) => {
+            "Money out holds amounts of both signs".to_owned()
+        }
         RowProblem::RepeatedTransactionId { first_line, .. } => {
             format!("Same transaction id as line {first_line}")
         }
@@ -914,6 +922,14 @@ mod tests {
             (
                 RowProblem::BothAmounts,
                 "An amount in both money in and money out",
+            ),
+            (
+                RowProblem::BothSigns(SplitColumn::MoneyIn),
+                "Money in holds amounts of both signs",
+            ),
+            (
+                RowProblem::BothSigns(SplitColumn::MoneyOut),
+                "Money out holds amounts of both signs",
             ),
             (
                 RowProblem::RepeatedTransactionId {

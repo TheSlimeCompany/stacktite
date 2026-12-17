@@ -176,6 +176,13 @@ impl Draft {
         self.roles.iter().position(|each| *each == role)
     }
 
+    /// Whether "Money out is" means anything: only a single Amount column
+    /// is read by sign. Money in and Money out are read by column, so the
+    /// menu hides once either is chosen.
+    pub fn asks_how_money_out_is_written(&self) -> bool {
+        self.column_of(Role::MoneyIn).is_none() && self.column_of(Role::MoneyOut).is_none()
+    }
+
     /// One past the last column with a role, so a mapping saved for a wider
     /// file still shows every column it uses.
     pub fn width(&self) -> usize {
@@ -552,6 +559,8 @@ pub fn unreadable_note(unreadable: usize) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use stacktite_core::Money;
+
     use super::*;
 
     fn gbp() -> Currency {
@@ -627,6 +636,77 @@ mod tests {
         assert_eq!(draft.role(5), Role::Ignore);
         assert_eq!(draft.role(3), Role::Ignore);
         assert_eq!(draft.mapping().unwrap().amount, AmountColumns::Signed(2));
+    }
+
+    #[test]
+    fn asks_how_money_out_is_written_only_for_a_single_amount_column() {
+        let mut draft = harbour_draft();
+        assert!(draft.asks_how_money_out_is_written());
+        draft.set_role(5, Role::MoneyOut);
+        assert!(!draft.asks_how_money_out_is_written());
+        draft.set_role(4, Role::MoneyIn);
+        assert!(!draft.asks_how_money_out_is_written());
+        draft.set_role(5, Role::Ignore);
+        assert!(!draft.asks_how_money_out_is_written(), "Money in alone");
+        draft.set_role(3, Role::Amount);
+        assert!(draft.asks_how_money_out_is_written());
+    }
+
+    #[test]
+    fn the_sample_reads_split_columns_by_column_whatever_money_out_is_set_to() {
+        let text = b"Date,Payee,Paid out,Paid in\n\
+                     30/11/2026,Corner Cafe,3.20,\n\
+                     29/11/2026,Payroll,,1850.00\n";
+        let mut draft = Draft::new(CsvDelimiter::Comma);
+        draft.set_role(0, Role::Date);
+        draft.set_role(1, Role::Payee);
+        draft.set_role(2, Role::MoneyOut);
+        draft.set_role(3, Role::MoneyIn);
+        for money_out in [MoneyOut::Negative, MoneyOut::Positive] {
+            draft.money_out = money_out;
+            let read = read(text, &draft, gbp()).unwrap();
+            let amounts: Vec<_> = read
+                .sample
+                .unwrap()
+                .into_iter()
+                .map(|line| match line {
+                    SampleLine::Posted { amount, .. } => amount,
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            assert_eq!(
+                amounts,
+                [
+                    money::format(Money::from_minor(-320, gbp())),
+                    money::format(Money::from_minor(185_000, gbp())),
+                ],
+                "{money_out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_sample_marks_a_split_amount_whose_sign_differs_from_its_column() {
+        let text = b"Date,Payee,Paid out,Paid in\n\
+                     30/11/2026,Corner Cafe,3.20,\n\
+                     29/11/2026,Refund,-5.00,\n\
+                     28/11/2026,Bookshop,29.99,\n";
+        let mut draft = Draft::new(CsvDelimiter::Comma);
+        draft.set_role(0, Role::Date);
+        draft.set_role(1, Role::Payee);
+        draft.set_role(2, Role::MoneyOut);
+        draft.set_role(3, Role::MoneyIn);
+        let read = read(text, &draft, gbp()).unwrap();
+        assert_eq!(read.unreadable, 1);
+        assert_eq!(
+            read.sample.unwrap()[1],
+            SampleLine::Unreadable {
+                line: "Line 3".to_owned(),
+                date: "29/11/2026".to_owned(),
+                reason: "Money out holds amounts of both signs".to_owned(),
+                amount: "-5.00".to_owned(),
+            }
+        );
     }
 
     #[test]
