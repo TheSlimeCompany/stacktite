@@ -8,7 +8,7 @@ use stacktite_core::{
     Account, AccountKind, AmountColumns, CsvDelimiter, CsvMapping, Currency, Date, DateOrder,
     DecimalSeparator, Money, MoneyOut, Statement, StatementAccount, StatementLine,
 };
-use stacktite_ledger::{ImportSource, Ledger};
+use stacktite_ledger::{ImportSource, ImportTarget, Ledger};
 use stacktite_ui::import_sheet::{self, ImportSheet, ImportSheetEvent};
 use stacktite_ui::theme;
 use stacktite_ui::watch::LedgerWatch;
@@ -53,10 +53,11 @@ fn ledger(empty: bool) -> Ledger {
 }
 
 fn import(ledger: &Ledger, account: stacktite_ledger::AccountId, statement: Statement) {
-    let preview = ledger.preview_import(account, statement).expect("preview");
-    ledger
-        .commit_import(&preview, ImportSource::csv("earlier.csv", &mapping()))
-        .expect("commit");
+    let source = ImportSource::csv("earlier.csv", mapping());
+    let preview = ledger
+        .preview_import(ImportTarget::Account(account), statement, source)
+        .expect("preview");
+    ledger.commit_import(&preview).expect("commit");
 }
 
 struct Demo {

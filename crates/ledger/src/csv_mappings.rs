@@ -204,7 +204,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::{Error, ImportSource};
+    use crate::{Error, ImportSource, ImportTarget};
 
     fn gbp() -> Currency {
         Currency::new("GBP").unwrap()
@@ -266,10 +266,11 @@ mod tests {
     }
 
     fn import_csv(ledger: &Ledger, account: AccountId, payee: &str, mapping: &CsvMapping) {
-        let preview = ledger.preview_import(account, statement(payee)).unwrap();
-        ledger
-            .commit_import(&preview, ImportSource::csv("nov.csv", mapping))
+        let source = ImportSource::csv("nov.csv", mapping.clone());
+        let preview = ledger
+            .preview_import(ImportTarget::Account(account), statement(payee), source)
             .unwrap();
+        ledger.commit_import(&preview).unwrap();
     }
 
     #[test]
@@ -278,8 +279,14 @@ mod tests {
         let everyday = account(&ledger, "Everyday");
         assert!(ledger.csv_mappings().unwrap().is_empty());
 
-        let preview = ledger.preview_import(everyday, statement("costa")).unwrap();
-        ledger.commit_import(&preview, "nov.ofx").unwrap();
+        let preview = ledger
+            .preview_import(
+                ImportTarget::Account(everyday),
+                statement("costa"),
+                "nov.ofx",
+            )
+            .unwrap();
+        ledger.commit_import(&preview).unwrap();
         assert!(ledger.csv_mappings().unwrap().is_empty());
 
         import_csv(&ledger, everyday, "pret", &full());
@@ -320,16 +327,18 @@ mod tests {
     fn an_import_into_a_new_account_saves_its_mapping_with_it() {
         let ledger = Ledger::open_in_memory().unwrap();
         let account = Account::new("Joint", AccountKind::Current, gbp(), None).unwrap();
-        let (id, _) = ledger
-            .import_into_new_account(
-                &account,
-                &statement("costa"),
-                ImportSource::csv("nov.csv", &plain()),
+        let mut preview = ledger
+            .preview_import(
+                ImportTarget::NewAccount(gbp()),
+                statement("costa"),
+                ImportSource::csv("nov.csv", plain()),
             )
             .unwrap();
+        preview.set_new_account(account).unwrap();
+        let outcome = ledger.commit_import(&preview).unwrap();
         assert_eq!(
             ledger.csv_mappings().unwrap(),
-            HashMap::from([(id, plain())])
+            HashMap::from([(outcome.account, plain())])
         );
     }
 
@@ -338,11 +347,15 @@ mod tests {
         let ledger = Ledger::open_in_memory().unwrap();
         account(&ledger, "Joint");
         let taken = Account::new("joint", AccountKind::Current, gbp(), None).unwrap();
-        let refused = ledger.import_into_new_account(
-            &taken,
-            &statement("costa"),
-            ImportSource::csv("nov.csv", &plain()),
-        );
+        let mut preview = ledger
+            .preview_import(
+                ImportTarget::NewAccount(gbp()),
+                statement("costa"),
+                ImportSource::csv("nov.csv", plain()),
+            )
+            .unwrap();
+        preview.set_new_account(taken).unwrap();
+        let refused = ledger.commit_import(&preview);
         assert!(matches!(refused, Err(Error::DuplicateAccountName { .. })));
         assert!(ledger.csv_mappings().unwrap().is_empty());
     }

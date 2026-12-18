@@ -1,14 +1,12 @@
 use std::fmt::Write as _;
 
-use stacktite_core::{
-    Account, CsvDelimiter, CsvMapping, Currency, Date, ParseAmountError, StatementLine,
-};
+use stacktite_core::{CsvDelimiter, CsvMapping, Currency, Date, ParseAmountError, StatementLine};
 use stacktite_import::DecodeError;
 use stacktite_import::csv::{
     self, AmountError, CsvError, ParsedCsv, RowProblem, SplitColumn, UnreadableRow,
 };
 use stacktite_ledger::{
-    AccountId, Error as LedgerError, ImportOutcome, ImportPreview, ImportSource, Ledger, LineMatch,
+    AccountId, Error as LedgerError, ImportPreview, ImportSource, ImportTarget, Ledger, LineMatch,
 };
 
 use crate::money;
@@ -26,14 +24,20 @@ impl Target {
             Target::Existing { currency, .. } | Target::New { currency } => currency,
         }
     }
+
+    fn import_target(self) -> ImportTarget {
+        match self {
+            Target::Existing { id, .. } => ImportTarget::Account(id),
+            Target::New { currency } => ImportTarget::NewAccount(currency),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct Prepared {
     pub target: Target,
-    pub mapping: CsvMapping,
-    pub parsed: ParsedCsv,
-    pub preview: Option<ImportPreview>,
+    pub preview: ImportPreview,
+    pub unreadable_rows: Vec<UnreadableRow>,
     pub summary: Summary,
 }
 
@@ -48,28 +52,29 @@ pub fn prepare(
     bytes: &[u8],
     mapping: &CsvMapping,
     target: Target,
+    file_name: &str,
     this_year: u16,
 ) -> Result<Prepared, String> {
-    let parsed =
-        csv::parse(bytes, mapping, target.currency()).map_err(|error| file_message(&error))?;
-    let preview = match target {
-        Target::Existing { id, .. } => Some(
-            ledger
-                .preview_import(id, parsed.statement.clone())
-                .map_err(|error| ledger_message(&error))?,
-        ),
-        Target::New { .. } => None,
-    };
-    let matches = match &preview {
-        Some(preview) => preview.matches().to_vec(),
-        None => vec![LineMatch::New; parsed.statement.lines().len()],
-    };
-    let summary = Summary::new(&parsed, &matches, mapping.delimiter, this_year);
+    let ParsedCsv {
+        statement,
+        unreadable_rows,
+        pending_skipped,
+    } = csv::parse(bytes, mapping, target.currency()).map_err(|error| file_message(&error))?;
+    let source = ImportSource::csv(file_name, mapping.clone());
+    let preview = ledger
+        .preview_import(target.import_target(), statement, source)
+        .map_err(|error| ledger_message(&error))?;
+    let summary = Summary::new(
+        &preview,
+        &unreadable_rows,
+        pending_skipped,
+        mapping.delimiter,
+        this_year,
+    );
     Ok(Prepared {
         target,
-        mapping: mapping.clone(),
-        parsed,
         preview,
+        unreadable_rows,
         summary,
     })
 }
@@ -80,22 +85,10 @@ pub struct Committed {
     pub added: usize,
 }
 
-pub fn commit(
-    ledger: &Ledger,
-    prepared: &Prepared,
-    new_account: Option<&Account>,
-    file_name: &str,
-) -> Result<Committed, LedgerError> {
-    let source = ImportSource::csv(file_name, &prepared.mapping);
-    let (account, outcome): (AccountId, ImportOutcome) = match (&prepared.preview, new_account) {
-        (Some(preview), _) => (preview.account(), ledger.commit_import(preview, source)?),
-        (None, Some(account)) => {
-            ledger.import_into_new_account(account, &prepared.parsed.statement, source)?
-        }
-        (None, None) => unreachable!("a new account's rows are committed with the account"),
-    };
+pub fn commit(ledger: &Ledger, prepared: &Prepared) -> Result<Committed, LedgerError> {
+    let outcome = ledger.commit_import(&prepared.preview)?;
     Ok(Committed {
-        account,
+        account: outcome.account,
         added: outcome.added(),
     })
 }
@@ -151,18 +144,19 @@ pub struct Summary {
 
 impl Summary {
     pub fn new(
-        parsed: &ParsedCsv,
-        matches: &[LineMatch],
+        preview: &ImportPreview,
+        unreadable_rows: &[UnreadableRow],
+        pending: usize,
         delimiter: CsvDelimiter,
         this_year: u16,
     ) -> Summary {
-        let lines = parsed.statement.lines();
-        let count = |kind: fn(&LineMatch) -> bool| matches.iter().filter(|m| kind(m)).count();
-        let new = count(|m| matches!(m, LineMatch::New));
-        let duplicates = count(|m| matches!(m, LineMatch::PossibleDuplicate(_)));
-        let already = count(|m| matches!(m, LineMatch::AlreadyImported(_)));
-        let unreadable = parsed.unreadable_rows.len();
-        let pending = parsed.pending_skipped;
+        let statement = preview.statement();
+        let lines = statement.lines();
+        let matches = preview.matches();
+        let new = preview.new_count();
+        let duplicates = preview.possible_duplicate_count();
+        let already = preview.already_imported_count();
+        let unreadable = unreadable_rows.len();
         let to_add = new + duplicates;
 
         let mut counts = vec![
@@ -216,8 +210,7 @@ impl Summary {
                 plural_count(unreadable, "line", "lines")
             )));
             rows.extend(
-                parsed
-                    .unreadable_rows
+                unreadable_rows
                     .iter()
                     .map(|row| problem_row(row, delimiter)),
             );
@@ -232,7 +225,7 @@ impl Summary {
             text: head,
             skipped: already,
         });
-        let mut newest_first: Vec<usize> = parsed.statement.indices_oldest_first().rev().collect();
+        let mut newest_first: Vec<usize> = statement.indices_oldest_first().rev().collect();
         newest_first.sort_by_key(|&index| std::cmp::Reverse(lines[index].posted));
         rows.extend(newest_first.iter().filter_map(|&index| {
             let found = matches[index];
@@ -269,7 +262,7 @@ impl Summary {
         }
 
         Summary {
-            subtitle: subtitle(parsed),
+            subtitle: subtitle(lines, unreadable + pending),
             counts,
             rows,
             skipped_rows,
@@ -312,9 +305,8 @@ fn problem_row(row: &UnreadableRow, delimiter: CsvDelimiter) -> Row {
     }
 }
 
-fn subtitle(parsed: &ParsedCsv) -> String {
-    let lines = parsed.statement.lines();
-    let rows = lines.len() + parsed.unreadable_rows.len() + parsed.pending_skipped;
+fn subtitle(lines: &[StatementLine], unread: usize) -> String {
+    let rows = lines.len() + unread;
     let mut text = String::from("CSV");
     let first = lines.iter().map(|line| line.posted).min();
     let last = lines.iter().map(|line| line.posted).max();
@@ -436,7 +428,7 @@ fn plural_count(n: usize, one: &str, many: &str) -> String {
 #[cfg(test)]
 mod tests {
     use stacktite_core::{
-        AccountKind, AmountColumns, DateOrder, DecimalSeparator, Money, MoneyOut,
+        Account, AccountKind, AmountColumns, DateOrder, DecimalSeparator, Money, MoneyOut,
     };
 
     use super::*;
@@ -509,7 +501,15 @@ mod tests {
         let ledger = Ledger::open_in_memory().unwrap();
         let id = account(&ledger, "Everyday", "GBP");
 
-        let prepared = prepare(&ledger, NOVEMBER, &mapping(), existing(id), THIS_YEAR).unwrap();
+        let prepared = prepare(
+            &ledger,
+            NOVEMBER,
+            &mapping(),
+            existing(id),
+            "nov.csv",
+            THIS_YEAR,
+        )
+        .unwrap();
         let summary = &prepared.summary;
 
         assert_eq!(
@@ -568,12 +568,21 @@ mod tests {
         let ledger = Ledger::open_in_memory().unwrap();
         let id = account(&ledger, "Everyday", "GBP");
         let before = ledger.revision().unwrap();
-        prepare(&ledger, NOVEMBER, &mapping(), existing(id), THIS_YEAR).unwrap();
+        prepare(
+            &ledger,
+            NOVEMBER,
+            &mapping(),
+            existing(id),
+            "nov.csv",
+            THIS_YEAR,
+        )
+        .unwrap();
         prepare(
             &ledger,
             NOVEMBER,
             &mapping(),
             Target::New { currency: gbp() },
+            "nov.csv",
             THIS_YEAR,
         )
         .unwrap();
@@ -585,8 +594,16 @@ mod tests {
     fn importing_the_same_file_again_shows_nothing_new_and_adds_nothing() {
         let ledger = Ledger::open_in_memory().unwrap();
         let id = account(&ledger, "Everyday", "GBP");
-        let first = prepare(&ledger, NOVEMBER, &mapping(), existing(id), THIS_YEAR).unwrap();
-        let committed = commit(&ledger, &first, None, "nov.csv").unwrap();
+        let first = prepare(
+            &ledger,
+            NOVEMBER,
+            &mapping(),
+            existing(id),
+            "nov.csv",
+            THIS_YEAR,
+        )
+        .unwrap();
+        let committed = commit(&ledger, &first).unwrap();
         assert_eq!(
             committed,
             Committed {
@@ -595,7 +612,15 @@ mod tests {
             }
         );
 
-        let again = prepare(&ledger, NOVEMBER, &mapping(), existing(id), THIS_YEAR).unwrap();
+        let again = prepare(
+            &ledger,
+            NOVEMBER,
+            &mapping(),
+            existing(id),
+            "nov.csv",
+            THIS_YEAR,
+        )
+        .unwrap();
         let summary = &again.summary;
         assert!(summary.nothing_new());
         assert_eq!(
@@ -620,7 +645,7 @@ mod tests {
         );
 
         let before = ledger.revision().unwrap();
-        let committed = commit(&ledger, &again, None, "nov.csv").unwrap();
+        let committed = commit(&ledger, &again).unwrap();
         assert_eq!(committed.added, 0);
         let (_, page) = ledger.list_transactions(Some(id), None, 100).unwrap();
         assert_eq!(page.transactions.len(), 3);
@@ -631,12 +656,15 @@ mod tests {
     fn a_new_account_is_created_only_when_the_rows_are_added() {
         let ledger = Ledger::open_in_memory().unwrap();
         let target = Target::New { currency: gbp() };
-        let prepared = prepare(&ledger, NOVEMBER, &mapping(), target, THIS_YEAR).unwrap();
+        let mut prepared =
+            prepare(&ledger, NOVEMBER, &mapping(), target, "nov.csv", THIS_YEAR).unwrap();
         assert_eq!(prepared.summary.to_add, 3);
         assert!(ledger.list_accounts().unwrap().1.is_empty());
 
         let new = Account::new("Everyday", AccountKind::Current, gbp(), None).unwrap();
-        let committed = commit(&ledger, &prepared, Some(&new), "nov.csv").unwrap();
+        prepared.preview.set_new_account(new).unwrap();
+        assert!(ledger.list_accounts().unwrap().1.is_empty());
+        let committed = commit(&ledger, &prepared).unwrap();
         assert_eq!(committed.added, 3);
         let (_, accounts) = ledger.list_accounts().unwrap();
         assert_eq!(accounts.len(), 1);
@@ -648,27 +676,56 @@ mod tests {
     }
 
     #[test]
+    fn a_new_account_in_another_currency_than_the_rows_were_read_in_is_refused() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let target = Target::New { currency: gbp() };
+        let mut prepared =
+            prepare(&ledger, NOVEMBER, &mapping(), target, "nov.csv", THIS_YEAR).unwrap();
+        let euro = Currency::new("EUR").unwrap();
+        let new = Account::new("Euro", AccountKind::Current, euro, None).unwrap();
+
+        let refused = prepared.preview.set_new_account(new);
+
+        assert!(
+            matches!(refused, Err(LedgerError::StatementCurrency { .. })),
+            "{refused:?}"
+        );
+        assert!(commit(&ledger, &prepared).is_err());
+        assert!(ledger.list_accounts().unwrap().1.is_empty());
+    }
+
+    #[test]
     fn adding_the_rows_saves_the_mapping_they_were_read_with() {
         let ledger = Ledger::open_in_memory().unwrap();
         let id = account(&ledger, "Everyday", "GBP");
-        let prepared = prepare(&ledger, NOVEMBER, &mapping(), existing(id), THIS_YEAR).unwrap();
-        assert!(
-            ledger.csv_mappings().unwrap().is_empty(),
-            "previewing saves nothing"
-        );
-        commit(&ledger, &prepared, None, "nov.csv").unwrap();
-        assert_eq!(ledger.csv_mappings().unwrap().get(&id), Some(&mapping()));
-
         let prepared = prepare(
             &ledger,
             NOVEMBER,
             &mapping(),
+            existing(id),
+            "nov.csv",
+            THIS_YEAR,
+        )
+        .unwrap();
+        assert!(
+            ledger.csv_mappings().unwrap().is_empty(),
+            "previewing saves nothing"
+        );
+        commit(&ledger, &prepared).unwrap();
+        assert_eq!(ledger.csv_mappings().unwrap().get(&id), Some(&mapping()));
+
+        let mut prepared = prepare(
+            &ledger,
+            NOVEMBER,
+            &mapping(),
             Target::New { currency: gbp() },
+            "nov.csv",
             THIS_YEAR,
         )
         .unwrap();
         let new = Account::new("Joint", AccountKind::Current, gbp(), None).unwrap();
-        let committed = commit(&ledger, &prepared, Some(&new), "nov.csv").unwrap();
+        prepared.preview.set_new_account(new).unwrap();
+        let committed = commit(&ledger, &prepared).unwrap();
         assert_eq!(
             ledger.csv_mappings().unwrap().get(&committed.account),
             Some(&mapping())
@@ -687,15 +744,16 @@ mod tests {
             file,
             &mapping(),
             Target::Existing { id, currency: yen },
+            "nov.csv",
             THIS_YEAR,
         )
         .unwrap();
 
-        let lines = prepared.parsed.statement.lines();
+        let lines = prepared.preview.statement().lines();
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].amount, Money::from_minor(-1050, yen));
         assert_eq!(
-            prepared.parsed.unreadable_rows[0].problem,
+            prepared.unreadable_rows[0].problem,
             RowProblem::Amount(AmountError::Money(ParseAmountError::TooPrecise {
                 input: "-4.50".into(),
                 currency: yen,
@@ -703,7 +761,7 @@ mod tests {
             }))
         );
         assert_eq!(
-            problem_message(&prepared.parsed.unreadable_rows[0].problem),
+            problem_message(&prepared.unreadable_rows[0].problem),
             "-4.50 has pence, but JPY has none"
         );
     }
@@ -726,7 +784,17 @@ mod tests {
 
         let ledger = Ledger::open_in_memory().unwrap();
         let id = account(&ledger, "Everyday", "GBP");
-        assert!(prepare(&ledger, binary, &mapping(), existing(id), THIS_YEAR).is_err());
+        assert!(
+            prepare(
+                &ledger,
+                binary,
+                &mapping(),
+                existing(id),
+                "nov.csv",
+                THIS_YEAR
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -734,9 +802,17 @@ mod tests {
         let ledger = Ledger::open_in_memory().unwrap();
         let id = account(&ledger, "Everyday", "GBP");
         let junk = b"Date,Payee,Amount\nhello\n\"unclosed,quote\n,,\n";
-        let prepared = prepare(&ledger, junk, &mapping(), existing(id), THIS_YEAR).unwrap();
+        let prepared = prepare(
+            &ledger,
+            junk,
+            &mapping(),
+            existing(id),
+            "nov.csv",
+            THIS_YEAR,
+        )
+        .unwrap();
         assert!(prepared.summary.nothing_new());
-        assert!(!prepared.parsed.unreadable_rows.is_empty());
+        assert!(!prepared.unreadable_rows.is_empty());
         assert_eq!(prepared.summary.counts.last().unwrap().tone, Tone::Broken);
     }
 
@@ -749,6 +825,7 @@ mod tests {
             b"Date,Payee,Amount\n",
             &mapping(),
             existing(id),
+            "nov.csv",
             THIS_YEAR,
         )
         .unwrap();
@@ -766,13 +843,29 @@ mod tests {
     fn the_counts_add_up_to_the_rows_in_the_file() {
         let ledger = Ledger::open_in_memory().unwrap();
         let id = account(&ledger, "Everyday", "GBP");
-        let first = prepare(&ledger, NOVEMBER, &mapping(), existing(id), THIS_YEAR).unwrap();
-        commit(&ledger, &first, None, "nov.csv").unwrap();
+        let first = prepare(
+            &ledger,
+            NOVEMBER,
+            &mapping(),
+            existing(id),
+            "nov.csv",
+            THIS_YEAR,
+        )
+        .unwrap();
+        commit(&ledger, &first).unwrap();
         let more = b"Date,Payee,Amount\n\
             30/11/2026,HILLSIDE PHARMACY,-14.20\n\
             01/12/2026,CORNER SHOP,-2.00\n\
             junk\n";
-        let prepared = prepare(&ledger, more, &mapping(), existing(id), THIS_YEAR).unwrap();
+        let prepared = prepare(
+            &ledger,
+            more,
+            &mapping(),
+            existing(id),
+            "nov.csv",
+            THIS_YEAR,
+        )
+        .unwrap();
         let total: usize = prepared
             .summary
             .counts
