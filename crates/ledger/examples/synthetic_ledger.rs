@@ -5,7 +5,7 @@ use stacktite_core::{
     Account, AccountKind, Currency, Date, Fingerprint, Money, Statement, StatementAccount,
     StatementLine,
 };
-use stacktite_ledger::Ledger;
+use stacktite_ledger::{ImportTarget, Ledger};
 
 const PAYEES: [&str; 16] = [
     "GREENWAY SUPERMARKET 112",
@@ -83,11 +83,9 @@ fn run() -> Result<(), String> {
         written += lines;
         let statement = statement(&mut random, currency, index, lines)?;
         let preview = ledger
-            .preview_import(id, statement)
+            .preview_import(ImportTarget::Account(id), statement, "synthetic.csv")
             .map_err(|e| e.to_string())?;
-        let outcome = ledger
-            .commit_import(&preview, "synthetic.csv")
-            .map_err(|e| e.to_string())?;
+        let outcome = ledger.commit_import(&preview).map_err(|e| e.to_string())?;
         eprintln!("{name}: {} transactions", outcome.added());
     }
     eprintln!("wrote {written} transactions to {}", path.display());

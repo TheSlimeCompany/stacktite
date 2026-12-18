@@ -736,11 +736,12 @@ impl ImportSheet {
         let ledger = self.watch.read(cx).ledger().clone();
         let bytes = bytes.clone();
         let mapping = mapping.clone();
+        let file_name = self.file_name.clone();
         let this_year = self.this_year;
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    model::prepare(&ledger, &bytes, &mapping, target, this_year)
+                    model::prepare(&ledger, &bytes, &mapping, target, &file_name, this_year)
                 })
                 .await;
             this.update_in(cx, |sheet, window, cx| {
@@ -944,13 +945,16 @@ impl ImportSheet {
         if self.step != Step::Preview || !self.can_add() {
             return;
         }
-        let Some(prepared) = self.prepared.clone() else {
+        let Some(mut prepared) = self.prepared.clone() else {
             return;
         };
-        let new_account = match self.choice {
-            Choice::New => match self.validate_new_account(cx) {
-                Ok(account) if account.currency() == prepared.target.currency() => Some(account),
-                Ok(_) => return,
+        if self.choice == Choice::New {
+            match self.validate_new_account(cx) {
+                Ok(account) => {
+                    if prepared.preview.set_new_account(account).is_err() {
+                        return;
+                    }
+                }
                 Err(errors) => {
                     let focus = if errors.name.is_some() {
                         self.new_account.name.focus_handle(cx)
@@ -962,19 +966,14 @@ impl ImportSheet {
                     window.focus(&focus, cx);
                     return;
                 }
-            },
-            _ => None,
-        };
+            }
+        }
         self.committing = true;
         self.commit_failure = None;
         self.select
             .update(cx, |select, cx| select.set_disabled(true, cx));
-        let file_name = self.file_name.to_string();
         let write = self.watch.update(cx, |watch, cx| {
-            watch.write(
-                move |ledger| model::commit(ledger, &prepared, new_account.as_ref(), &file_name),
-                cx,
-            )
+            watch.write(move |ledger| model::commit(ledger, &prepared), cx)
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = write.await;

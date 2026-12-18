@@ -7,7 +7,9 @@ mod transactions;
 
 pub use accounts::{AccountBalance, AccountBalances, AccountId, CurrencyTotal, StoredAccount};
 pub use categories::{CategoryId, StoredCategory};
-pub use import::{ImportId, ImportOutcome, ImportPreview, ImportSource, LineMatch, LineOutcome};
+pub use import::{
+    ImportId, ImportOutcome, ImportPreview, ImportSource, ImportTarget, LineMatch, LineOutcome,
+};
 pub use transactions::{
     MAX_PAGE_SIZE, StoredTransaction, TransactionCursor, TransactionId, TransactionPage,
 };
@@ -80,6 +82,10 @@ pub enum Error {
     NotAPossibleDuplicate { line: usize },
     #[error("the account changed after this import was previewed; preview it again")]
     ImportPreviewOutdated,
+    #[error("this import goes into an account that already exists, so it can't create one")]
+    NotANewAccountImport,
+    #[error("this import creates an account, but the account's details were never given")]
+    NewAccountNotGiven,
     #[error("fingerprint {fingerprint:?} does not end in an occurrence index")]
     MalformedFingerprint { fingerprint: String },
     #[error(transparent)]
@@ -391,6 +397,8 @@ mod tests {
             },
             Error::NotAPossibleDuplicate { line: 3 },
             Error::ImportPreviewOutdated,
+            Error::NotANewAccountImport,
+            Error::NewAccountNotGiven,
             Error::MalformedFingerprint {
                 fingerprint: "print".to_owned(),
             },

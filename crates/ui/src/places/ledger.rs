@@ -486,6 +486,7 @@ mod tests {
         Account, AccountKind, Currency, Fingerprint, Money, Statement, StatementAccount,
         StatementLine,
     };
+    use stacktite_ledger::ImportTarget;
 
     use super::*;
 
@@ -516,8 +517,10 @@ mod tests {
             .map(|index| Fingerprint::from_text(format!("synthetic|{code}|{index}")))
             .collect();
         let statement = Statement::new(StatementAccount::default(), lines, prints).unwrap();
-        let preview = ledger.preview_import(account, statement).unwrap();
-        ledger.commit_import(&preview, "synthetic.csv").unwrap();
+        let preview = ledger
+            .preview_import(ImportTarget::Account(account), statement, "synthetic.csv")
+            .unwrap();
+        ledger.commit_import(&preview).unwrap();
     }
 
     fn ledger_with(count: usize) -> Ledger {

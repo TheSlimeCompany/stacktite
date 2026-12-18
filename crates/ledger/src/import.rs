@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, params};
-use stacktite_core::{Account, CsvMapping, Fingerprint, Statement, StatementLine, Transaction};
+use stacktite_core::{
+    Account, CsvMapping, Currency, Fingerprint, Statement, StatementLine, Transaction,
+};
 
 use crate::accounts::NewAccount;
 use crate::csv_mappings;
@@ -17,32 +19,46 @@ impl std::fmt::Display for ImportId {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct ImportSource<'a> {
-    file_name: &'a str,
-    csv_mapping: Option<&'a CsvMapping>,
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportSource {
+    file_name: String,
+    csv_mapping: Option<CsvMapping>,
 }
 
-impl<'a> ImportSource<'a> {
-    pub fn file(file_name: &'a str) -> Self {
+impl ImportSource {
+    pub fn file(file_name: impl Into<String>) -> Self {
         ImportSource {
-            file_name,
+            file_name: file_name.into(),
             csv_mapping: None,
         }
     }
 
-    pub fn csv(file_name: &'a str, mapping: &'a CsvMapping) -> Self {
+    pub fn csv(file_name: impl Into<String>, mapping: CsvMapping) -> Self {
         ImportSource {
-            file_name,
+            file_name: file_name.into(),
             csv_mapping: Some(mapping),
         }
     }
+
+    pub fn file_name(&self) -> &str {
+        &self.file_name
+    }
+
+    pub fn csv_mapping(&self) -> Option<&CsvMapping> {
+        self.csv_mapping.as_ref()
+    }
 }
 
-impl<'a> From<&'a str> for ImportSource<'a> {
-    fn from(file_name: &'a str) -> Self {
+impl From<&str> for ImportSource {
+    fn from(file_name: &str) -> Self {
         ImportSource::file(file_name)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportTarget {
+    Account(AccountId),
+    NewAccount(Currency),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,10 +75,20 @@ impl LineMatch {
 }
 
 #[derive(Clone, Debug)]
+enum Destination {
+    Account(AccountId),
+    NewAccount {
+        currency: Currency,
+        details: Option<Account>,
+    },
+}
+
+#[derive(Clone, Debug)]
 pub struct ImportPreview {
     revision: Revision,
-    account: AccountId,
+    destination: Destination,
     statement: Statement,
+    source: ImportSource,
     matches: Vec<LineMatch>,
     left_out: Vec<bool>,
 }
@@ -72,12 +98,35 @@ impl ImportPreview {
         self.revision
     }
 
-    pub fn account(&self) -> AccountId {
-        self.account
+    pub fn target(&self) -> ImportTarget {
+        match self.destination {
+            Destination::Account(id) => ImportTarget::Account(id),
+            Destination::NewAccount { currency, .. } => ImportTarget::NewAccount(currency),
+        }
+    }
+
+    pub fn set_new_account(&mut self, account: Account) -> Result<()> {
+        match &mut self.destination {
+            Destination::NewAccount { currency, details } => {
+                if account.currency() != *currency {
+                    return Err(Error::StatementCurrency {
+                        account: account.currency(),
+                        statement: *currency,
+                    });
+                }
+                *details = Some(account);
+                Ok(())
+            }
+            Destination::Account(_) => Err(Error::NotANewAccountImport),
+        }
     }
 
     pub fn statement(&self) -> &Statement {
         &self.statement
+    }
+
+    pub fn source(&self) -> &ImportSource {
+        &self.source
     }
 
     pub fn matches(&self) -> &[LineMatch] {
@@ -131,6 +180,7 @@ pub enum LineOutcome {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImportOutcome {
+    pub account: AccountId,
     pub import: ImportId,
     pub lines: Vec<LineOutcome>,
 }
@@ -162,34 +212,67 @@ const WITH_STEM: &str = "SELECT fingerprint FROM transactions
 impl Ledger {
     pub fn preview_import(
         &self,
-        account: AccountId,
+        target: ImportTarget,
         statement: Statement,
+        source: impl Into<ImportSource>,
     ) -> Result<ImportPreview> {
-        let (revision, matches) = self.read_with_revision(|conn| {
-            check_currency(conn, account, &statement)?;
-            match_lines(conn, account, &statement)
-        })?;
+        let (revision, destination, matches) = match target {
+            ImportTarget::Account(account) => {
+                let (revision, matches) = self.read_with_revision(|conn| {
+                    check_currency(conn, account, &statement)?;
+                    match_lines(conn, account, &statement)
+                })?;
+                (revision, Destination::Account(account), matches)
+            }
+            ImportTarget::NewAccount(currency) => {
+                if let Some(found) = statement.currency()
+                    && found != currency
+                {
+                    return Err(Error::StatementCurrency {
+                        account: currency,
+                        statement: found,
+                    });
+                }
+                let destination = Destination::NewAccount {
+                    currency,
+                    details: None,
+                };
+                let matches = vec![LineMatch::New; statement.lines().len()];
+                (self.revision()?, destination, matches)
+            }
+        };
         let left_out = vec![false; matches.len()];
         Ok(ImportPreview {
             revision,
-            account,
+            destination,
             statement,
+            source: source.into(),
             matches,
             left_out,
         })
     }
 
-    pub fn commit_import<'a>(
-        &self,
-        preview: &ImportPreview,
-        source: impl Into<ImportSource<'a>>,
-    ) -> Result<ImportOutcome> {
-        let source = source.into();
-        let account = preview.account;
+    pub fn commit_import(&self, preview: &ImportPreview) -> Result<ImportOutcome> {
+        let into = match &preview.destination {
+            Destination::Account(id) => CommitInto::Account(*id),
+            Destination::NewAccount {
+                details: Some(account),
+                ..
+            } => CommitInto::NewAccount(NewAccount::new(account)),
+            Destination::NewAccount { details: None, .. } => {
+                return Err(Error::NewAccountNotGiven);
+            }
+        };
         let statement = &preview.statement;
         let prepared = Prepared::new(statement);
         self.write(move |tx| {
-            check_currency(tx, account, statement)?;
+            let account = match into {
+                CommitInto::Account(id) => {
+                    check_currency(tx, id, statement)?;
+                    id
+                }
+                CommitInto::NewAccount(row) => row.insert(tx)?,
+            };
             commit_lines(
                 tx,
                 account,
@@ -197,34 +280,8 @@ impl Ledger {
                 &preview.matches,
                 &preview.left_out,
                 prepared,
-                source,
+                &preview.source,
             )
-        })
-    }
-
-    pub fn import_into_new_account<'a>(
-        &self,
-        account: &Account,
-        statement: &Statement,
-        source: impl Into<ImportSource<'a>>,
-    ) -> Result<(AccountId, ImportOutcome)> {
-        let source = source.into();
-        if let Some(found) = statement.currency()
-            && found != account.currency()
-        {
-            return Err(Error::StatementCurrency {
-                account: account.currency(),
-                statement: found,
-            });
-        }
-        let row = NewAccount::new(account);
-        let prepared = Prepared::new(statement);
-        let expected = vec![LineMatch::New; statement.lines().len()];
-        let left_out = vec![false; expected.len()];
-        self.write(move |tx| {
-            let id = row.insert(tx)?;
-            let outcome = commit_lines(tx, id, statement, &expected, &left_out, prepared, source)?;
-            Ok((id, outcome))
         })
     }
 
@@ -240,6 +297,11 @@ impl Ledger {
                 .map(AccountId))
         })
     }
+}
+
+enum CommitInto<'a> {
+    Account(AccountId),
+    NewAccount(NewAccount<'a>),
 }
 
 struct Prepared<'a> {
@@ -276,7 +338,7 @@ fn commit_lines(
     expected: &[LineMatch],
     left_out: &[bool],
     prepared: Prepared<'_>,
-    source: ImportSource<'_>,
+    source: &ImportSource,
 ) -> Result<ImportOutcome> {
     let Prepared {
         stems,
@@ -303,8 +365,8 @@ fn commit_lines(
         renumber_possible_duplicates(tx, account, &found, &kept, statement.fingerprints(), &stems)?;
 
     let added = kept.iter().filter(|&&kept| kept).count();
-    let import = record_import(tx, account, source.file_name, added, found.len() - added)?;
-    if let Some(mapping) = source.csv_mapping {
+    let import = record_import(tx, account, &source.file_name, added, found.len() - added)?;
+    if let Some(mapping) = &source.csv_mapping {
         csv_mappings::save(tx, account, mapping)?;
     }
     let (indices, rows): (Vec<usize>, Vec<Transaction>) = oldest_first
@@ -333,7 +395,11 @@ fn commit_lines(
             (LineMatch::New, None) => unreachable!("every new line is kept and stored"),
         })
         .collect();
-    Ok(ImportOutcome { import, lines })
+    Ok(ImportOutcome {
+        account,
+        import,
+        lines,
+    })
 }
 
 fn check_currency(conn: &Connection, account: AccountId, statement: &Statement) -> Result<()> {
@@ -530,8 +596,14 @@ mod tests {
     }
 
     fn import(ledger: &Ledger, account: AccountId, lines: Vec<StatementLine>) -> ImportOutcome {
-        let preview = ledger.preview_import(account, statement(lines)).unwrap();
-        ledger.commit_import(&preview, "statement.csv").unwrap()
+        let preview = ledger
+            .preview_import(
+                ImportTarget::Account(account),
+                statement(lines),
+                "statement.csv",
+            )
+            .unwrap();
+        ledger.commit_import(&preview).unwrap()
     }
 
     fn stored(ledger: &Ledger, account: AccountId) -> Vec<StoredTransaction> {
@@ -600,11 +672,12 @@ mod tests {
 
             let preview = ledger
                 .preview_import(
-                    account,
+                    ImportTarget::Account(account),
                     statement(vec![
                         line(1, -450, "Costa", Some("B")),
                         line(2, -300, "Bakery", None),
                     ]),
+                    "statement.csv",
                 )
                 .unwrap();
 
@@ -627,16 +700,20 @@ mod tests {
             line(1, -400, "Bus", None),
         ];
         let preview = ledger
-            .preview_import(account, statement(lines.clone()))
+            .preview_import(
+                ImportTarget::Account(account),
+                statement(lines.clone()),
+                "statement.csv",
+            )
             .unwrap();
         assert_eq!(preview.new_count(), 4);
         assert_eq!(preview.already_imported_count(), 0);
         assert_eq!(preview.possible_duplicate_count(), 0);
-        assert_eq!(preview.account(), account);
+        assert_eq!(preview.target(), ImportTarget::Account(account));
         assert_eq!(preview.statement().lines(), lines.as_slice());
         assert!(preview.lines().all(|(_, m)| m == LineMatch::New));
 
-        let outcome = ledger.commit_import(&preview, "december.csv").unwrap();
+        let outcome = ledger.commit_import(&preview).unwrap();
 
         assert_eq!(outcome.added(), 4);
         assert_eq!(outcome.skipped(), 0);
@@ -666,15 +743,25 @@ mod tests {
                 line(2, 10_000, "Salary", None),
             ];
             let first = ledger
-                .preview_import(account, statement(lines.clone()))
+                .preview_import(
+                    ImportTarget::Account(account),
+                    statement(lines.clone()),
+                    "statement.csv",
+                )
                 .unwrap();
-            let committed = ledger.commit_import(&first, "a.csv").unwrap();
+            let committed = ledger.commit_import(&first).unwrap();
             assert_eq!(committed.added(), 3);
 
-            let again = ledger.preview_import(account, statement(lines)).unwrap();
+            let again = ledger
+                .preview_import(
+                    ImportTarget::Account(account),
+                    statement(lines),
+                    "statement.csv",
+                )
+                .unwrap();
             assert_eq!(kinds(again.matches()), ["already"; 3]);
             for preview in [&again, &first] {
-                let outcome = ledger.commit_import(preview, "a.csv").unwrap();
+                let outcome = ledger.commit_import(preview).unwrap();
                 assert_eq!(outcomes(&outcome), ["already"; 3]);
                 assert_eq!(outcome.added(), 0);
                 assert_eq!(outcome.skipped(), 3);
@@ -747,11 +834,12 @@ mod tests {
 
         let preview = ledger
             .preview_import(
-                account,
+                ImportTarget::Account(account),
                 statement(vec![
                     line(1, -450, "COSTA COFFEE LTD", Some("A")),
                     line(2, -450, "Costa", Some("A")),
                 ]),
+                "statement.csv",
             )
             .unwrap();
 
@@ -792,13 +880,17 @@ mod tests {
         };
 
         let preview = ledger
-            .preview_import(account, statement(vec![line(1, -450, "Costa", Some("B"))]))
+            .preview_import(
+                ImportTarget::Account(account),
+                statement(vec![line(1, -450, "Costa", Some("B"))]),
+                "statement.csv",
+            )
             .unwrap();
         assert_eq!(preview.matches(), [LineMatch::PossibleDuplicate(a)]);
         assert_eq!(preview.possible_duplicate_count(), 1);
         assert!(!preview.is_left_out(0));
 
-        let outcome = ledger.commit_import(&preview, "b.csv").unwrap();
+        let outcome = ledger.commit_import(&preview).unwrap();
 
         assert_eq!(outcomes(&outcome), ["added"]);
         assert_eq!(
@@ -820,17 +912,18 @@ mod tests {
         };
         let mut preview = ledger
             .preview_import(
-                account,
+                ImportTarget::Account(account),
                 statement(vec![
                     line(1, -450, "Costa", Some("B")),
                     line(2, -100, "Bus", None),
                 ]),
+                "statement.csv",
             )
             .unwrap();
 
         preview.set_left_out(0, true).unwrap();
         assert!(preview.is_left_out(0));
-        let outcome = ledger.commit_import(&preview, "b.csv").unwrap();
+        let outcome = ledger.commit_import(&preview).unwrap();
 
         assert_eq!(
             outcome.lines[0],
@@ -855,14 +948,18 @@ mod tests {
         let account = create_account(&ledger, "Everyday", "GBP");
         import(&ledger, account, vec![line(1, -450, "Costa", Some("A"))]);
         let mut preview = ledger
-            .preview_import(account, statement(vec![line(1, -450, "Costa", Some("B"))]))
+            .preview_import(
+                ImportTarget::Account(account),
+                statement(vec![line(1, -450, "Costa", Some("B"))]),
+                "statement.csv",
+            )
             .unwrap();
 
         preview.set_left_out(0, true).unwrap();
         preview.set_left_out(0, false).unwrap();
 
         assert!(!preview.is_left_out(0));
-        let outcome = ledger.commit_import(&preview, "b.csv").unwrap();
+        let outcome = ledger.commit_import(&preview).unwrap();
         assert_eq!(outcomes(&outcome), ["added"]);
     }
 
@@ -873,11 +970,12 @@ mod tests {
         import(&ledger, account, vec![line(1, -450, "Costa", None)]);
         let mut preview = ledger
             .preview_import(
-                account,
+                ImportTarget::Account(account),
                 statement(vec![
                     line(1, -450, "Costa", None),
                     line(2, -100, "Bus", None),
                 ]),
+                "statement.csv",
             )
             .unwrap();
 
@@ -889,7 +987,7 @@ mod tests {
             );
             assert!(!preview.is_left_out(line));
         }
-        let outcome = ledger.commit_import(&preview, "b.csv").unwrap();
+        let outcome = ledger.commit_import(&preview).unwrap();
         assert_eq!(outcomes(&outcome), ["already", "added"]);
     }
 
@@ -1002,12 +1100,13 @@ mod tests {
 
         let preview = ledger
             .preview_import(
-                account,
+                ImportTarget::Account(account),
                 statement(vec![line(12, -450, "Costa", Some("B-3pm"))]),
+                "statement.csv",
             )
             .unwrap();
         assert_eq!(kinds(preview.matches()), ["possible"]);
-        ledger.commit_import(&preview, "b.csv").unwrap();
+        ledger.commit_import(&preview).unwrap();
 
         assert_eq!(
             prints(&ledger, account),
@@ -1047,7 +1146,11 @@ mod tests {
         };
 
         let preview = ledger
-            .preview_import(account, statement(vec![y, x]))
+            .preview_import(
+                ImportTarget::Account(account),
+                statement(vec![y, x]),
+                "statement.csv",
+            )
             .unwrap();
         assert_eq!(
             preview.matches(),
@@ -1056,7 +1159,7 @@ mod tests {
                 LineMatch::AlreadyImported(x_id)
             ]
         );
-        ledger.commit_import(&preview, "b.csv").unwrap();
+        ledger.commit_import(&preview).unwrap();
 
         let mut rows: Vec<_> = stored(&ledger, account)
             .into_iter()
@@ -1087,12 +1190,13 @@ mod tests {
         let preview = app
             .ledger
             .preview_import(
-                account,
+                ImportTarget::Account(account),
                 statement(vec![
                     line(1, -100, "Bus", Some("1")),
                     line(2, -200, "Bakery", None),
                     line(3, -300, "Cinema", Some("3")),
                 ]),
+                "statement.csv",
             )
             .unwrap();
         assert_eq!(kinds(preview.matches()), ["new"; 3]);
@@ -1108,7 +1212,7 @@ mod tests {
         );
         assert_ne!(app.ledger.revision().unwrap(), preview.revision());
 
-        let outcome = app.ledger.commit_import(&preview, "a.csv").unwrap();
+        let outcome = app.ledger.commit_import(&preview).unwrap();
 
         assert_eq!(outcomes(&outcome), ["added", "already", "already"]);
         assert_eq!(stored(&app.ledger, account).len(), 3);
@@ -1150,7 +1254,11 @@ mod tests {
             }
             let preview = app
                 .ledger
-                .preview_import(account, statement(lines))
+                .preview_import(
+                    ImportTarget::Account(account),
+                    statement(lines),
+                    "statement.csv",
+                )
                 .unwrap();
             assert_eq!(kinds(preview.matches()), seen, "{case}");
 
@@ -1160,7 +1268,7 @@ mod tests {
                 .unwrap();
             let before = (prints(&app.ledger, account), import_rows(&app.ledger));
 
-            let result = app.ledger.commit_import(&preview, "a.csv");
+            let result = app.ledger.commit_import(&preview);
 
             assert!(
                 matches!(result, Err(Error::ImportPreviewOutdated)),
@@ -1173,9 +1281,13 @@ mod tests {
             );
             let again = app
                 .ledger
-                .preview_import(account, preview.statement().clone())
+                .preview_import(
+                    ImportTarget::Account(account),
+                    preview.statement().clone(),
+                    "statement.csv",
+                )
                 .unwrap();
-            app.ledger.commit_import(&again, "a.csv").unwrap();
+            app.ledger.commit_import(&again).unwrap();
         }
     }
 
@@ -1199,7 +1311,8 @@ mod tests {
         let before = ledger.revision().unwrap();
 
         for statement in [statement(vec![euros]), stated_only] {
-            let result = ledger.preview_import(account, statement);
+            let result =
+                ledger.preview_import(ImportTarget::Account(account), statement, "statement.csv");
             assert!(
                 matches!(
                     result,
@@ -1218,6 +1331,17 @@ mod tests {
         Account::new(name, AccountKind::Current, currency(code), None).unwrap()
     }
 
+    fn preview_new(
+        ledger: &Ledger,
+        account: Account,
+        lines: Vec<StatementLine>,
+    ) -> Result<ImportPreview> {
+        let target = ImportTarget::NewAccount(account.currency());
+        let mut preview = ledger.preview_import(target, statement(lines), "nov.csv")?;
+        preview.set_new_account(account)?;
+        Ok(preview)
+    }
+
     #[test]
     fn importing_into_a_new_account_stores_the_account_and_every_line_in_one_write() {
         let ledger = Ledger::open_in_memory().unwrap();
@@ -1227,25 +1351,46 @@ mod tests {
             line(1, -450, "Costa", None),
         ];
 
-        let (id, outcome) = ledger
-            .import_into_new_account(
-                &account("Everyday", "GBP"),
-                &statement(lines.clone()),
-                "nov.csv",
-            )
-            .unwrap();
+        let preview = preview_new(&ledger, account("Everyday", "GBP"), lines.clone()).unwrap();
+        assert_eq!(preview.target(), ImportTarget::NewAccount(currency("GBP")));
+        assert_eq!(preview.new_count(), 3);
+        assert_eq!(preview.already_imported_count(), 0);
+        assert_eq!(preview.possible_duplicate_count(), 0);
+        let before = ledger.revision().unwrap();
+        let outcome = ledger.commit_import(&preview).unwrap();
 
         assert_eq!(outcomes(&outcome), ["added", "added", "added"]);
-        let (_, accounts) = ledger.list_accounts().unwrap();
+        let id = outcome.account;
+        let (revision, accounts) = ledger.list_accounts().unwrap();
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0].id, id);
         assert_eq!(accounts[0].account.name(), "Everyday");
         assert_eq!(stored(&ledger, id).len(), 3);
         assert_eq!(import_rows(&ledger), 1);
         assert_eq!(ledger.last_imported_account().unwrap(), Some(id));
+        assert_ne!(revision, before);
 
         let again = import(&ledger, id, lines);
         assert_eq!(outcomes(&again), ["already", "already", "already"]);
+    }
+
+    #[test]
+    fn an_import_into_a_new_account_abandoned_before_the_commit_leaves_no_account_behind() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let before = ledger.revision().unwrap();
+
+        let preview = preview_new(
+            &ledger,
+            account("Everyday", "GBP"),
+            vec![line(1, -450, "Costa", None)],
+        )
+        .unwrap();
+        drop(preview);
+
+        assert_eq!(ledger.revision().unwrap(), before);
+        assert!(ledger.list_accounts().unwrap().1.is_empty());
+        assert_eq!(import_rows(&ledger), 0);
+        assert_eq!(ledger.last_imported_account().unwrap(), None);
     }
 
     #[test]
@@ -1254,11 +1399,13 @@ mod tests {
         create_account(&ledger, "Everyday", "GBP");
         let before = ledger.revision().unwrap();
 
-        let result = ledger.import_into_new_account(
-            &account("EVERYDAY", "GBP"),
-            &statement(vec![line(1, -450, "Costa", None)]),
-            "nov.csv",
-        );
+        let preview = preview_new(
+            &ledger,
+            account("EVERYDAY", "GBP"),
+            vec![line(1, -450, "Costa", None)],
+        )
+        .unwrap();
+        let result = ledger.commit_import(&preview);
 
         assert!(
             matches!(result, Err(Error::DuplicateAccountName { ref existing, .. }) if existing == "Everyday"),
@@ -1269,23 +1416,62 @@ mod tests {
         assert_eq!(import_rows(&ledger), 0);
     }
 
+    fn is_euro_over_pounds<T>(result: &Result<T>) -> bool {
+        matches!(
+            result,
+            Err(Error::StatementCurrency { account, statement })
+                if *account == currency("EUR") && *statement == currency("GBP")
+        )
+    }
+
     #[test]
     fn importing_into_a_new_account_in_another_currency_writes_nothing() {
         let ledger = Ledger::open_in_memory().unwrap();
         let before = ledger.revision().unwrap();
 
-        let result = ledger.import_into_new_account(
-            &account("Euro", "EUR"),
-            &statement(vec![line(1, -450, "Costa", None)]),
-            "nov.csv",
+        let refused = preview_new(
+            &ledger,
+            account("Euro", "EUR"),
+            vec![line(1, -450, "Costa", None)],
+        );
+        assert!(is_euro_over_pounds(&refused), "{refused:?}");
+
+        let mut preview = ledger
+            .preview_import(
+                ImportTarget::NewAccount(currency("GBP")),
+                statement(vec![line(1, -450, "Costa", None)]),
+                "nov.csv",
+            )
+            .unwrap();
+        let refused = preview.set_new_account(account("Euro", "EUR"));
+        assert!(is_euro_over_pounds(&refused), "{refused:?}");
+        let refused = ledger.commit_import(&preview);
+        assert!(
+            matches!(refused, Err(Error::NewAccountNotGiven)),
+            "{refused:?}"
         );
 
+        assert_eq!(ledger.revision().unwrap(), before);
+        assert!(ledger.list_accounts().unwrap().1.is_empty());
+        assert_eq!(import_rows(&ledger), 0);
+    }
+
+    #[test]
+    fn a_new_account_import_whose_details_were_never_given_writes_nothing() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let before = ledger.revision().unwrap();
+        let preview = ledger
+            .preview_import(
+                ImportTarget::NewAccount(currency("GBP")),
+                statement(vec![line(1, -450, "Costa", None)]),
+                "nov.csv",
+            )
+            .unwrap();
+
+        let result = ledger.commit_import(&preview);
+
         assert!(
-            matches!(
-                result,
-                Err(Error::StatementCurrency { account, statement })
-                    if account == currency("EUR") && statement == currency("GBP")
-            ),
+            matches!(result, Err(Error::NewAccountNotGiven)),
             "{result:?}"
         );
         assert_eq!(ledger.revision().unwrap(), before);
@@ -1293,17 +1479,39 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_file_can_create_its_account() {
+    fn an_import_into_a_stored_account_cannot_create_one() {
         let ledger = Ledger::open_in_memory().unwrap();
-        let (id, outcome) = ledger
-            .import_into_new_account(
-                &account("Everyday", "JPY"),
-                &statement(Vec::new()),
-                "empty.csv",
+        let everyday = create_account(&ledger, "Everyday", "GBP");
+        let mut preview = ledger
+            .preview_import(
+                ImportTarget::Account(everyday),
+                statement(vec![line(1, -450, "Costa", None)]),
+                "nov.csv",
             )
             .unwrap();
+
+        let result = preview.set_new_account(account("Joint", "GBP"));
+
+        assert!(
+            matches!(result, Err(Error::NotANewAccountImport)),
+            "{result:?}"
+        );
+        assert_eq!(preview.target(), ImportTarget::Account(everyday));
+        let outcome = ledger.commit_import(&preview).unwrap();
+        assert_eq!(outcome.account, everyday);
+        assert_eq!(ledger.list_accounts().unwrap().1.len(), 1);
+    }
+
+    #[test]
+    fn an_empty_file_can_create_its_account() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let preview = preview_new(&ledger, account("Everyday", "JPY"), Vec::new()).unwrap();
+        let outcome = ledger.commit_import(&preview).unwrap();
         assert!(outcome.lines.is_empty());
-        assert_eq!(ledger.last_imported_account().unwrap(), Some(id));
+        assert_eq!(
+            ledger.last_imported_account().unwrap(),
+            Some(outcome.account)
+        );
     }
 
     #[test]
@@ -1349,7 +1557,11 @@ mod tests {
     #[test]
     fn refuses_an_account_that_does_not_exist() {
         let ledger = Ledger::open_in_memory().unwrap();
-        let result = ledger.preview_import(AccountId(42), statement(Vec::new()));
+        let result = ledger.preview_import(
+            ImportTarget::Account(AccountId(42)),
+            statement(Vec::new()),
+            "statement.csv",
+        );
         assert!(
             matches!(result, Err(Error::UnknownAccount(AccountId(42)))),
             "{result:?}"
@@ -1362,13 +1574,17 @@ mod tests {
         let account = create_account(&app.ledger, "Everyday", "GBP");
         let preview = app
             .ledger
-            .preview_import(account, statement(vec![line(1, -100, "Bus", None)]))
+            .preview_import(
+                ImportTarget::Account(account),
+                statement(vec![line(1, -100, "Bus", None)]),
+                "statement.csv",
+            )
             .unwrap();
         app.ledger
             .write(|tx| Ok(tx.execute("DELETE FROM accounts WHERE id = ?1", [account.0])?))
             .unwrap();
 
-        let result = app.ledger.commit_import(&preview, "a.csv");
+        let result = app.ledger.commit_import(&preview);
 
         assert!(
             matches!(result, Err(Error::UnknownAccount(id)) if id == account),
@@ -1386,18 +1602,17 @@ mod tests {
             let before = ledger.revision().unwrap();
             let preview = ledger
                 .preview_import(
-                    account,
+                    ImportTarget::Account(account),
                     statement(vec![
                         line(1, -100, "Bus", None),
                         line(2, -200, "Bakery", None),
                         line(3, -300, "Cinema", None),
                     ]),
+                    "Statement – März 2026.csv",
                 )
                 .unwrap();
 
-            let outcome = ledger
-                .commit_import(&preview, "Statement – März 2026.csv")
-                .unwrap();
+            let outcome = ledger.commit_import(&preview).unwrap();
 
             assert_ne!(ledger.revision().unwrap(), before);
             let (account_id, at, file_name, added, skipped): (i64, String, String, i64, i64) =
@@ -1488,12 +1703,24 @@ mod tests {
             )
             .unwrap()
         };
-        let first = ledger.preview_import(account, unnumbered("A")).unwrap();
-        ledger.commit_import(&first, "a.csv").unwrap();
-        let mut preview = ledger.preview_import(account, unnumbered("B")).unwrap();
+        let first = ledger
+            .preview_import(
+                ImportTarget::Account(account),
+                unnumbered("A"),
+                "statement.csv",
+            )
+            .unwrap();
+        ledger.commit_import(&first).unwrap();
+        let mut preview = ledger
+            .preview_import(
+                ImportTarget::Account(account),
+                unnumbered("B"),
+                "statement.csv",
+            )
+            .unwrap();
         assert_eq!(kinds(preview.matches()), ["possible"]);
 
-        let result = ledger.commit_import(&preview, "b.csv");
+        let result = ledger.commit_import(&preview);
         assert!(
             matches!(&result, Err(Error::MalformedFingerprint { fingerprint }) if fingerprint == "costa"),
             "{result:?}"
@@ -1501,7 +1728,7 @@ mod tests {
         assert_eq!(import_rows(&ledger), 1);
 
         preview.set_left_out(0, true).unwrap();
-        ledger.commit_import(&preview, "b.csv").unwrap();
+        ledger.commit_import(&preview).unwrap();
     }
 
     #[test]
@@ -1553,12 +1780,16 @@ mod tests {
         import(ledger, other, lines(0, 10_000));
         import(ledger, account, lines(0, 5_000));
         let preview = ledger
-            .preview_import(account, statement(lines(0, 10_000)))
+            .preview_import(
+                ImportTarget::Account(account),
+                statement(lines(0, 10_000)),
+                "statement.csv",
+            )
             .unwrap();
         assert_eq!(preview.new_count(), 5_000);
 
         let started = Instant::now();
-        let outcome = ledger.commit_import(&preview, "big.csv").unwrap();
+        let outcome = ledger.commit_import(&preview).unwrap();
         let elapsed = started.elapsed();
 
         assert_eq!(outcome.added(), 5_000);
