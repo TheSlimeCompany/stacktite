@@ -398,6 +398,69 @@ fn skips_blank_rows_without_counting_them_as_header_rows() {
 }
 
 #[test]
+fn skips_blank_rows_between_header_rows_without_counting_them() {
+    let text = "Statement,,\n\nAccount,12345678,\n,,\n \nDate,Payee,Amount\n\n\
+                12/12/2026,Costa,-4.50\n13/12/2026,Pret,-3.00\n";
+    let mapping = CsvMapping {
+        header_rows: 3,
+        ..simple_mapping()
+    };
+    let parsed = parse_gbp(text, &mapping);
+    assert_eq!(
+        summary(&parsed),
+        [
+            s("2026-12-12", "-4.50", "Costa", None, None),
+            s("2026-12-13", "-3.00", "Pret", None, None),
+        ]
+    );
+    assert_eq!(parsed.unreadable_rows, []);
+}
+
+#[test]
+fn counts_the_blank_rows_before_each_row_whatever_the_line_endings() {
+    for ending in ["\n", "\r\n", "\r"] {
+        let text = [
+            "",
+            "Statement",
+            "",
+            " , ",
+            "Date,Payee,Amount",
+            "12/12/2026,\"Two",
+            "",
+            "lines\",-1.00",
+            "13/12/2026,Pret,-3.00",
+            ",,",
+            "",
+            "14/12/2026,Costa,-4.50",
+            "",
+        ]
+        .join(ending);
+        let preview = preview(text.as_bytes(), None, 10).unwrap();
+        let rows: Vec<(u64, u64)> = preview
+            .rows
+            .iter()
+            .map(|row| (row.line, row.blank_rows_before))
+            .collect();
+        assert_eq!(
+            rows,
+            [(2, 1), (5, 2), (6, 0), (9, 0), (12, 2)],
+            "{ending:?}"
+        );
+    }
+}
+
+#[test]
+fn counts_the_blank_line_above_the_header_of_a_german_export() {
+    let preview = preview(EU_SPLIT_COLUMNS, None, 4).unwrap();
+    let blank: Vec<u64> = preview
+        .rows
+        .iter()
+        .map(|row| row.blank_rows_before)
+        .collect();
+    assert_eq!(blank, [0, 0, 1, 0]);
+}
+
+#[test]
 fn reports_trailing_junk_and_footer_totals_instead_of_importing_them() {
     let text = "Date,Payee,Amount\n\
                 12/12/2026,Costa,-4.50\n\

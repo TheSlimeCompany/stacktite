@@ -1445,7 +1445,27 @@ impl ImportSheet {
             .when(self.choice == Choice::New, |settings| {
                 settings.child(self.render_new_account(cx))
             })
-            .child(format)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(theme::SPACING_2)
+                    .child(format)
+                    .when(
+                        !step.skip_invalid
+                            && step
+                                .read
+                                .as_ref()
+                                .is_some_and(|read| read.blank_rows_above_first_read),
+                        |format| {
+                            format.child(
+                                div()
+                                    .text_color(theme::COLOR_FAINT)
+                                    .child(columns::BLANK_ROWS_HINT),
+                            )
+                        },
+                    ),
+            )
             .children(
                 step.skip_invalid
                     .then(|| error_line("Give the rows to skip as a whole number, such as 1.")),
