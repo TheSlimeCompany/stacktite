@@ -82,6 +82,7 @@ pub struct CsvPreview {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreviewRow {
     pub line: u64,
+    pub blank_rows_before: u64,
     pub fields: Vec<String>,
 }
 
@@ -99,7 +100,6 @@ pub fn preview(
     };
     let rows = rows(&decoded.text, delimiter)
         .take(max_rows)
-        .map(|row| row.map(|(line, fields)| PreviewRow { line, fields }))
         .collect::<Result<_, _>>()?;
     Ok(CsvPreview {
         encoding: decoded.encoding,
@@ -198,7 +198,7 @@ fn readings<'a>(
     rows(text, mapping.delimiter)
         .skip(mapping.header_rows)
         .map(move |row| {
-            let (line, fields) = row?;
+            let PreviewRow { line, fields, .. } = row?;
             let read = read_row(&fields, mapping, currency).and_then(|row| match row {
                 Row::Posted(statement_line, split) => signs
                     .settle(statement_line, split)
@@ -276,8 +276,8 @@ impl ColumnSigns {
     fn count(text: &str, mapping: &CsvMapping, currency: Currency) -> Self {
         let mut signs = ColumnSigns::default();
         for row in rows(text, mapping.delimiter).skip(mapping.header_rows) {
-            let Ok((_, fields)) = row else { continue };
-            if let Ok(Row::Posted(line, Some(split))) = read_row(&fields, mapping, currency) {
+            let Ok(row) = row else { continue };
+            if let Ok(Row::Posted(line, Some(split))) = read_row(&row.fields, mapping, currency) {
                 let count = match split.column {
                     SplitColumn::MoneyIn => &mut signs.money_in,
                     SplitColumn::MoneyOut => &mut signs.money_out,
@@ -429,7 +429,7 @@ fn negate(amount: Money, text: &str) -> Result<Money, RowProblem> {
 fn rows(
     text: &str,
     delimiter: CsvDelimiter,
-) -> impl Iterator<Item = Result<(u64, Vec<String>), CsvError>> + '_ {
+) -> impl Iterator<Item = Result<PreviewRow, CsvError>> + '_ {
     let mut reader = ::csv::ReaderBuilder::new()
         .has_headers(false)
         .flexible(true)
@@ -437,6 +437,7 @@ fn rows(
         .from_reader(text.as_bytes());
     let mut record = ::csv::ByteRecord::new();
     let mut lines = LineCounter::new(text);
+    let mut next_line = 1;
     std::iter::from_fn(move || {
         loop {
             match reader.read_byte_record(&mut record) {
@@ -451,11 +452,33 @@ fn rows(
                         continue;
                     }
                     let start = record.position().map_or(0, |position| position.byte());
-                    return Some(Ok((lines.line_at(start), fields)));
+                    let line = lines.line_at(start);
+                    let blank_rows_before = line.saturating_sub(next_line);
+                    next_line =
+                        line + 1 + fields.iter().map(|field| line_breaks(field)).sum::<u64>();
+                    return Some(Ok(PreviewRow {
+                        line,
+                        blank_rows_before,
+                        fields,
+                    }));
                 }
             }
         }
     })
+}
+
+fn line_breaks(text: &str) -> u64 {
+    let bytes = text.as_bytes();
+    let breaks = bytes
+        .iter()
+        .enumerate()
+        .filter(|&(at, &byte)| match byte {
+            b'\n' => true,
+            b'\r' => bytes.get(at + 1) != Some(&b'\n'),
+            _ => false,
+        })
+        .count();
+    u64::try_from(breaks).unwrap_or(u64::MAX)
 }
 
 struct LineCounter<'a> {
@@ -504,7 +527,7 @@ fn detect_delimiter(text: &str) -> Result<CsvDelimiter, CsvError> {
     for delimiter in CsvDelimiter::ALL {
         let mut rows_with_width: HashMap<usize, usize> = HashMap::new();
         for row in rows(text, delimiter).take(DETECTION_ROWS) {
-            *rows_with_width.entry(row?.1.len()).or_default() += 1;
+            *rows_with_width.entry(row?.fields.len()).or_default() += 1;
         }
         let (width, rows) = rows_with_width
             .into_iter()

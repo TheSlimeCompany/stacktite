@@ -12,6 +12,7 @@ const FIRST_VALUES: usize = 3;
 const VALUE_ROWS: usize = 12;
 pub const SAMPLE_ROWS: usize = 8;
 pub const PENDING: &str = "Pending";
+pub const BLANK_ROWS_HINT: &str = "Blank rows aren\u{2019}t counted in the rows to skip.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
@@ -319,6 +320,7 @@ pub struct Read {
     pub delimiter: CsvDelimiter,
     pub columns: Vec<Column>,
     pub rows_in_file: usize,
+    pub blank_rows_above_first_read: bool,
     pub sample: Option<Vec<SampleLine>>,
     pub unreadable: usize,
 }
@@ -334,6 +336,11 @@ pub fn read(bytes: &[u8], draft: &Draft, currency: Currency) -> Result<Read, Str
         .map_err(|error| file_message(&error))?
         .saturating_sub(draft.header_rows);
     let columns = columns(&preview.rows, draft.header_rows, draft.width());
+    let blank_rows_above_first_read = preview
+        .rows
+        .iter()
+        .take(draft.header_rows.saturating_add(1))
+        .any(|row| row.blank_rows_before > 0);
     let (sample, unreadable) = match draft.mapping() {
         Ok(mapping) => {
             let rows = csv::sample(bytes, &mapping, currency, SAMPLE_ROWS)
@@ -351,6 +358,7 @@ pub fn read(bytes: &[u8], draft: &Draft, currency: Currency) -> Result<Read, Str
         delimiter: preview.delimiter,
         columns,
         rows_in_file,
+        blank_rows_above_first_read,
         sample,
         unreadable,
     })
@@ -849,6 +857,59 @@ mod tests {
         assert_eq!(read.rows_in_file, 3);
         let first = read.sample.unwrap().remove(0);
         assert!(matches!(first, SampleLine::Posted { line, .. } if line == "Line 3"));
+    }
+
+    const TITLED: &[u8] = b"Harbour Bank statement\n\
+        \n\
+        Account,12345678\n\
+        ,,\n\
+        Date,Description,Amount\n\
+        30/11/2026,HILLSIDE PHARMACY,-14.20\n\
+        \n\
+        29/11/2026,GREENWAY SUPERMARKET 112,-61.40\n";
+
+    fn titled_draft(header_rows: usize) -> Draft {
+        let mut draft = Draft::new(CsvDelimiter::Comma);
+        draft.header_rows = header_rows;
+        draft.set_role(0, Role::Date);
+        draft.set_role(1, Role::Payee);
+        draft.set_role(2, Role::Amount);
+        draft
+    }
+
+    #[test]
+    fn says_blank_rows_arent_counted_when_some_sit_above_the_first_row_read() {
+        let hinted = |bytes: &[u8], header_rows| {
+            read(bytes, &titled_draft(header_rows), gbp())
+                .unwrap()
+                .blank_rows_above_first_read
+        };
+        for header_rows in [0, 1, 2, 3, 4] {
+            assert_eq!(
+                hinted(TITLED, header_rows),
+                header_rows >= 1,
+                "{header_rows}"
+            );
+        }
+        assert!(!hinted(HARBOUR, 1));
+        assert!(hinted(b"\n\n30/11/2026,Costa,-4.50\n", 0));
+    }
+
+    #[test]
+    fn counting_by_line_numbers_and_leaving_out_blank_rows_reads_every_data_row() {
+        let read = read(TITLED, &titled_draft(3), gbp()).unwrap();
+        assert_eq!(read.columns[1].title, "Description");
+        assert_eq!(read.rows_in_file, 2);
+        let lines: Vec<_> = read
+            .sample
+            .unwrap()
+            .into_iter()
+            .map(|line| match line {
+                SampleLine::Posted { line, .. } => line,
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(lines, ["Line 6", "Line 8"]);
     }
 
     #[test]
