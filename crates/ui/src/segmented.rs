@@ -5,6 +5,7 @@ use gpui::{
     SharedString, Window, actions, div, point, prelude::*, px,
 };
 
+use crate::focus;
 use crate::theme;
 
 pub const KEY_CONTEXT: &str = "Segmented";
@@ -71,8 +72,7 @@ impl RenderOnce for Segmented {
         div()
             .id(self.id)
             .key_context(KEY_CONTEXT)
-            .track_focus(&self.focus)
-            .tab_index(0)
+            .track_focus(focus::tab_stop(&self.focus, true))
             .on_action(move |_: &SelectPrevious, window, cx| {
                 previous(step(selected, len, -1), window, cx)
             })

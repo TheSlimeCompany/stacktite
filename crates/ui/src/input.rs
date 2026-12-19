@@ -14,6 +14,7 @@ use gpui::{
     prelude::*, px, relative, size,
 };
 
+use crate::focus;
 use crate::theme;
 use edit::{EditState, right_align_offset, scroll_to_show};
 
@@ -639,8 +640,7 @@ impl Render for TextInput {
             return field.opacity(theme::OPACITY_DISABLED);
         }
         field
-            .track_focus(&self.focus_handle)
-            .tab_index(0)
+            .track_focus(focus::control(&self.focus_handle, self.disabled))
             .cursor(CursorStyle::IBeam)
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))

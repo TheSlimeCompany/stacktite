@@ -4,6 +4,7 @@ use gpui::{
     point, prelude::*, px, rgba,
 };
 
+use crate::focus;
 use crate::icon::Icon;
 use crate::theme;
 
@@ -130,8 +131,8 @@ impl Select {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
-        let blur = cx.on_blur(&focus, window, |select: &mut Select, _window, cx| {
-            select.close(cx);
+        let blur = cx.on_blur(&focus, window, |_: &mut Select, window, cx| {
+            cx.defer_in(window, |select, _window, cx| select.close(cx));
         });
         Select {
             focus,
@@ -350,7 +351,7 @@ impl Render for Select {
             } else {
                 KEY_CONTEXT
             })
-            .track_focus(&self.focus)
+            .track_focus(focus::control(&self.focus, self.disabled))
             .h(theme::SPACING_CONTROL)
             .max_w(theme::CONTAINER_FIELD)
             .when_some(self.width, |control, width| control.w(width))
@@ -401,7 +402,6 @@ impl Render for Select {
             control.opacity(theme::OPACITY_DISABLED)
         } else {
             control
-                .tab_index(0)
                 .cursor_pointer()
                 .hover(|style| style.bg(theme::COLOR_SURFACE_HOVER))
                 .focus_visible(|style| style.shadow(focused_shadow()))

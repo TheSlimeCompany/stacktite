@@ -16,6 +16,7 @@ use stacktite_core::{AccountKind, CsvDelimiter, CsvMapping, Currency};
 use stacktite_ledger::{AccountId, Error as LedgerError, StoredAccount};
 
 use crate::button::Button;
+use crate::focus;
 use crate::icon::Icon;
 use crate::input::{TextInput, TextInputEvent};
 use crate::places::accounts::{error_line, form, kind_label};
@@ -1220,8 +1221,7 @@ impl Render for ImportSheet {
             .child(
                 div()
                     .id("import-close")
-                    .track_focus(&self.close_focus)
-                    .tab_index(0)
+                    .track_focus(focus::tab_stop(&self.close_focus, true))
                     .size(theme::SPACING_ICON_BUTTON)
                     .flex_none()
                     .flex()

@@ -5,6 +5,7 @@ use gpui::{
     SharedString, Window, actions, div, point, prelude::*, px,
 };
 
+use crate::focus;
 use crate::icon::Icon;
 use crate::theme;
 
@@ -149,7 +150,7 @@ impl RenderOnce for Button {
         let button = div()
             .id(self.id)
             .key_context(KEY_CONTEXT)
-            .track_focus(&self.focus)
+            .track_focus(focus::control(&self.focus, self.disabled))
             .h(if large {
                 theme::SPACING_CONTROL_LG
             } else {
@@ -208,7 +209,6 @@ impl RenderOnce for Button {
         let on_press = self.on_press;
         let on_key = on_press.clone();
         button
-            .tab_index(0)
             .cursor_pointer()
             .hover(move |style| style.bg(hover))
             .active(move |style| style.bg(pressed))

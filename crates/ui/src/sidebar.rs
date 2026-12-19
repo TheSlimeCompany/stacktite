@@ -5,6 +5,7 @@ use gpui::{
 
 use crate::ImportFile;
 use crate::button;
+use crate::focus;
 use crate::icon::Icon;
 use crate::places::Place;
 use crate::theme;
@@ -56,14 +57,15 @@ fn focused_place(focus: &[FocusHandle; 4], window: &Window) -> Option<Place> {
         .find_map(|(place, handle)| handle.is_focused(window).then_some(place))
 }
 
-fn tab_stop(current: Place, focused: Option<Place>) -> Place {
-    focused.unwrap_or(current)
+fn tab_stops(current: Place, focused: Option<Place>) -> [bool; 4] {
+    let stop = focused.unwrap_or(current);
+    Place::ALL.map(|place| place == stop)
 }
 
 impl RenderOnce for Sidebar {
     fn render(self, window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let focused = focused_place(&self.focus, window);
-        let stop = tab_stop(self.current, focused);
+        let stops = tab_stops(self.current, focused);
 
         let move_focus = |step: fn(Place) -> Place| {
             let focus = self.focus.clone();
@@ -84,6 +86,11 @@ impl RenderOnce for Sidebar {
             }
         };
 
+        let items = Place::ALL
+            .into_iter()
+            .zip(&self.focus)
+            .zip(stops)
+            .map(|((place, handle), stop)| item(place, place == self.current, stop, handle));
         let nav = div()
             .key_context(KEY_CONTEXT)
             .on_action(move |_: &FocusAbove, window, cx| focus_above(window, cx))
@@ -92,14 +99,7 @@ impl RenderOnce for Sidebar {
             .flex()
             .flex_col()
             .gap(theme::SPACING_0_5)
-            .children(
-                Place::ALL
-                    .into_iter()
-                    .zip(&self.focus)
-                    .map(|(place, handle)| {
-                        item(place, place == self.current, place == stop, handle)
-                    }),
-            );
+            .children(items);
 
         div()
             .w(theme::CONTAINER_SIDEBAR)
@@ -137,7 +137,7 @@ fn wordmark() -> impl IntoElement {
         )
 }
 
-fn item(place: Place, current: bool, tab_stop: bool, focus: &FocusHandle) -> impl IntoElement {
+fn item(place: Place, current: bool, tab_stop: bool, handle: &FocusHandle) -> impl IntoElement {
     let group = SharedString::from(format!("nav-item-{}", place.digit()));
     let icon_colour = if current {
         theme::COLOR_INK
@@ -158,9 +158,7 @@ fn item(place: Place, current: bool, tab_stop: bool, focus: &FocusHandle) -> imp
     div()
         .id(("nav-item", place.index()))
         .group(group.clone())
-        .track_focus(focus)
-        .tab_index(0)
-        .tab_stop(tab_stop)
+        .track_focus(focus::tab_stop(handle, tab_stop))
         .h(theme::SPACING_ROW)
         .flex_none()
         .flex()
@@ -240,7 +238,7 @@ fn action(
     id: &'static str,
     icon: Icon,
     label: &'static str,
-    focus: &FocusHandle,
+    handle: &FocusHandle,
     run: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let run = std::rc::Rc::new(run);
@@ -249,8 +247,7 @@ fn action(
         .id(id)
         .group(id)
         .key_context(button::KEY_CONTEXT)
-        .track_focus(focus)
-        .tab_index(0)
+        .track_focus(focus::tab_stop(handle, true))
         .h(theme::SPACING_ROW)
         .flex_none()
         .flex()
@@ -318,8 +315,21 @@ mod tests {
 
     #[test]
     fn tab_lands_on_the_current_place_until_the_nav_has_focus() {
-        assert_eq!(tab_stop(Place::Trends, None), Place::Trends);
-        assert_eq!(tab_stop(Place::Trends, Some(Place::Ledger)), Place::Ledger);
+        assert_eq!(tab_stops(Place::Trends, None), [false, false, true, false]);
+        assert_eq!(
+            tab_stops(Place::Trends, Some(Place::Ledger)),
+            [false, true, false, false]
+        );
+    }
+
+    #[test]
+    fn the_nav_is_always_exactly_one_tab_stop() {
+        for current in Place::ALL {
+            for focused in Place::ALL.map(Some).into_iter().chain([None]) {
+                let stops = tab_stops(current, focused);
+                assert_eq!(stops.iter().filter(|stop| **stop).count(), 1);
+            }
+        }
     }
 
     #[test]
