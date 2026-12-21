@@ -45,6 +45,16 @@ impl Ledger {
         let page_size = page_size.clamp(1, MAX_PAGE_SIZE);
         self.read_with_revision(|conn| page(conn, account, after, page_size))
     }
+
+    pub fn has_transactions(&self) -> Result<(Revision, bool)> {
+        self.read_with_revision(|conn| {
+            Ok(
+                conn.query_row("SELECT EXISTS (SELECT 1 FROM transactions)", [], |row| {
+                    row.get(0)
+                })?,
+            )
+        })
+    }
 }
 
 pub(crate) fn insert_transactions(
@@ -904,6 +914,53 @@ mod tests {
             assert_eq!(after, ledger.revision().unwrap());
             assert_eq!(page.transactions.len(), 1);
         }
+    }
+
+    #[test]
+    fn whether_there_are_transactions_follows_every_write_with_its_revision() {
+        let file = TempLedger::new();
+        for ledger in [file.ledger.clone(), Ledger::open_in_memory().unwrap()] {
+            assert_eq!(
+                ledger.has_transactions().unwrap(),
+                (ledger.revision().unwrap(), false)
+            );
+
+            let account = create_account(&ledger, "Everyday", "GBP");
+            assert_eq!(
+                ledger.has_transactions().unwrap(),
+                (ledger.revision().unwrap(), false),
+                "an account alone is not a transaction"
+            );
+
+            insert(&ledger, account, &[transaction(day(1), -450, "GBP", "a")]);
+            assert_eq!(
+                ledger.has_transactions().unwrap(),
+                (ledger.revision().unwrap(), true)
+            );
+
+            ledger
+                .write(|tx| Ok(tx.execute("DELETE FROM transactions", [])?))
+                .unwrap();
+            assert_eq!(
+                ledger.has_transactions().unwrap(),
+                (ledger.revision().unwrap(), false)
+            );
+        }
+    }
+
+    #[test]
+    fn transactions_written_by_another_process_are_seen_at_a_later_revision() {
+        let app = TempLedger::new();
+        let other = Ledger::open(&app.path).unwrap();
+        let (before, any) = app.ledger.has_transactions().unwrap();
+        assert!(!any);
+
+        let account = create_account(&other, "Everyday", "GBP");
+        insert(&other, account, &[transaction(day(1), -450, "GBP", "a")]);
+
+        let (after, any) = app.ledger.has_transactions().unwrap();
+        assert!(any);
+        assert_ne!(after, before);
     }
 
     #[test]

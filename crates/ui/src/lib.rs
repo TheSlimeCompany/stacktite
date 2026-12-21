@@ -21,11 +21,10 @@ use gpui::{
 use stacktite_ledger::Ledger;
 
 use button::Button;
-use empty_state::EmptyState;
-use icon::Icon;
 use import_sheet::{ImportSheet, ImportSheetEvent};
 use places::accounts::AccountsView;
 use places::ledger::LedgerView;
+use places::not_built::NotBuiltView;
 use places::{OpenAccounts, OpenHome, OpenLedger, OpenTrends, Place};
 use sidebar::Sidebar;
 use watch::LedgerWatch;
@@ -89,9 +88,9 @@ struct Shell {
     import_failure: Option<SharedString>,
     import_focus: FocusHandle,
     focus_before_import: Option<FocusHandle>,
-    empty_import_focus: FocusHandle,
     ledger: Entity<LedgerView>,
     accounts: Entity<AccountsView>,
+    not_built: Entity<NotBuiltView>,
     focus: FocusHandle,
     nav_focus: [FocusHandle; 4],
     current: Place,
@@ -109,13 +108,13 @@ impl Shell {
         Shell {
             ledger: cx.new(|cx| LedgerView::new(watch.clone(), cx)),
             accounts: cx.new(|cx| AccountsView::new(watch.clone(), cx)),
+            not_built: cx.new(|cx| NotBuiltView::new(watch.clone(), Place::FIRST, cx)),
             watch,
             import: None,
             choosing_file: false,
             import_failure: None,
             import_focus: cx.focus_handle(),
             focus_before_import: None,
-            empty_import_focus: cx.focus_handle(),
             focus,
             nav_focus: std::array::from_fn(|_| cx.focus_handle()),
             current: Place::FIRST,
@@ -184,6 +183,7 @@ impl Shell {
         }
         if self.current != place {
             self.current = place;
+            self.not_built.update(cx, |view, cx| view.show(place, cx));
             cx.notify();
         }
     }
@@ -232,12 +232,7 @@ impl Render for Shell {
             )
             .child(main(
                 self.current,
-                content(
-                    self.current,
-                    &self.ledger,
-                    &self.accounts,
-                    &self.empty_import_focus,
-                ),
+                content(self.current, &self.ledger, &self.accounts, &self.not_built),
             ))
             .children(self.import.clone())
     }
@@ -276,44 +271,18 @@ fn content(
     place: Place,
     ledger: &Entity<LedgerView>,
     accounts: &Entity<AccountsView>,
-    import_focus: &FocusHandle,
+    not_built: &Entity<NotBuiltView>,
 ) -> AnyElement {
     let view = match place {
-        Place::Ledger => Some(ledger.clone().into_any_element()),
-        Place::Accounts => Some(accounts.clone().into_any_element()),
-        Place::Home | Place::Trends => None,
+        Place::Ledger => ledger.clone().into_any_element(),
+        Place::Accounts => accounts.clone().into_any_element(),
+        Place::Home | Place::Trends => not_built.clone().into_any_element(),
     };
-    if let Some(view) = view {
-        return div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .child(view)
-            .into_any_element();
-    }
-    let empty = match place {
-        Place::Home => Some(EmptyState::new(
-            Icon::Import,
-            "No transactions yet",
-            "Home sums up each month once your bank’s transactions are in Stacktite.",
-        )),
-        Place::Trends => Some(EmptyState::new(
-            Icon::Import,
-            "No transactions yet",
-            "Trends compares your months once your bank’s transactions are in Stacktite.",
-        )),
-        Place::Ledger | Place::Accounts => None,
-    }
-    .map(|empty| empty.action(import_button("import-first-file", import_focus)));
     div()
         .flex_1()
         .min_h_0()
         .flex()
         .flex_col()
-        .items_center()
-        .justify_center()
-        .pb(theme::SPACING_TITLE_AREA)
-        .children(empty)
+        .child(view)
         .into_any_element()
 }

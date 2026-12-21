@@ -5,6 +5,7 @@ pub enum Icon {
     Mark,
     Home,
     Ledger,
+    LedgerLarge,
     Trends,
     Accounts,
     Storage,
@@ -18,10 +19,11 @@ pub enum Icon {
 
 impl Icon {
     #[cfg(test)]
-    const ALL: [Icon; 12] = [
+    const ALL: [Icon; 13] = [
         Icon::Mark,
         Icon::Home,
         Icon::Ledger,
+        Icon::LedgerLarge,
         Icon::Trends,
         Icon::Accounts,
         Icon::Storage,
@@ -38,6 +40,7 @@ impl Icon {
             Icon::Mark => include_bytes!("../assets/icons/mark.svg"),
             Icon::Home => include_bytes!("../assets/icons/home.svg"),
             Icon::Ledger => include_bytes!("../assets/icons/ledger.svg"),
+            Icon::LedgerLarge => include_bytes!("../assets/icons/ledger-large.svg"),
             Icon::Trends => include_bytes!("../assets/icons/trends.svg"),
             Icon::Accounts => include_bytes!("../assets/icons/accounts.svg"),
             Icon::Storage => include_bytes!("../assets/icons/storage.svg"),
