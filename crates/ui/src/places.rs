@@ -1,5 +1,6 @@
 pub mod accounts;
 pub mod ledger;
+pub mod not_built;
 
 use gpui::{Action, KeyBinding, actions};
 

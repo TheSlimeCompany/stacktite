@@ -362,7 +362,7 @@ impl Render for LedgerView {
     }
 }
 
-fn failed(message: SharedString) -> impl IntoElement {
+pub(super) fn failed(message: SharedString) -> impl IntoElement {
     centred(
         div()
             .w(theme::CONTAINER_FIELD * 2.)
