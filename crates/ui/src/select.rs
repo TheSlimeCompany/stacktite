@@ -1,7 +1,7 @@
 use gpui::{
-    App, BoxShadow, Context, EventEmitter, FocusHandle, Focusable, Hsla, IntoElement, KeyBinding,
-    MouseButton, Pixels, SharedString, Subscription, Window, actions, anchored, deferred, div,
-    point, prelude::*, px, rgba,
+    App, BoxShadow, Context, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, IntoElement,
+    KeyBinding, MouseButton, Pixels, SharedString, Subscription, Window, actions, anchored,
+    deferred, div, point, prelude::*, px, rgba,
 };
 
 use crate::focus;
@@ -11,7 +11,10 @@ use crate::theme;
 pub const KEY_CONTEXT: &str = "Select";
 pub const MENU_KEY_CONTEXT: &str = "SelectMenu";
 
-const CHEVRON: gpui::Pixels = px(12.);
+const CHEVRON: Pixels = px(12.);
+const CONTROL_GAP: Pixels = theme::SPACING_1_5;
+const CONTROL_LEFT: Pixels = theme::SPACING_2_5;
+const CONTROL_RIGHT: Pixels = theme::SPACING_2;
 
 actions!(
     select,
@@ -98,6 +101,45 @@ impl Menu {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TextWidths {
+    label: Pixels,
+    detail: Option<Pixels>,
+}
+
+impl TextWidths {
+    fn total(self) -> Pixels {
+        let detail = self
+            .detail
+            .map_or(px(0.), |detail| CONTROL_GAP + detail.ceil());
+        self.label.ceil() + detail
+    }
+}
+
+fn control_width(texts: impl IntoIterator<Item = TextWidths>, min_width: Pixels) -> Pixels {
+    let widest = texts
+        .into_iter()
+        .map(TextWidths::total)
+        .fold(px(0.), Pixels::max);
+    (CONTROL_LEFT + widest + CONTROL_GAP + CHEVRON + CONTROL_RIGHT)
+        .max(min_width)
+        .min(theme::CONTAINER_FIELD)
+}
+
+fn text_width(text: &SharedString, weight: FontWeight, window: &Window) -> Pixels {
+    let mut style = window.text_style();
+    style.font_weight = weight;
+    window
+        .text_system()
+        .layout_line(
+            text.clone(),
+            theme::TEXT_LABEL,
+            &[style.to_run(text.len())],
+            None,
+        )
+        .width
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SelectEvent {
     Chosen(usize),
@@ -111,7 +153,7 @@ pub struct Select {
     menu: Option<Menu>,
     closed_by_press: bool,
     disabled: bool,
-    width: Option<Pixels>,
+    min_width: Pixels,
     regular: bool,
     _blur: Subscription,
 }
@@ -142,14 +184,14 @@ impl Select {
             menu: None,
             closed_by_press: false,
             disabled: false,
-            width: None,
+            min_width: px(0.),
             regular: false,
             _blur: blur,
         }
     }
 
-    pub fn with_width(mut self, width: Pixels) -> Self {
-        self.width = Some(width);
+    pub fn with_min_width(mut self, min_width: Pixels) -> Self {
+        self.min_width = min_width;
         self
     }
 
@@ -236,6 +278,29 @@ impl Select {
         if let Some(menu) = self.menu {
             self.choose(menu.highlighted(), cx);
         }
+    }
+
+    fn weight(&self, option: &SelectOption) -> FontWeight {
+        if self.regular || option.faint {
+            theme::FONT_WEIGHT_REGULAR
+        } else {
+            theme::FONT_WEIGHT_MEDIUM
+        }
+    }
+
+    fn width(&self, window: &Window) -> Pixels {
+        let options = self.options.iter().map(|option| TextWidths {
+            label: text_width(&option.label, self.weight(option), window),
+            detail: option
+                .detail
+                .as_ref()
+                .map(|detail| text_width(detail, theme::FONT_WEIGHT_REGULAR, window)),
+        });
+        let placeholder = self.chosen.is_none().then(|| TextWidths {
+            label: text_width(&self.placeholder, theme::FONT_WEIGHT_REGULAR, window),
+            detail: None,
+        });
+        control_width(options.chain(placeholder), self.min_width)
     }
 
     fn render_menu(&self, menu: Menu, cx: &mut Context<Self>) -> impl IntoElement {
@@ -330,18 +395,14 @@ impl Select {
 }
 
 impl Render for Select {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let chosen = self.chosen.and_then(|index| self.options.get(index));
         let (label, detail) = match chosen {
             Some(option) => (option.label.clone(), option.detail.clone()),
             None => (self.placeholder.clone(), None),
         };
         let faint = chosen.is_some_and(|option| option.faint);
-        let weight = if self.regular || faint {
-            theme::FONT_WEIGHT_REGULAR
-        } else {
-            theme::FONT_WEIGHT_MEDIUM
-        };
+        let weight = chosen.map_or(theme::FONT_WEIGHT_REGULAR, |option| self.weight(option));
         let open = self.menu;
 
         let control = div()
@@ -353,14 +414,13 @@ impl Render for Select {
             })
             .track_focus(focus::control(&self.focus, self.disabled))
             .h(theme::SPACING_CONTROL)
-            .max_w(theme::CONTAINER_FIELD)
-            .when_some(self.width, |control, width| control.w(width))
+            .w(self.width(window))
             .flex_none()
             .flex()
             .items_center()
-            .gap(theme::SPACING_1_5)
-            .pl(theme::SPACING_2_5)
-            .pr(theme::SPACING_2)
+            .gap(CONTROL_GAP)
+            .pl(CONTROL_LEFT)
+            .pr(CONTROL_RIGHT)
             .rounded(theme::RADIUS_MD)
             .bg(theme::COLOR_SURFACE)
             .shadow(resting_shadow())
@@ -372,14 +432,13 @@ impl Render for Select {
                     .overflow_hidden()
                     .whitespace_nowrap()
                     .text_ellipsis()
+                    .font_weight(weight)
                     .when(chosen.is_some(), |label| {
-                        label
-                            .text_color(if faint {
-                                theme::COLOR_FAINT
-                            } else {
-                                theme::COLOR_INK
-                            })
-                            .font_weight(weight)
+                        label.text_color(if faint {
+                            theme::COLOR_FAINT
+                        } else {
+                            theme::COLOR_INK
+                        })
                     })
                     .when(chosen.is_none(), |label| {
                         label.text_color(theme::COLOR_MUTED)
@@ -393,10 +452,11 @@ impl Render for Select {
                     .text_color(theme::COLOR_FAINT)
                     .child(detail)
             }))
-            .when(self.width.is_some(), |control| {
-                control.child(div().flex_1().min_w_0())
-            })
-            .child(Icon::ChevronDown.render(CHEVRON, theme::COLOR_MUTED));
+            .child(
+                Icon::ChevronDown
+                    .render(CHEVRON, theme::COLOR_MUTED)
+                    .ml_auto(),
+            );
 
         let control = if self.disabled {
             control.opacity(theme::OPACITY_DISABLED)
@@ -492,6 +552,46 @@ mod tests {
     #[test]
     fn every_key_binding_parses() {
         assert_eq!(key_bindings().len(), 8);
+    }
+
+    fn texts(label: f32, detail: Option<f32>) -> TextWidths {
+        TextWidths {
+            label: px(label),
+            detail: detail.map(px),
+        }
+    }
+
+    #[test]
+    fn a_control_holds_its_widest_label_with_padding_and_chevron() {
+        let options = [texts(50., None), texts(120., None), texts(30., None)];
+        assert_eq!(control_width(options, px(0.)), px(156.));
+    }
+
+    #[test]
+    fn a_detail_and_its_gap_count_towards_the_widest_option() {
+        let options = [texts(70., None), texts(40., Some(60.))];
+        assert_eq!(control_width(options, px(0.)), px(142.));
+    }
+
+    #[test]
+    fn a_fraction_of_a_pixel_rounds_up_so_the_text_still_fits() {
+        assert_eq!(
+            control_width([texts(40.1, Some(60.2))], px(0.)),
+            px(10. + 41. + 6. + 61. + 6. + 12. + 8.)
+        );
+    }
+
+    #[test]
+    fn a_control_keeps_its_least_width_until_an_option_needs_more() {
+        assert_eq!(control_width([texts(50., None)], px(112.)), px(112.));
+        assert_eq!(control_width([texts(90., None)], px(112.)), px(126.));
+        assert_eq!(control_width([], px(112.)), px(112.));
+    }
+
+    #[test]
+    fn a_control_never_grows_past_a_field() {
+        let options = [texts(900., Some(40.))];
+        assert_eq!(control_width(options, px(0.)), theme::CONTAINER_FIELD);
     }
 
     #[test]

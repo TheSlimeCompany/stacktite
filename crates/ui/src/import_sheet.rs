@@ -208,13 +208,15 @@ impl ImportSheet {
                 .compact()
                 .with_text(&draft.pending_value)
         });
-        let format_select = |width: Pixels,
+        let format_select = |min_width: Pixels,
                              options: Vec<SelectOption>,
                              chosen: usize,
                              window: &mut Window,
                              cx: &mut Context<Self>| {
             cx.new(|cx| {
-                let mut select = Select::new("", window, cx).with_width(width).regular();
+                let mut select = Select::new("", window, cx)
+                    .with_min_width(min_width)
+                    .regular();
                 select.set_options(options, Some(chosen), cx);
                 select
             })
@@ -620,7 +622,7 @@ impl ImportSheet {
             let column = self.columns.roles.len();
             let role = self.columns.draft.role(column);
             let select = cx.new(|cx| {
-                let mut select = Select::new("", window, cx).with_width(ROLE_MENU);
+                let mut select = Select::new("", window, cx).with_min_width(ROLE_MENU);
                 let options = Role::ALL
                     .iter()
                     .map(|role| {
