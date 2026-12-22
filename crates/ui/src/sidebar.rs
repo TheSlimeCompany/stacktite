@@ -9,6 +9,7 @@ use crate::focus;
 use crate::icon::Icon;
 use crate::places::Place;
 use crate::theme;
+use crate::window_frame;
 
 pub const KEY_CONTEXT: &str = "Nav";
 
@@ -101,6 +102,7 @@ impl RenderOnce for Sidebar {
             .gap(theme::SPACING_0_5)
             .children(items);
 
+        let corners = window_frame::corners(window);
         div()
             .w(theme::CONTAINER_SIDEBAR)
             .h_full()
@@ -110,9 +112,12 @@ impl RenderOnce for Sidebar {
             .gap(theme::SPACING_6)
             .py(theme::SPACING_4)
             .px(theme::SPACING_3)
+            .rounded_tl(corners.top_left)
+            .rounded_bl(corners.bottom_left)
             .bg(theme::COLOR_SIDEBAR)
             .border_r_1()
             .border_color(theme::COLOR_HAIRLINE)
+            .child(div().h(window_frame::CONTROLS_HEIGHT).flex_none())
             .child(wordmark())
             .child(nav)
             .child(foot(&self.import, self.import_failure))
