@@ -13,10 +13,11 @@ pub mod select;
 pub mod sidebar;
 pub mod theme;
 pub mod watch;
+mod window_frame;
 
 use gpui::{
     AnyElement, App, Bounds, Context, Entity, FocusHandle, KeyBinding, SharedString, Subscription,
-    Window, WindowBounds, WindowOptions, actions, div, prelude::*, px, size,
+    Window, actions, div, prelude::*, px, size,
 };
 use stacktite_ledger::Ledger;
 
@@ -28,6 +29,7 @@ use places::not_built::NotBuiltView;
 use places::{OpenAccounts, OpenHome, OpenLedger, OpenTrends, Place};
 use sidebar::Sidebar;
 use watch::LedgerWatch;
+use window_frame::TitleStrip;
 
 actions!(shell, [FocusNext, FocusPrevious, ImportFile,]);
 
@@ -44,13 +46,10 @@ pub fn run(ledger: Ledger) {
         }
         bind_all_keys(cx);
         let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            },
-            |window, cx| cx.new(|cx| Shell::new(ledger, window, cx)),
-        )
+        cx.open_window(window_frame::options(bounds), |window, cx| {
+            window_frame::hide_system_controls(window);
+            cx.new(|cx| Shell::new(ledger, window, cx))
+        })
         .detach_and_log_err(cx);
         cx.activate(true);
     });
@@ -190,8 +189,8 @@ impl Shell {
 }
 
 impl Render for Shell {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let content = div()
             .track_focus(&self.focus)
             .on_action(
                 cx.listener(|this, _: &OpenHome, window, cx| this.open(Place::Home, window, cx)),
@@ -235,6 +234,11 @@ impl Render for Shell {
                 content(self.current, &self.ledger, &self.accounts, &self.not_built),
             ))
             .children(self.import.clone())
+            .child(
+                TitleStrip::new()
+                    .above_sheet(self.import.as_ref().map(|_| import_sheet::ABOVE_SHEET)),
+            );
+        window_frame::frame(content, window)
     }
 }
 

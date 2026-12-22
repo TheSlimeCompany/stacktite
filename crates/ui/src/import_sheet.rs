@@ -25,6 +25,7 @@ use crate::segmented::Segmented;
 use crate::select::{Select, SelectEvent, SelectOption};
 use crate::theme;
 use crate::watch::{Freshness, LedgerWatch};
+use crate::window_frame;
 use crate::{FocusNext, FocusPrevious};
 
 use columns::{Draft, Origin, Role, SampleLine};
@@ -32,7 +33,7 @@ use model::{Committed, Prepared, Row, Target, Tone};
 
 pub const KEY_CONTEXT: &str = "ImportSheet";
 
-const ABOVE_SHEET: Pixels = px(40.);
+pub(crate) const ABOVE_SHEET: Pixels = px(40.);
 const LEAD_COLUMN: Pixels = theme::CONTAINER_COLUMN_DATE;
 const CLOSE_ICON: Pixels = px(16.);
 const HEAD_ICON: Pixels = px(12.);
@@ -1281,7 +1282,7 @@ impl Render for ImportSheet {
             .child(body)
             .child(footer);
 
-        div()
+        window_frame::round(div(), window_frame::corners(window))
             .id("import-scrim")
             .occlude()
             .absolute()
