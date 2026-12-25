@@ -788,6 +788,14 @@ pub(crate) fn error_line(message: impl Into<SharedString>) -> impl IntoElement {
 }
 
 fn status_line(message: impl Into<SharedString>, colour: Rgba) -> impl IntoElement {
+    icon_line(Icon::Error, message, colour)
+}
+
+pub(crate) fn icon_line(
+    icon: Icon,
+    message: impl Into<SharedString>,
+    colour: Rgba,
+) -> impl IntoElement {
     div()
         .flex()
         .items_start()
@@ -799,7 +807,7 @@ fn status_line(message: impl Into<SharedString>, colour: Rgba) -> impl IntoEleme
             div()
                 .pt(theme::SPACING_0_5)
                 .flex_none()
-                .child(Icon::Error.render(theme::SPACING_3, colour)),
+                .child(icon.render(theme::SPACING_3, colour)),
         )
         .child(div().flex_1().min_w_0().child(message.into()))
 }

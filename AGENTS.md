@@ -80,6 +80,7 @@ The crate boundaries are deliberate. Don't cross them to save a few lines.
 - `Ledger` calls block on SQLite. The UI must call them from the background executor, never the main thread.
 - **To change the schema, append a new entry to `MIGRATIONS`** in `crates/ledger/src/migrations.rs`. Foreign key actions such as `ON DELETE CASCADE` don't fire while a migration runs ([ADR-0004](docs/adr/0004-ids-are-never-reused.md)), so a migration that deletes parent rows must delete their children itself.
 - **Ids are never reused** (ADR-0004). A table whose ids leave the ledger declares its key as `INTEGER PRIMARY KEY AUTOINCREMENT`.
+- Only SQLite opens the live database file. Don't open it any other way in the app's process, not even to read, copy or show it (GPUI's `reveal_path` opens the path it is given): on Unix, closing that handle drops the locks SQLite holds on the file, and another process can then damage it. To copy the ledger, use `Ledger::back_up`.
 - Aggregations for charts and reports belong in SQL, not in Rust loops over every row.
 
 ## Money

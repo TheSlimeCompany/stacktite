@@ -12,6 +12,7 @@ mod outdated;
 pub mod places;
 pub mod segmented;
 pub mod select;
+pub mod settings;
 pub mod sidebar;
 pub mod theme;
 pub mod watch;
@@ -31,16 +32,23 @@ use places::accounts::{AccountOpened, AccountsView};
 use places::ledger::{AccountDeleted, Drill, LedgerView};
 use places::not_built::NotBuiltView;
 use places::{GoBack, OpenAccounts, OpenHome, OpenLedger, OpenTrends, Place};
+use settings::{Settings, SettingsEvent};
 use sidebar::Sidebar;
 use watch::LedgerWatch;
 use window_frame::TitleStrip;
 
-actions!(shell, [FocusNext, FocusPrevious, ImportFile,]);
+actions!(shell, [FocusNext, FocusPrevious, ImportFile, OpenSettings,]);
 
 pub const IMPORT_KEY: &str = if cfg!(target_os = "macos") {
     "\u{2318}I"
 } else {
     "Ctrl I"
+};
+
+pub const SETTINGS_KEY: &str = if cfg!(target_os = "macos") {
+    "\u{2318},"
+} else {
+    "Ctrl ,"
 };
 
 const DIALOG_WAS_OPEN: &str =
@@ -52,6 +60,12 @@ pub fn run(ledger: Ledger) {
             eprintln!("stacktite: could not load the embedded fonts: {err:#}");
         }
         bind_all_keys(cx);
+        let copied = ledger.clone();
+        cx.on_app_quit(move |cx| {
+            let ledger = copied.clone();
+            cx.background_spawn(async move { ledger.stop_backups() })
+        })
+        .detach();
         let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
         cx.open_window(window_frame::options(bounds), |window, cx| {
             window_frame::hide_system_controls(window);
@@ -76,15 +90,16 @@ pub fn bind_all_keys(cx: &mut App) {
 }
 
 fn bind_keys(cx: &mut App) {
-    let import = if cfg!(target_os = "macos") {
-        "cmd-i"
+    let (import, settings) = if cfg!(target_os = "macos") {
+        ("cmd-i", "cmd-,")
     } else {
-        "ctrl-i"
+        ("ctrl-i", "ctrl-,")
     };
     cx.bind_keys([
         KeyBinding::new("tab", FocusNext, None),
         KeyBinding::new("shift-tab", FocusPrevious, None),
         KeyBinding::new(import, ImportFile, None),
+        KeyBinding::new(settings, OpenSettings, None),
     ]);
 }
 
@@ -95,6 +110,9 @@ struct Shell {
     import_failure: Option<SharedString>,
     import_focus: FocusHandle,
     focus_before_import: Option<FocusHandle>,
+    settings: Option<Entity<Settings>>,
+    settings_focus: FocusHandle,
+    focus_before_settings: Option<FocusHandle>,
     ledger: Entity<LedgerView>,
     drilled: Option<Entity<LedgerView>>,
     accounts: Entity<AccountsView>,
@@ -140,6 +158,9 @@ impl Shell {
             import_failure: None,
             import_focus: cx.focus_handle(),
             focus_before_import: None,
+            settings: None,
+            settings_focus: cx.focus_handle(),
+            focus_before_settings: None,
             focus,
             nav_focus: std::array::from_fn(|_| cx.focus_handle()),
             quit_focus: cx.focus_handle(),
@@ -151,6 +172,9 @@ impl Shell {
     }
 
     fn dialog(&self, cx: &App) -> Option<AnyView> {
+        if let Some(settings) = &self.settings {
+            return Some(settings.clone().into());
+        }
         self.drilled.as_ref()?.read(cx).dialog()
     }
 
@@ -214,6 +238,29 @@ impl Shell {
         })
         .detach();
         self.import = Some(sheet);
+    }
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_covered(cx) {
+            return;
+        }
+        self.focus_before_settings = window.focused(cx);
+        let watch = self.watch.clone();
+        let settings = cx.new(|cx| Settings::new(watch, window, cx));
+        cx.subscribe_in(&settings, window, |shell, _, event, window, cx| {
+            if *event == SettingsEvent::Closed {
+                shell.settings = None;
+                let back = shell
+                    .focus_before_settings
+                    .take()
+                    .unwrap_or_else(|| shell.focus.clone());
+                window.focus(&back, cx);
+                cx.notify();
+            }
+        })
+        .detach();
+        self.settings = Some(settings);
+        cx.notify();
     }
 
     fn open(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
@@ -329,12 +376,16 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go_back(window, cx)))
             .on_action(cx.listener(|this, _: &ImportFile, window, cx| this.import_file(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
+            )
             .when(sheet_top.is_none(), |content| content.child(title_strip()))
             .child(
                 Sidebar::new(
                     self.current,
                     self.nav_focus.clone(),
                     self.import_focus.clone(),
+                    self.settings_focus.clone(),
                 )
                 .import_failure(self.import_failure.clone()),
             )
@@ -400,20 +451,20 @@ mod tests {
 
     use super::*;
 
-    struct Open {
-        ledger: Ledger,
+    pub(crate) struct Open {
+        pub(crate) ledger: Ledger,
         shell: Entity<Shell>,
-        window: AnyWindowHandle,
+        pub(crate) window: AnyWindowHandle,
     }
 
     impl Open {
-        fn draw(&self, cx: &mut AsyncApp) {
+        pub(crate) fn draw(&self, cx: &mut AsyncApp) {
             self.window
                 .update(cx, |_, window, cx| window.draw(cx).clear(cx))
                 .unwrap();
         }
 
-        fn press(&self, key: &'static str, cx: &mut AsyncApp) {
+        pub(crate) fn press(&self, key: &'static str, cx: &mut AsyncApp) {
             let keystroke = Keystroke::parse(key).unwrap();
             self.window
                 .update(cx, |_, window, cx| window.dispatch_keystroke(keystroke, cx))
@@ -428,13 +479,14 @@ mod tests {
         }
 
         fn takes_any_shortcut(&self, cx: &mut AsyncApp) -> bool {
-            let shortcuts: [&dyn Action; 6] = [
+            let shortcuts: [&dyn Action; 7] = [
                 &OpenHome,
                 &OpenLedger,
                 &OpenTrends,
                 &OpenAccounts,
                 &GoBack,
                 &ImportFile,
+                &OpenSettings,
             ];
             shortcuts.iter().any(|action| self.takes(*action, cx))
         }
@@ -450,13 +502,64 @@ mod tests {
             self.draw(cx);
         }
 
+        pub(crate) fn open_settings(&self, cx: &mut AsyncApp) -> Entity<Settings> {
+            self.press("ctrl-,", cx);
+            self.settings(cx).expect("Settings opens")
+        }
+
+        pub(crate) fn settings(&self, cx: &mut AsyncApp) -> Option<Entity<Settings>> {
+            self.shell.read_with(cx, |shell, _| shell.settings.clone())
+        }
+
+        fn is_focused(&self, handle: &FocusHandle, cx: &mut AsyncApp) -> bool {
+            self.window
+                .update(cx, |_, window, _| handle.is_focused(window))
+                .unwrap()
+        }
+
+        async fn edit_an_account(&self, cx: &mut AsyncApp) {
+            let gbp = stacktite_core::Currency::new("GBP").unwrap();
+            let kind = stacktite_core::AccountKind::Current;
+            let account = stacktite_core::Account::new("Everyday", kind, gbp, None).unwrap();
+            let opened = AccountOpened {
+                account: self.ledger.create_account(&account).unwrap(),
+                name: "Everyday".into(),
+            };
+            self.window
+                .update(cx, |_, window, cx| {
+                    self.shell.update(cx, |shell, cx| {
+                        shell.drill(Drill::from_account(&opened, Place::Accounts), window, cx)
+                    })
+                })
+                .unwrap();
+            for _ in 0..200 {
+                let editing = self
+                    .window
+                    .update(cx, |_, window, cx| {
+                        self.shell.update(cx, |shell, cx| {
+                            let view = shell.drilled.clone().unwrap();
+                            view.update(cx, |view, cx| view.edit_account(window, cx));
+                            shell.dialog(cx).is_some()
+                        })
+                    })
+                    .unwrap();
+                if editing {
+                    self.draw(cx);
+                    return;
+                }
+                let wait = std::time::Duration::from_millis(10);
+                cx.background_executor().timer(wait).await;
+            }
+            panic!("the account never loaded");
+        }
+
         fn upgrade_and_refuse_one_read(&self) {
             self.ledger.upgrade_as_a_newer_build_would().unwrap();
             self.ledger.list_accounts().unwrap_err();
         }
     }
 
-    fn in_a_window(test: impl AsyncFnOnce(Open, &mut AsyncApp) + 'static) {
+    pub(crate) fn in_a_window(test: impl AsyncFnOnce(Open, &mut AsyncApp) + 'static) {
         gpui_platform::headless().run(|cx| {
             bind_all_keys(cx);
             cx.spawn(async move |cx| {
@@ -544,40 +647,7 @@ mod tests {
     #[test]
     fn a_file_chosen_while_a_dialog_is_open_waits_for_another_try() {
         in_a_window(async |open, cx| {
-            let gbp = stacktite_core::Currency::new("GBP").unwrap();
-            let kind = stacktite_core::AccountKind::Current;
-            let account = stacktite_core::Account::new("Everyday", kind, gbp, None).unwrap();
-            let id = open.ledger.create_account(&account).unwrap();
-            let opened = AccountOpened {
-                account: id,
-                name: "Everyday".into(),
-            };
-            let edit = |cx: &mut AsyncApp| {
-                open.window
-                    .update(cx, |_, window, cx| {
-                        open.shell.update(cx, |shell, cx| {
-                            let view = shell.drilled.clone().unwrap();
-                            view.update(cx, |view, cx| view.edit_account(window, cx));
-                            shell.dialog(cx).is_some()
-                        })
-                    })
-                    .unwrap()
-            };
-            open.window
-                .update(cx, |_, window, cx| {
-                    open.shell.update(cx, |shell, cx| {
-                        shell.drill(Drill::from_account(&opened, Place::Accounts), window, cx)
-                    })
-                })
-                .unwrap();
-            for _ in 0..200 {
-                if edit(cx) {
-                    break;
-                }
-                let wait = std::time::Duration::from_millis(10);
-                cx.background_executor().timer(wait).await;
-            }
-            assert!(edit(cx));
+            open.edit_an_account(cx).await;
 
             open.window
                 .update(cx, |_, window, cx| {
@@ -591,6 +661,82 @@ mod tests {
                 assert!(shell.import.is_none());
                 assert_eq!(shell.import_failure.as_deref(), Some(DIALOG_WAS_OPEN));
             });
+        });
+    }
+
+    #[test]
+    fn settings_opens_with_its_key_and_gives_the_focus_back() {
+        in_a_window(async |open, cx| {
+            let import = open
+                .shell
+                .read_with(cx, |shell, _| shell.import_focus.clone());
+            open.window
+                .update(cx, |_, window, cx| window.focus(&import, cx))
+                .unwrap();
+
+            open.open_settings(cx);
+
+            assert!(!open.is_focused(&import, cx));
+            for key in ["ctrl-1", "ctrl-i"] {
+                open.press(key, cx);
+            }
+            open.shell.read_with(cx, |shell, _| {
+                assert_eq!(shell.current, Place::FIRST);
+                assert!(!shell.choosing_file);
+            });
+
+            open.press("escape", cx);
+            assert!(open.settings(cx).is_none());
+            assert!(open.is_focused(&import, cx));
+        });
+    }
+
+    #[test]
+    fn settings_never_opens_over_the_import_sheet() {
+        in_a_window(async |open, cx| {
+            open.open_sheet(cx);
+            open.press("ctrl-,", cx);
+            assert!(open.settings(cx).is_none());
+        });
+    }
+
+    #[test]
+    fn settings_never_opens_over_another_dialog() {
+        in_a_window(async |open, cx| {
+            open.edit_an_account(cx).await;
+            open.press("ctrl-,", cx);
+            assert!(open.settings(cx).is_none());
+        });
+    }
+
+    #[test]
+    fn a_file_chosen_while_settings_is_open_waits_for_another_try() {
+        in_a_window(async |open, cx| {
+            open.open_settings(cx);
+            open.window
+                .update(cx, |_, window, cx| {
+                    open.shell.update(cx, |shell, cx| {
+                        shell.file_chosen(Ok(Some("dec.csv".into())), window, cx)
+                    })
+                })
+                .unwrap();
+            open.shell.read_with(cx, |shell, _| {
+                assert!(shell.import.is_none());
+                assert_eq!(shell.import_failure.as_deref(), Some(DIALOG_WAS_OPEN));
+            });
+        });
+    }
+
+    #[test]
+    fn an_outdated_ledger_covers_settings() {
+        in_a_window(async |open, cx| {
+            open.open_settings(cx);
+            assert!(open.takes(&dialog::Cancel, cx));
+
+            open.upgrade_and_refuse_one_read();
+            open.draw(cx);
+
+            assert!(!open.takes(&dialog::Cancel, cx));
         });
     }
 }

@@ -74,7 +74,7 @@ pub(crate) fn move_focus(order: &[FocusHandle], forward: bool, window: &mut Wind
     }
 }
 
-fn panel_shadow() -> Vec<BoxShadow> {
+pub(crate) fn panel_shadow() -> Vec<BoxShadow> {
     vec![
         BoxShadow {
             color: rgba(0x0000008C).into(),

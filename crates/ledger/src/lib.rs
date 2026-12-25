@@ -1,19 +1,23 @@
 mod accounts;
+mod backup;
 mod categories;
 mod csv_mappings;
 mod import;
 mod migrations;
+mod storage;
 mod transactions;
 
 pub use accounts::{
     AccountBalance, AccountBalances, AccountContents, AccountDetails, AccountFigures, AccountId,
     CurrencyTotal, Figure, StoredAccount,
 };
+pub use backup::ExistingFile;
 pub use categories::{CategoryId, StoredCategory};
 pub use import::{
     ImportId, ImportOutcome, ImportPreview, ImportSource, ImportStart, ImportTarget, LineMatch,
     LineOutcome,
 };
+pub use storage::Storage;
 pub use transactions::{
     MAX_PAGE_SIZE, StoredTransaction, TransactionCursor, TransactionFilter, TransactionId,
     TransactionPage,
@@ -104,6 +108,22 @@ pub enum Error {
     NewAccountNotGiven,
     #[error("fingerprint {fingerprint:?} does not end in an occurrence index")]
     MalformedFingerprint { fingerprint: String },
+    #[error("{path} is part of the ledger being copied, so the copy can't go there")]
+    BackupOntoLedger { path: PathBuf },
+    #[error("{path} already exists")]
+    BackupFileExists { path: PathBuf },
+    #[error("{path} is not a file, so the copy can't take its place")]
+    BackupNotAFile { path: PathBuf },
+    #[error("{beside} belongs to another database, so the copy can't go beside it")]
+    BackupNameInUse { beside: PathBuf },
+    #[error("could not write the copy {path}")]
+    BackupWrite {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("the copy was stopped before it finished")]
+    BackupStopped,
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
 }
@@ -124,6 +144,7 @@ struct Shared {
     writer: Mutex<Connection>,
     own_commits: AtomicU64,
     outdated: AtomicBool,
+    backups: backup::Backups,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -181,6 +202,7 @@ impl Ledger {
                 writer: Mutex::new(writer),
                 own_commits: AtomicU64::new(0),
                 outdated: AtomicBool::new(false),
+                backups: backup::Backups::default(),
             }),
         })
     }
@@ -484,6 +506,23 @@ mod tests {
             Error::MalformedFingerprint {
                 fingerprint: "print".to_owned(),
             },
+            Error::BackupOntoLedger {
+                path: PathBuf::from("/data/stacktite.db"),
+            },
+            Error::BackupFileExists {
+                path: PathBuf::from("/copies/stacktite.db"),
+            },
+            Error::BackupNotAFile {
+                path: PathBuf::from("/copies"),
+            },
+            Error::BackupNameInUse {
+                beside: PathBuf::from("/copies/stacktite.db-wal"),
+            },
+            Error::BackupWrite {
+                path: PathBuf::from("/copies/stacktite.db"),
+                source: std::io::Error::other("denied"),
+            },
+            Error::BackupStopped,
             Error::Sqlite(rusqlite::Error::QueryReturnedNoRows),
         ];
 
