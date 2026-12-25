@@ -2,15 +2,15 @@ use stacktite_core::{DateOrder, DecimalSeparator, PendingMarker};
 
 use super::*;
 
-const UK_CURRENT: &[u8] = include_bytes!("fixtures/uk_current.csv");
-const EU_SPLIT_COLUMNS: &[u8] = include_bytes!("fixtures/eu_split_columns.csv");
-const US_CARD: &[u8] = include_bytes!("fixtures/us_card.csv");
+pub(super) const UK_CURRENT: &[u8] = include_bytes!("fixtures/uk_current.csv");
+pub(super) const EU_SPLIT_COLUMNS: &[u8] = include_bytes!("fixtures/eu_split_columns.csv");
+pub(super) const US_CARD: &[u8] = include_bytes!("fixtures/us_card.csv");
 
-fn currency(code: &str) -> Currency {
+pub(super) fn currency(code: &str) -> Currency {
     Currency::new(code).unwrap()
 }
 
-fn simple_mapping() -> CsvMapping {
+pub(super) fn simple_mapping() -> CsvMapping {
     CsvMapping {
         delimiter: CsvDelimiter::Comma,
         header_rows: 1,
@@ -26,7 +26,7 @@ fn simple_mapping() -> CsvMapping {
     }
 }
 
-fn uk_current_mapping() -> CsvMapping {
+pub(super) fn uk_current_mapping() -> CsvMapping {
     CsvMapping {
         date_column: 0,
         amount: AmountColumns::Signed(3),
@@ -36,7 +36,7 @@ fn uk_current_mapping() -> CsvMapping {
     }
 }
 
-fn eu_split_columns_mapping() -> CsvMapping {
+pub(super) fn eu_split_columns_mapping() -> CsvMapping {
     CsvMapping {
         delimiter: CsvDelimiter::Semicolon,
         header_rows: 3,
@@ -55,7 +55,7 @@ fn eu_split_columns_mapping() -> CsvMapping {
     }
 }
 
-fn us_card_mapping() -> CsvMapping {
+pub(super) fn us_card_mapping() -> CsvMapping {
     CsvMapping {
         delimiter: CsvDelimiter::Comma,
         header_rows: 1,
@@ -714,7 +714,7 @@ fn reads_split_amount_columns() {
     );
 }
 
-fn kestrel(out_sign: &str, in_sign: &str) -> String {
+pub(super) fn kestrel(out_sign: &str, in_sign: &str) -> String {
     format!(
         "Kestrel Bank statement\n\
          Txn ID\tDate\tMerchant\tPaid out\tPaid in\tNotes\n\
@@ -725,7 +725,7 @@ fn kestrel(out_sign: &str, in_sign: &str) -> String {
     )
 }
 
-fn kestrel_mapping(money_out: MoneyOut) -> CsvMapping {
+pub(super) fn kestrel_mapping(money_out: MoneyOut) -> CsvMapping {
     CsvMapping {
         delimiter: CsvDelimiter::Tab,
         header_rows: 2,
