@@ -1,10 +1,12 @@
+pub mod edit;
 pub mod form;
 
 use std::collections::HashMap;
 
 use gpui::{
     App, BoxShadow, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, KeyBinding,
-    Pixels, ScrollHandle, SharedString, Subscription, Window, actions, div, point, prelude::*, px,
+    Pixels, Rgba, ScrollHandle, SharedString, Subscription, Window, actions, div, point,
+    prelude::*, px,
 };
 use stacktite_core::{Account, AccountKind, Currency};
 use stacktite_ledger::{AccountBalances, AccountId};
@@ -260,6 +262,20 @@ impl AccountsView {
         }
     }
 
+    pub fn focus_beside(
+        &mut self,
+        deleted: AccountId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rows = self.rows();
+        let was_at = rows.iter().position(|row| row.id == deleted);
+        match row_beside(was_at, rows.len()) {
+            Some(index) => self.focus_row(index, window, cx),
+            None => window.focus(&self.add_focus, cx),
+        }
+    }
+
     fn focused_row(&self, window: &Window) -> Option<usize> {
         self.rows().iter().position(|row| {
             self.row_focus
@@ -427,19 +443,15 @@ impl AccountsView {
 
     fn show_errors(&mut self, cx: &mut Context<Self>) {
         let Some(form) = &self.form else { return };
-        for (input, error) in [
-            (&form.name, &form.errors.name),
-            (&form.currency, &form.errors.currency),
-            (&form.amount, &form.errors.amount),
-            (&form.date, &form.errors.date),
-        ] {
-            let invalid = error.is_some();
-            input.update(cx, |input, cx| {
-                if input.is_invalid() != invalid {
-                    input.set_invalid(invalid, cx);
-                }
-            });
-        }
+        mark_invalid(
+            [
+                (&form.name, &form.errors.name),
+                (&form.currency, &form.errors.currency),
+                (&form.amount, &form.errors.amount),
+                (&form.date, &form.errors.date),
+            ],
+            cx,
+        );
         cx.notify();
     }
 
@@ -599,23 +611,12 @@ impl AccountsView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let labels = AccountKind::ALL
-            .iter()
-            .map(|kind| SharedString::from(kind_label(*kind)))
-            .collect();
-        let selected = AccountKind::ALL
-            .iter()
-            .position(|kind| *kind == form.kind)
-            .unwrap_or(0);
         let entity = cx.entity();
-        let kind = Segmented::new(
+        let kind = kind_control(
             "account-kind",
             &self.kind_focus,
-            labels,
-            selected,
-            move |index, _window, cx| {
-                entity.update(cx, |view, cx| view.set_kind(AccountKind::ALL[index], cx));
-            },
+            form.kind,
+            move |kind, cx| entity.update(cx, |view, cx| view.set_kind(kind, cx)),
         );
         let submit = cx.listener(|view, _: &(), window, cx| view.submit(window, cx));
         let cancel = cx.listener(|view, _: &(), window, cx| view.cancel_form(window, cx));
@@ -645,7 +646,13 @@ impl AccountsView {
                     .child(div().w(CURRENCY_FIELD).child(form.currency.clone()))
                     .children(form.errors.currency.clone().map(error_line)),
             )
-            .child(opening_balance(form))
+            .child(opening_balance(
+                &form.amount,
+                &form.date,
+                &form.errors,
+                "Optional. What the account held at the end of that day, from your statement. \
+                 Without it, the balance is the sum of its transactions.",
+            ))
             .children(form.failure.clone().map(error_line))
             .child(
                 div()
@@ -671,7 +678,31 @@ impl AccountsView {
 const CURRENCY_FIELD: Pixels = theme::CONTAINER_COLUMN_FIGURE;
 const DATE_FIELD: Pixels = theme::CONTAINER_COLUMN_AMOUNT;
 
-fn opening_balance(form: &AccountForm) -> impl IntoElement {
+fn kind_control(
+    id: &'static str,
+    focus: &FocusHandle,
+    kind: AccountKind,
+    on_select: impl Fn(AccountKind, &mut App) + 'static,
+) -> impl IntoElement {
+    let labels = AccountKind::ALL
+        .iter()
+        .map(|kind| SharedString::from(kind_label(*kind)))
+        .collect();
+    let selected = AccountKind::ALL
+        .iter()
+        .position(|each| *each == kind)
+        .unwrap_or(0);
+    Segmented::new(id, focus, labels, selected, move |index, _window, cx| {
+        on_select(AccountKind::ALL[index], cx)
+    })
+}
+
+fn opening_balance(
+    amount: &Entity<TextInput>,
+    date: &Entity<TextInput>,
+    errors: &form::Errors,
+    about: &'static str,
+) -> impl IntoElement {
     div()
         .flex()
         .flex_col()
@@ -688,7 +719,7 @@ fn opening_balance(form: &AccountForm) -> impl IntoElement {
                         .flex_col()
                         .gap(theme::SPACING_1_5)
                         .child(label("Opening balance"))
-                        .child(form.amount.clone()),
+                        .child(amount.clone()),
                 )
                 .child(
                     div()
@@ -698,15 +729,12 @@ fn opening_balance(form: &AccountForm) -> impl IntoElement {
                         .flex_col()
                         .gap(theme::SPACING_1_5)
                         .child(label("At the end of"))
-                        .child(form.date.clone()),
+                        .child(date.clone()),
                 ),
         )
-        .children(form.errors.amount.clone().map(error_line))
-        .children(form.errors.date.clone().map(error_line))
-        .child(help(
-            "Optional. What the account held at the end of that day, from your statement. \
-             Without it, the balance is the sum of its transactions.",
-        ))
+        .children(errors.amount.clone().map(error_line))
+        .children(errors.date.clone().map(error_line))
+        .child(help(about))
 }
 
 fn label(text: &'static str) -> impl IntoElement {
@@ -744,19 +772,34 @@ fn field(text: &'static str, input: Entity<TextInput>, error: &Option<String>) -
         .children(error.clone().map(error_line))
 }
 
+fn mark_invalid<const N: usize>(fields: [(&Entity<TextInput>, &Option<String>); N], cx: &mut App) {
+    for (input, error) in fields {
+        let invalid = error.is_some();
+        input.update(cx, |input, cx| {
+            if input.is_invalid() != invalid {
+                input.set_invalid(invalid, cx);
+            }
+        });
+    }
+}
+
 pub(crate) fn error_line(message: impl Into<SharedString>) -> impl IntoElement {
+    status_line(message, theme::COLOR_BROKEN)
+}
+
+fn status_line(message: impl Into<SharedString>, colour: Rgba) -> impl IntoElement {
     div()
         .flex()
         .items_start()
         .gap(theme::SPACING_1_5)
         .text_size(theme::TEXT_META)
         .line_height(theme::LEADING_LABEL)
-        .text_color(theme::COLOR_BROKEN)
+        .text_color(colour)
         .child(
             div()
                 .pt(theme::SPACING_0_5)
                 .flex_none()
-                .child(Icon::Error.render(theme::SPACING_3, theme::COLOR_BROKEN)),
+                .child(Icon::Error.render(theme::SPACING_3, colour)),
         )
         .child(div().flex_1().min_w_0().child(message.into()))
 }
@@ -789,6 +832,14 @@ fn next_row(focused: usize, down: bool, rows: usize) -> usize {
         (focused + 1).min(rows.saturating_sub(1))
     } else {
         focused.saturating_sub(1)
+    }
+}
+
+fn row_beside(deleted: Option<usize>, rows: usize) -> Option<usize> {
+    match deleted {
+        Some(index) if index + 1 < rows => Some(index + 1),
+        Some(index) => index.checked_sub(1),
+        None => (rows > 0).then_some(0),
     }
 }
 
@@ -1104,6 +1155,16 @@ mod tests {
         assert_eq!(next_row(2, true, 3), 2);
         assert_eq!(next_row(2, false, 3), 1);
         assert_eq!(next_row(0, false, 3), 0);
+    }
+
+    #[test]
+    fn deleting_an_account_moves_to_the_next_one_or_the_one_above_it() {
+        assert_eq!(row_beside(Some(0), 3), Some(1));
+        assert_eq!(row_beside(Some(1), 3), Some(2));
+        assert_eq!(row_beside(Some(2), 3), Some(1));
+        assert_eq!(row_beside(Some(0), 1), None);
+        assert_eq!(row_beside(None, 2), Some(0));
+        assert_eq!(row_beside(None, 0), None);
     }
 
     #[test]

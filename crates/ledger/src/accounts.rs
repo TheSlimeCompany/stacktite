@@ -71,13 +71,81 @@ pub struct AccountFigures {
     pub last_import: Option<Date>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountDetails {
+    pub account: Account,
+    pub contents: AccountContents,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AccountContents {
+    transactions: usize,
+    imports: usize,
+    newest_transaction: Option<i64>,
+    newest_import: Option<i64>,
+}
+
+impl AccountContents {
+    pub fn transactions(&self) -> usize {
+        self.transactions
+    }
+
+    pub fn imports(&self) -> usize {
+        self.imports
+    }
+}
+
 const COUNTS_TOWARDS_BALANCE: &str =
     "(a.opening_balance_on IS NULL OR t.posted > a.opening_balance_on)";
 
 impl Ledger {
     pub fn create_account(&self, account: &Account) -> Result<AccountId> {
-        let row = NewAccount::new(account);
+        let row = AccountRow::new(account);
         self.write(|tx| row.insert(tx))
+    }
+
+    pub fn account_details(&self, account: AccountId) -> Result<(Revision, AccountDetails)> {
+        self.read_with_revision(|conn: &Connection| {
+            Ok(AccountDetails {
+                account: find_account(conn, account)?,
+                contents: count_contents(conn, account)?,
+            })
+        })
+    }
+
+    pub fn update_account(&self, id: AccountId, shown: &Account, edited: &Account) -> Result<()> {
+        let row = AccountRow::new(edited);
+        self.write(|tx| {
+            let stored = find_account(tx, id)?;
+            if edited.currency() != stored.currency() {
+                return Err(Error::AccountCurrencyFixed {
+                    account: stored.currency(),
+                    given: edited.currency(),
+                });
+            }
+            if stored != *shown {
+                return Err(Error::AccountChanged);
+            }
+            row.update(tx, id)
+        })
+    }
+
+    pub fn delete_account(&self, id: AccountId, confirmed: &AccountContents) -> Result<()> {
+        self.write(|tx| {
+            find_account(tx, id)?;
+            if count_contents(tx, id)? != *confirmed {
+                return Err(Error::AccountContentsChanged);
+            }
+            for delete in [
+                "DELETE FROM transactions WHERE account_id = ?1",
+                "DELETE FROM imports WHERE account_id = ?1",
+                "DELETE FROM csv_mappings WHERE account_id = ?1",
+                "DELETE FROM accounts WHERE id = ?1",
+            ] {
+                tx.execute(delete, [id.0])?;
+            }
+            Ok(())
+        })
     }
 
     pub fn list_accounts(&self) -> Result<(Revision, Vec<StoredAccount>)> {
@@ -204,17 +272,17 @@ fn with_balance(stored: StoredAccount, minor: i128) -> AccountBalance {
     }
 }
 
-pub(crate) struct NewAccount<'a> {
+pub(crate) struct AccountRow<'a> {
     account: &'a Account,
     key: String,
     opening_minor: Option<i64>,
     opening_on: Option<String>,
 }
 
-impl<'a> NewAccount<'a> {
+impl<'a> AccountRow<'a> {
     pub(crate) fn new(account: &'a Account) -> Self {
         let opening = account.opening_balance();
-        NewAccount {
+        AccountRow {
             account,
             key: name_key(account.name()),
             opening_minor: opening.map(|balance| balance.amount.minor()),
@@ -224,12 +292,7 @@ impl<'a> NewAccount<'a> {
 
     pub(crate) fn insert(&self, tx: &Transaction<'_>) -> Result<AccountId> {
         let account = self.account;
-        if let Some(existing) = name_taken(tx, &self.key)? {
-            return Err(Error::DuplicateAccountName {
-                name: account.name().to_owned(),
-                existing,
-            });
-        }
+        self.refuse_taken_name(tx, None)?;
         tx.execute(
             "INSERT INTO accounts
                  (name, name_key, kind, currency, opening_balance_minor, opening_balance_on)
@@ -244,6 +307,46 @@ impl<'a> NewAccount<'a> {
             ],
         )?;
         Ok(AccountId(tx.last_insert_rowid()))
+    }
+
+    fn update(&self, tx: &Transaction<'_>, id: AccountId) -> Result<()> {
+        self.refuse_taken_name(tx, Some(id))?;
+        tx.execute(
+            "UPDATE accounts
+             SET name = ?2, name_key = ?3, kind = ?4,
+                 opening_balance_minor = ?5, opening_balance_on = ?6
+             WHERE id = ?1",
+            params![
+                id.0,
+                self.account.name(),
+                self.key,
+                self.account.kind().code(),
+                self.opening_minor,
+                self.opening_on,
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn refuse_taken_name(
+        &self,
+        tx: &Transaction<'_>,
+        by_other_than: Option<AccountId>,
+    ) -> Result<()> {
+        let taken = tx
+            .query_row(
+                "SELECT name FROM accounts WHERE name_key = ?1 AND id IS NOT ?2",
+                params![self.key, by_other_than.map(|id| id.0)],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match taken {
+            Some(existing) => Err(Error::DuplicateAccountName {
+                name: self.account.name().to_owned(),
+                existing,
+            }),
+            None => Ok(()),
+        }
     }
 }
 
@@ -260,14 +363,37 @@ pub(crate) fn name_key(name: &str) -> String {
         .join(" ")
 }
 
-fn name_taken(tx: &Transaction<'_>, key: &str) -> Result<Option<String>> {
-    Ok(tx
+fn find_account(conn: &Connection, id: AccountId) -> Result<Account> {
+    let stored = conn
         .query_row(
-            "SELECT name FROM accounts WHERE name_key = ?1",
-            [key],
-            |row| row.get(0),
+            "SELECT id, name, kind, currency, opening_balance_minor, opening_balance_on
+             FROM accounts
+             WHERE id = ?1",
+            [id.0],
+            stored_account,
         )
-        .optional()?)
+        .optional()?
+        .ok_or(Error::UnknownAccount(id))?;
+    Ok(stored.account)
+}
+
+fn count_contents(conn: &Connection, id: AccountId) -> Result<AccountContents> {
+    let count = |sql: &str| {
+        conn.query_row(sql, [id.0], |row| {
+            let count: i64 = row.get(0)?;
+            Ok((usize::try_from(count).unwrap_or(usize::MAX), row.get(1)?))
+        })
+    };
+    let (transactions, newest_transaction) =
+        count("SELECT count(*), max(id) FROM transactions WHERE account_id = ?1")?;
+    let (imports, newest_import) =
+        count("SELECT count(*), max(id) FROM imports WHERE account_id = ?1")?;
+    Ok(AccountContents {
+        transactions,
+        imports,
+        newest_transaction,
+        newest_import,
+    })
 }
 
 fn stored_account(row: &Row<'_>) -> rusqlite::Result<StoredAccount> {
@@ -1187,5 +1313,397 @@ mod tests {
             matches!(result, Err(Error::UnknownAccount(id)) if id == missing),
             "{result:?}"
         );
+    }
+
+    fn details(ledger: &Ledger, id: AccountId) -> AccountDetails {
+        ledger.account_details(id).unwrap().1
+    }
+
+    fn edit(ledger: &Ledger, id: AccountId, edited: &Account) -> Result<()> {
+        let shown = details(ledger, id).account;
+        ledger.update_account(id, &shown, edited)
+    }
+
+    fn import(ledger: &Ledger, account: AccountId, days: &[u8]) -> crate::ImportId {
+        let code = details(ledger, account).account.currency();
+        let lines: Vec<_> = days
+            .iter()
+            .map(|&day| stacktite_core::StatementLine {
+                posted: Date::new(2026, 12, day).unwrap(),
+                amount: Money::from_minor(-450, code),
+                payee: "Shop".to_owned(),
+                memo: None,
+                bank_transaction_id: None,
+            })
+            .collect();
+        let prints = days
+            .iter()
+            .map(|day| stacktite_core::Fingerprint::from_text(format!("synthetic {day}|0")))
+            .collect();
+        let statement = stacktite_core::Statement::new(
+            stacktite_core::StatementAccount::default(),
+            lines,
+            prints,
+        )
+        .unwrap();
+        let mapping = stacktite_core::CsvMapping {
+            delimiter: stacktite_core::CsvDelimiter::Comma,
+            header_rows: 1,
+            date_column: 0,
+            date_order: stacktite_core::DateOrder::DayMonthYear,
+            amount: stacktite_core::AmountColumns::Signed(1),
+            money_out: stacktite_core::MoneyOut::Negative,
+            decimal_separator: stacktite_core::DecimalSeparator::Point,
+            payee_column: 2,
+            memo_column: None,
+            pending: None,
+            transaction_id_column: None,
+        };
+        let source = crate::ImportSource::csv("synthetic.csv", mapping);
+        let preview = ledger
+            .preview_import(crate::ImportTarget::Account(account), statement, source)
+            .unwrap();
+        ledger.commit_import(&preview).unwrap().import
+    }
+
+    fn rows_referring_to(ledger: &Ledger, account: AccountId) -> Vec<(String, i64)> {
+        ledger
+            .read(|conn| {
+                let mut references = conn.prepare(
+                    "SELECT m.name, f.\"from\"
+                     FROM sqlite_schema m, pragma_foreign_key_list(m.name) f
+                     WHERE m.type = 'table' AND f.\"table\" = 'accounts'
+                     ORDER BY m.name",
+                )?;
+                let references: Vec<(String, String)> = references
+                    .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                references
+                    .into_iter()
+                    .map(|(table, column)| {
+                        let rows = conn.query_row(
+                            &format!("SELECT count(*) FROM {table} WHERE {column} = ?1"),
+                            [account.0],
+                            |row| row.get(0),
+                        )?;
+                        Ok((table, rows))
+                    })
+                    .collect()
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn an_edit_changes_the_name_kind_and_opening_balance_together() {
+        let file = TempLedger::new();
+        for ledger in [file.ledger.clone(), Ledger::open_in_memory().unwrap()] {
+            let id = account_with(
+                &ledger,
+                &account("Everday", AccountKind::Current, "GBP"),
+                &[("2026-11-30", -5), ("2026-12-01", -7)],
+            );
+            let gbp = currency("GBP");
+            let opening = OpeningBalance {
+                amount: Money::from_minor(-1_000, gbp),
+                on: Date::new(2026, 11, 30).unwrap(),
+            };
+            let edited =
+                Account::new("Everyday", AccountKind::CreditCard, gbp, Some(opening)).unwrap();
+
+            edit(&ledger, id, &edited).unwrap();
+
+            let (_, accounts) = ledger.list_accounts().unwrap();
+            assert_eq!(
+                accounts,
+                [StoredAccount {
+                    id,
+                    account: edited
+                }]
+            );
+            assert_eq!(minor(balances(&ledger).accounts[0].balance), -1_007);
+        }
+    }
+
+    #[test]
+    fn an_opening_balance_can_be_added_changed_and_removed_in_any_currency() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        for code in ["GBP", "JPY", "KWD"] {
+            let id = account_with(
+                &ledger,
+                &account(code, AccountKind::Current, code),
+                &[("2026-12-01", -7)],
+            );
+            for (opening, balance) in [(Some(1_050), 1_043), (Some(-3), -10), (Some(0), -7)] {
+                let edited = with_opening(code, code, opening.unwrap(), "2026-11-30");
+                edit(&ledger, id, &edited).unwrap();
+                assert_eq!(details(&ledger, id).account, edited);
+                assert_eq!(
+                    minor(figures(&ledger, id).account.balance),
+                    balance,
+                    "{code}"
+                );
+            }
+            let without = account(code, AccountKind::Current, code);
+            edit(&ledger, id, &without).unwrap();
+            assert_eq!(details(&ledger, id).account.opening_balance(), None);
+            assert_eq!(minor(figures(&ledger, id).account.balance), -7, "{code}");
+        }
+    }
+
+    #[test]
+    fn an_account_keeps_its_own_name_or_changes_only_its_case() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let id = ledger
+            .create_account(&account("Straße", AccountKind::Current, "GBP"))
+            .unwrap();
+        for name in ["Straße", "STRASSE", "straße"] {
+            edit(&ledger, id, &account(name, AccountKind::Savings, "GBP")).unwrap();
+            assert_eq!(listed(&ledger)[0].name(), name);
+        }
+        assert!(
+            ledger
+                .create_account(&account("Strasse", AccountKind::Cash, "GBP"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn an_edit_refuses_another_accounts_name_and_changes_nothing() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        ledger
+            .create_account(&account("Everyday", AccountKind::Current, "GBP"))
+            .unwrap();
+        let saver = account("Saver", AccountKind::Savings, "GBP");
+        let id = ledger.create_account(&saver).unwrap();
+
+        let result = edit(
+            &ledger,
+            id,
+            &account("EVERY\u{ff24}AY", AccountKind::Cash, "GBP"),
+        );
+
+        assert!(
+            matches!(
+                &result,
+                Err(Error::DuplicateAccountName { existing, .. }) if existing == "Everyday"
+            ),
+            "{result:?}"
+        );
+        assert_eq!(details(&ledger, id).account, saver);
+    }
+
+    #[test]
+    fn a_name_an_edit_gave_up_can_be_used_again() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let everyday = account("Everyday", AccountKind::Current, "GBP");
+        let id = ledger.create_account(&everyday).unwrap();
+        edit(
+            &ledger,
+            id,
+            &account("Old everyday", AccountKind::Current, "GBP"),
+        )
+        .unwrap();
+        ledger.create_account(&everyday).unwrap();
+        assert_eq!(listed(&ledger).len(), 2);
+    }
+
+    #[test]
+    fn an_edit_cannot_change_the_currency() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let gbp = account("Everyday", AccountKind::Current, "GBP");
+        let id = ledger.create_account(&gbp).unwrap();
+        let result = edit(
+            &ledger,
+            id,
+            &account("Everyday", AccountKind::Current, "EUR"),
+        );
+        assert!(
+            matches!(result, Err(Error::AccountCurrencyFixed { .. })),
+            "{result:?}"
+        );
+        assert_eq!(details(&ledger, id).account, gbp);
+    }
+
+    #[test]
+    fn an_edit_does_not_overwrite_a_change_the_user_never_saw() {
+        let app = TempLedger::new();
+        let shown = account("Everyday", AccountKind::Current, "GBP");
+        let id = app.ledger.create_account(&shown).unwrap();
+        let theirs = with_opening("Everyday", "GBP", 5_000, "2026-11-30");
+        let other = Ledger::open(&app.path).unwrap();
+        other.update_account(id, &shown, &theirs).unwrap();
+
+        let result =
+            app.ledger
+                .update_account(id, &shown, &account("Joint", AccountKind::Current, "GBP"));
+
+        assert!(matches!(result, Err(Error::AccountChanged)), "{result:?}");
+        assert_eq!(details(&app.ledger, id).account, theirs);
+    }
+
+    #[test]
+    fn details_count_only_the_accounts_own_transactions_and_imports() {
+        let file = TempLedger::new();
+        for ledger in [file.ledger.clone(), Ledger::open_in_memory().unwrap()] {
+            let everyday = ledger
+                .create_account(&account("Everyday", AccountKind::Current, "GBP"))
+                .unwrap();
+            let saver = ledger
+                .create_account(&account("Saver", AccountKind::Savings, "EUR"))
+                .unwrap();
+            import(&ledger, everyday, &[1, 2, 3]);
+            import(&ledger, everyday, &[3, 4]);
+            import(&ledger, saver, &[1]);
+
+            let (revision, everyday) = ledger.account_details(everyday).unwrap();
+            assert_eq!(revision, ledger.revision().unwrap());
+            assert_eq!(everyday.account.name(), "Everyday");
+            assert_eq!(
+                (
+                    everyday.contents.transactions(),
+                    everyday.contents.imports()
+                ),
+                (4, 2)
+            );
+        }
+    }
+
+    #[test]
+    fn deleting_an_account_leaves_nothing_that_refers_to_it() {
+        let file = TempLedger::new();
+        for ledger in [file.ledger.clone(), Ledger::open_in_memory().unwrap()] {
+            let everyday = ledger
+                .create_account(&with_opening("Everyday", "GBP", 100, "2026-11-30"))
+                .unwrap();
+            let saver = ledger
+                .create_account(&account("Saver", AccountKind::Savings, "GBP"))
+                .unwrap();
+            for account in [everyday, saver] {
+                import(&ledger, account, &[1, 2]);
+            }
+            let (_, page) = ledger
+                .list_transactions(&crate::TransactionFilter::account(everyday), None, 10)
+                .unwrap();
+            let category = ledger.list_categories().unwrap().1[0].id;
+            ledger
+                .set_transaction_category(page.transactions[0].id, Some(category))
+                .unwrap();
+            let kept = (details(&ledger, saver), rows_referring_to(&ledger, saver));
+            assert!(
+                rows_referring_to(&ledger, everyday)
+                    .iter()
+                    .all(|(_, rows)| *rows > 0)
+            );
+
+            let contents = details(&ledger, everyday).contents;
+            ledger.delete_account(everyday, &contents).unwrap();
+
+            let left = rows_referring_to(&ledger, everyday);
+            let tables: Vec<_> = left.iter().map(|(table, _)| table.as_str()).collect();
+            assert_eq!(tables, ["csv_mappings", "imports", "transactions"]);
+            assert!(left.iter().all(|(_, rows)| *rows == 0), "{left:?}");
+            assert!(matches!(
+                ledger.account_details(everyday),
+                Err(Error::UnknownAccount(id)) if id == everyday
+            ));
+            assert_eq!(
+                (details(&ledger, saver), rows_referring_to(&ledger, saver)),
+                kept
+            );
+        }
+    }
+
+    #[test]
+    fn ids_of_a_deleted_account_and_its_transactions_are_never_reused() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let newest = |ledger: &Ledger| {
+            let everything = crate::TransactionFilter::everything();
+            let (_, page) = ledger.list_transactions(&everything, None, 10).unwrap();
+            page.transactions.iter().map(|t| t.id).max().unwrap()
+        };
+        let everyday = account("Everyday", AccountKind::Current, "GBP");
+        let first = ledger.create_account(&everyday).unwrap();
+        let first_import = import(&ledger, first, &[1, 2]);
+        let first_transaction = newest(&ledger);
+        let contents = details(&ledger, first).contents;
+        ledger.delete_account(first, &contents).unwrap();
+
+        let second = ledger.create_account(&everyday).unwrap();
+        let second_import = import(&ledger, second, &[1]);
+
+        assert!(second > first);
+        assert!(second_import > first_import);
+        assert!(newest(&ledger) > first_transaction);
+    }
+
+    #[test]
+    fn a_delete_refuses_rows_the_user_never_saw_counted() {
+        let app = TempLedger::new();
+        let id = app
+            .ledger
+            .create_account(&account("Everyday", AccountKind::Current, "GBP"))
+            .unwrap();
+        import(&app.ledger, id, &[1]);
+        let confirmed = details(&app.ledger, id).contents;
+        import(&Ledger::open(&app.path).unwrap(), id, &[2]);
+
+        let result = app.ledger.delete_account(id, &confirmed);
+
+        assert!(
+            matches!(result, Err(Error::AccountContentsChanged)),
+            "{result:?}"
+        );
+        let now = details(&app.ledger, id).contents;
+        assert_eq!((now.transactions(), now.imports()), (2, 2));
+        app.ledger.delete_account(id, &now).unwrap();
+        assert!(listed(&app.ledger).is_empty());
+    }
+
+    #[test]
+    fn a_delete_refuses_different_rows_that_come_to_the_same_counts() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let id = ledger
+            .create_account(&account("Everyday", AccountKind::Current, "GBP"))
+            .unwrap();
+        import(&ledger, id, &[1]);
+        let confirmed = details(&ledger, id).contents;
+        ledger
+            .write(|tx| {
+                tx.execute("DELETE FROM transactions", [])?;
+                tx.execute("DELETE FROM imports", [])?;
+                Ok(())
+            })
+            .unwrap();
+        import(&ledger, id, &[2]);
+
+        let now = details(&ledger, id).contents;
+        assert_eq!(
+            (now.transactions(), now.imports()),
+            (confirmed.transactions(), confirmed.imports())
+        );
+        assert!(matches!(
+            ledger.delete_account(id, &confirmed),
+            Err(Error::AccountContentsChanged)
+        ));
+    }
+
+    #[test]
+    fn an_account_that_is_gone_can_be_neither_read_edited_nor_deleted() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let shown = account("Everyday", AccountKind::Current, "GBP");
+        let id = ledger.create_account(&shown).unwrap();
+        let contents = details(&ledger, id).contents;
+        ledger.delete_account(id, &contents).unwrap();
+
+        for result in [
+            ledger.account_details(id).map(|_| ()),
+            ledger.update_account(id, &shown, &shown),
+            ledger.delete_account(id, &contents),
+        ] {
+            assert!(
+                matches!(result, Err(Error::UnknownAccount(gone)) if gone == id),
+                "{result:?}"
+            );
+        }
     }
 }

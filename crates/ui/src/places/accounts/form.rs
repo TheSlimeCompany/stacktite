@@ -5,6 +5,8 @@ use crate::money;
 
 pub const FIRST_CURRENCY: &str = "GBP";
 
+const FIRST_YEAR_DAY_FIRST: u16 = 1000;
+
 #[derive(Debug, Clone, Copy)]
 pub struct Fields<'a> {
     pub name: &'a str,
@@ -12,6 +14,63 @@ pub struct Fields<'a> {
     pub currency: &'a str,
     pub amount: &'a str,
     pub date: &'a str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Draft {
+    pub name: String,
+    pub kind: AccountKind,
+    pub amount: String,
+    pub date: String,
+}
+
+impl Draft {
+    pub fn of(account: &Account) -> Self {
+        let opening = account.opening_balance();
+        Draft {
+            name: account.name().to_owned(),
+            kind: account.kind(),
+            amount: opening.map_or_else(String::new, |opening| {
+                money::format_for_editing(opening.amount)
+            }),
+            date: opening.map_or_else(String::new, |opening| write_date(opening.on)),
+        }
+    }
+
+    pub fn moved_onto(self, shown: &Account, latest: &Account) -> Self {
+        let shown = Draft::of(shown);
+        let latest = Draft::of(latest);
+        let opening_untouched = self.amount == shown.amount && self.date == shown.date;
+        let (amount, date) = if opening_untouched {
+            (latest.amount, latest.date)
+        } else {
+            (self.amount, self.date)
+        };
+        Draft {
+            name: if self.name == shown.name {
+                latest.name
+            } else {
+                self.name
+            },
+            kind: if self.kind == shown.kind {
+                latest.kind
+            } else {
+                self.kind
+            },
+            amount,
+            date,
+        }
+    }
+
+    pub fn validate(&self, currency: Currency) -> Result<Account, Errors> {
+        validate(Fields {
+            name: &self.name,
+            kind: self.kind,
+            currency: currency.code(),
+            amount: &self.amount,
+            date: &self.date,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -154,13 +213,21 @@ pub fn parse_date(text: &str) -> Result<Date, String> {
     else {
         return Err(malformed());
     };
-    if year < 1000 {
+    if year < FIRST_YEAR_DAY_FIRST {
         return Err(malformed());
     }
     let (Ok(day), Ok(month)) = (u8::try_from(day), u8::try_from(month)) else {
         return Err(impossible());
     };
     Date::new(year, month, day).map_err(|_| impossible())
+}
+
+fn write_date(date: Date) -> String {
+    if date.year() < FIRST_YEAR_DAY_FIRST {
+        date.to_iso_string()
+    } else {
+        format!("{:02}/{:02}/{}", date.day(), date.month(), date.year())
+    }
 }
 
 fn first_currency() -> Currency {
@@ -201,6 +268,8 @@ pub fn currency_of(text: &str) -> Option<Currency> {
 
 #[cfg(test)]
 mod tests {
+    use stacktite_core::OpeningBalance;
+
     use super::*;
 
     fn fields<'a>(name: &'a str, currency: &'a str, amount: &'a str, date: &'a str) -> Fields<'a> {
@@ -383,6 +452,96 @@ mod tests {
                 "{text:?}"
             );
         }
+    }
+
+    fn opened(name: &str, code: &str, minor: i64, on: Date) -> Account {
+        let currency = Currency::new(code).unwrap();
+        let opening = OpeningBalance {
+            amount: Money::from_minor(minor, currency),
+            on,
+        };
+        Account::new(name, AccountKind::Savings, currency, Some(opening)).unwrap()
+    }
+
+    #[test]
+    fn an_account_put_in_the_form_and_saved_untouched_is_the_same_account() {
+        let days = [(1, 1, 1), (999, 12, 31), (1000, 1, 1), (2026, 2, 3)];
+        for code in ["GBP", "JPY", "KWD"] {
+            for minor in [0, 5, -5, 1_050, -123_456_789, i64::MAX, i64::MIN] {
+                for (year, month, day) in days {
+                    let on = Date::new(year, month, day).unwrap();
+                    let account = opened("Rainy day", code, minor, on);
+                    let draft = Draft::of(&account);
+                    assert_eq!(draft.validate(account.currency()), Ok(account), "{draft:?}");
+                }
+            }
+        }
+        let plain = validate(fields("Wallet", "KWD", "", "")).unwrap();
+        assert_eq!(Draft::of(&plain).validate(plain.currency()), Ok(plain));
+    }
+
+    #[test]
+    fn the_form_shows_an_opening_balance_as_the_user_would_write_it() {
+        let on = Date::new(2026, 9, 5).unwrap();
+        let draft = Draft::of(&opened("Card", "GBP", -120_462, on));
+        assert_eq!(draft.amount, "\u{2212}1,204.62");
+        assert_eq!(draft.date, "05/09/2026");
+        assert_eq!(Draft::of(&opened("A", "JPY", 1_050, on)).amount, "1,050");
+        assert_eq!(
+            Draft::of(&opened("A", "KWD", -5, on)).amount,
+            "\u{2212}0.005"
+        );
+        assert_eq!(Draft::of(&opened("A", "GBP", 0, on)).amount, "0.00");
+    }
+
+    #[test]
+    fn clearing_the_amount_and_the_day_removes_the_opening_balance() {
+        let account = opened("Card", "GBP", 100, Date::new(2026, 9, 5).unwrap());
+        let mut draft = Draft::of(&account);
+        draft.amount.clear();
+        assert!(
+            draft
+                .validate(account.currency())
+                .unwrap_err()
+                .amount
+                .is_some()
+        );
+        draft.date.clear();
+        let cleared = draft.validate(account.currency()).unwrap();
+        assert_eq!(cleared.opening_balance(), None);
+    }
+
+    #[test]
+    fn a_change_from_elsewhere_fills_only_what_the_user_has_not_edited() {
+        let shown = opened("Card", "GBP", 100, Date::new(2026, 9, 5).unwrap());
+        let latest = opened("Meridian", "GBP", 250, Date::new(2026, 10, 1).unwrap());
+        let untouched = Draft::of(&shown);
+        assert_eq!(
+            untouched.clone().moved_onto(&shown, &latest),
+            Draft::of(&latest)
+        );
+
+        let renamed = Draft {
+            name: "Joint card".to_owned(),
+            kind: AccountKind::Cash,
+            ..untouched.clone()
+        };
+        assert_eq!(
+            renamed.clone().moved_onto(&shown, &latest),
+            Draft {
+                amount: "2.50".to_owned(),
+                date: "01/10/2026".to_owned(),
+                ..renamed
+            }
+        );
+
+        let redated = Draft {
+            date: "06/09/2026".to_owned(),
+            ..untouched
+        };
+        let moved = redated.moved_onto(&shown, &latest);
+        assert_eq!(moved.name, "Meridian");
+        assert_eq!((&*moved.amount, &*moved.date), ("1.00", "06/09/2026"));
     }
 
     #[test]

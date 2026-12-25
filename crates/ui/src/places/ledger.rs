@@ -3,18 +3,19 @@ use std::ops::Range;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, Pixels, SharedString, Subscription,
-    UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+    AnyElement, AnyView, Context, Entity, EventEmitter, FocusHandle, Pixels, SharedString,
+    Subscription, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
-use stacktite_core::{Date, Transaction};
+use stacktite_core::{Account, Date, Transaction};
 use stacktite_ledger::{
-    AccountFigures, AccountId, Ledger, MAX_PAGE_SIZE, Revision, StoredTransaction,
-    TransactionCursor, TransactionFilter,
+    AccountFigures, AccountId, Error as LedgerError, Ledger, MAX_PAGE_SIZE, Revision,
+    StoredTransaction, TransactionCursor, TransactionFilter,
 };
 
+use super::accounts::edit::{EditAccount, EditAccountEvent};
 use super::accounts::{self, AccountOpened, centred, error_line};
 use super::{GoBack, Place, title_area};
-use crate::button;
+use crate::button::{self, Button};
 use crate::empty_state::EmptyState;
 use crate::icon::Icon;
 use crate::money;
@@ -28,6 +29,12 @@ const FETCH_AHEAD: usize = 100;
 const DATE_COLUMN: Pixels = px(88.);
 
 const SORT_ICON: Pixels = px(10.);
+
+const ACCOUNTS_KEY: &str = if cfg!(target_os = "macos") {
+    "\u{2318}4"
+} else {
+    "Ctrl 4"
+};
 
 pub(crate) const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -141,6 +148,7 @@ impl Figures {
 #[derive(Debug)]
 struct Register {
     filter: TransactionFilter,
+    account: Option<Account>,
     figures: Option<Figures>,
     revision: Revision,
     rows: Vec<Row>,
@@ -171,9 +179,13 @@ impl Register {
             transactions.extend(page.transactions);
             next = page.next;
         }
-        let figures = match filter.account {
-            Some(account) => Some(Figures::new(&ledger.account_figures(account)?.1, this_year)),
-            None => None,
+        let (account, figures) = match filter.account {
+            Some(account) => {
+                let (_, figures) = ledger.account_figures(account)?;
+                let shown = Figures::new(&figures, this_year);
+                (Some(figures.account.account), Some(shown))
+            }
+            None => (None, None),
         };
         let (_, accounts) = ledger.list_accounts()?;
         let accounts: HashMap<_, _> = accounts
@@ -191,6 +203,7 @@ impl Register {
             .collect();
         Ok(Register {
             filter,
+            account,
             figures,
             revision,
             rows,
@@ -229,8 +242,12 @@ impl Register {
 enum Load {
     Loading,
     Loaded(Box<Register>),
+    AccountGone,
     Failed(SharedString),
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AccountDeleted(pub AccountId);
 
 pub struct LedgerView {
     watch: Entity<LedgerWatch>,
@@ -242,8 +259,13 @@ pub struct LedgerView {
     scroll: UniformListScrollHandle,
     import_focus: FocusHandle,
     back_focus: FocusHandle,
+    edit_focus: FocusHandle,
+    accounts_focus: FocusHandle,
+    dialog: Option<Entity<EditAccount>>,
     _watch: Subscription,
 }
+
+impl EventEmitter<AccountDeleted> for LedgerView {}
 
 impl LedgerView {
     pub fn new(watch: Entity<LedgerWatch>, cx: &mut Context<Self>) -> Self {
@@ -256,6 +278,10 @@ impl LedgerView {
 
     pub fn drill(&self) -> Option<&Drill> {
         self.drill.as_ref()
+    }
+
+    pub fn dialog(&self) -> Option<AnyView> {
+        self.dialog.clone().map(AnyView::from)
     }
 
     fn showing(drill: Option<Drill>, watch: Entity<LedgerWatch>, cx: &mut Context<Self>) -> Self {
@@ -276,6 +302,9 @@ impl LedgerView {
             scroll: UniformListScrollHandle::new(),
             import_focus: cx.focus_handle(),
             back_focus: cx.focus_handle(),
+            edit_focus: cx.focus_handle(),
+            accounts_focus: cx.focus_handle(),
+            dialog: None,
             _watch: subscription,
         };
         if view.freshness.start() {
@@ -307,14 +336,16 @@ impl LedgerView {
             this.update(cx, |view, cx| {
                 let (read_at, load) = match result {
                     Ok(register) => (Some(register.revision), Load::Loaded(Box::new(register))),
+                    Err(LedgerError::UnknownAccount(_)) => (before, Load::AccountGone),
                     Err(error) => (before, Load::Failed(error.to_string().into())),
                 };
                 let again = view.freshness.loaded(read_at);
-                let same_failure = matches!(
-                    (&view.load, &load),
-                    (Load::Failed(shown), Load::Failed(message)) if shown == message
-                );
-                if !same_failure {
+                let unchanged = match (&view.load, &load) {
+                    (Load::Failed(shown), Load::Failed(message)) => shown == message,
+                    (Load::AccountGone, Load::AccountGone) => true,
+                    _ => false,
+                };
+                if !unchanged {
                     view.load = load;
                     view.generation += 1;
                     cx.notify();
@@ -373,6 +404,34 @@ impl LedgerView {
         .detach();
     }
 
+    fn edit_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(drill), Load::Loaded(register)) = (&self.drill, &self.load) else {
+            return;
+        };
+        let Some(account) = register.account.clone().filter(|_| self.dialog.is_none()) else {
+            return;
+        };
+        let id = drill.account;
+        let watch = self.watch.clone();
+        let dialog = cx.new(|cx| EditAccount::new(id, account, watch, window, cx));
+        cx.subscribe_in(&dialog, window, move |view, _dialog, event, window, cx| {
+            view.dialog = None;
+            match event {
+                EditAccountEvent::Closed => window.focus(&view.edit_focus, cx),
+                EditAccountEvent::Deleted => cx.emit(AccountDeleted(id)),
+                EditAccountEvent::Gone => {
+                    view.load = Load::AccountGone;
+                    view.generation += 1;
+                    window.focus(&view.back_focus, cx);
+                }
+            }
+            cx.notify();
+        })
+        .detach();
+        self.dialog = Some(dialog);
+        cx.notify();
+    }
+
     fn rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Load::Loaded(register) = &self.load else {
             return Vec::new();
@@ -398,6 +457,21 @@ impl Render for LedgerView {
         let content = match &self.load {
             Load::Loading => div().into_any_element(),
             Load::Failed(message) => failed(message.clone()).into_any_element(),
+            Load::AccountGone => centred(
+                EmptyState::new(
+                    Icon::Accounts,
+                    "This account has been deleted",
+                    "It was deleted somewhere else, with its transactions and imports.",
+                )
+                .action(
+                    Button::primary("open-accounts", "Open Accounts", &self.accounts_focus)
+                        .key(ACCOUNTS_KEY)
+                        .on_press(|window, cx| {
+                            window.dispatch_action(Place::Accounts.open_action(), cx)
+                        }),
+                ),
+            )
+            .into_any_element(),
             Load::Loaded(register) if register.rows.is_empty() => centred(
                 EmptyState::new(
                     Icon::Import,
@@ -447,7 +521,10 @@ impl Render for LedgerView {
             .flex()
             .flex_col()
             .child(self.render_title())
-            .children(self.figures().map(render_figures))
+            .children(
+                self.figures()
+                    .map(|figures| render_header(figures, self.render_actions(cx))),
+            )
             .child(content)
     }
 }
@@ -458,6 +535,14 @@ impl LedgerView {
             Load::Loaded(register) => register.figures.as_ref(),
             _ => None,
         }
+    }
+
+    fn render_actions(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let edit = cx.listener(|view, _: &(), window, cx| view.edit_account(window, cx));
+        div().flex_none().flex().gap(theme::SPACING_2).child(
+            Button::quiet("edit-account", "Edit account", &self.edit_focus)
+                .on_press(move |window, cx| edit(&(), window, cx)),
+        )
     }
 
     fn render_title(&self) -> impl IntoElement {
@@ -500,17 +585,28 @@ impl LedgerView {
     }
 }
 
+fn render_header(figures: &Figures, actions: impl IntoElement) -> impl IntoElement {
+    div()
+        .flex_none()
+        .flex()
+        .items_end()
+        .gap(theme::SPACING_8)
+        .pt(theme::SPACING_1)
+        .pb(theme::SPACING_5)
+        .child(render_figures(figures))
+        .child(actions)
+}
+
 fn render_figures(figures: &Figures) -> impl IntoElement {
     let medium = theme::FONT_WEIGHT_MEDIUM;
     let regular = theme::FONT_WEIGHT_REGULAR;
     div()
-        .flex_none()
+        .flex_1()
+        .min_w_0()
         .flex()
         .flex_wrap()
         .gap_x(theme::SPACING_12)
         .gap_y(theme::SPACING_2)
-        .pt(theme::SPACING_1)
-        .pb(theme::SPACING_5)
         .children(
             [
                 ("Balance", &figures.balance, medium, theme::COLOR_INK),
@@ -990,8 +1086,33 @@ mod tests {
     }
 
     #[test]
+    fn a_filtered_ledger_holds_the_account_its_edit_form_starts_from() {
+        let ledger = ledger_with(3);
+        let tokyo = account(&ledger, "Tokyo saver", "JPY");
+        let register = read_account(&ledger, tokyo);
+        let (_, details) = ledger.account_details(tokyo).unwrap();
+        assert_eq!(register.account, Some(details.account));
+    }
+
+    #[test]
+    fn a_ledger_filtered_by_a_deleted_account_says_the_account_is_unknown() {
+        let ledger = ledger_with(3);
+        let tokyo = account(&ledger, "Tokyo saver", "JPY");
+        let (_, details) = ledger.account_details(tokyo).unwrap();
+        ledger.delete_account(tokyo, &details.contents).unwrap();
+        let read = Register::read(&ledger, TransactionFilter::account(tokyo), PAGE_SIZE, 2026);
+        assert!(matches!(read, Err(LedgerError::UnknownAccount(id)) if id == tokyo));
+    }
+
+    #[test]
+    fn the_accounts_key_is_the_accounts_places_digit() {
+        assert!(ACCOUNTS_KEY.ends_with(&Place::Accounts.digit().to_string()));
+    }
+
+    #[test]
     fn the_unfiltered_ledger_has_no_figures() {
         let register = read(&ledger_with(3), PAGE_SIZE, 2026).unwrap();
         assert_eq!(register.figures, None);
+        assert_eq!(register.account, None);
     }
 }

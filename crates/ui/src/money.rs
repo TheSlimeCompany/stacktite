@@ -23,6 +23,14 @@ fn prefix(currency: Currency) -> String {
 }
 
 pub fn format(money: Money) -> String {
+    decorated(money, &prefix(money.currency()))
+}
+
+pub fn format_for_editing(money: Money) -> String {
+    decorated(money, "")
+}
+
+fn decorated(money: Money, prefix: &str) -> String {
     let canonical = money.to_decimal_string();
     let (negative, digits) = match canonical.strip_prefix('-') {
         Some(rest) => (true, rest),
@@ -36,7 +44,7 @@ pub fn format(money: Money) -> String {
     if negative {
         text.push(MINUS);
     }
-    text.push_str(&prefix(money.currency()));
+    text.push_str(prefix);
     text.push_str(&group(whole));
     if let Some(fraction) = fraction {
         text.push('.');

@@ -6,8 +6,8 @@ mod migrations;
 mod transactions;
 
 pub use accounts::{
-    AccountBalance, AccountBalances, AccountFigures, AccountId, CurrencyTotal, Figure,
-    StoredAccount,
+    AccountBalance, AccountBalances, AccountContents, AccountDetails, AccountFigures, AccountId,
+    CurrencyTotal, Figure, StoredAccount,
 };
 pub use categories::{CategoryId, StoredCategory};
 pub use import::{
@@ -46,6 +46,15 @@ pub enum Error {
     DuplicateAccountName { name: String, existing: String },
     #[error("there is no account with id {0}")]
     UnknownAccount(AccountId),
+    #[error("the account is in {account}, and its currency can't be changed to {given}")]
+    AccountCurrencyFixed {
+        account: stacktite_core::Currency,
+        given: stacktite_core::Currency,
+    },
+    #[error("the account changed after its details were shown; check them again")]
+    AccountChanged,
+    #[error("the account's transactions or imports changed after they were counted; check again")]
+    AccountContentsChanged,
     #[error("a category named {existing:?} already exists, so {name:?} can't be used")]
     DuplicateCategoryName { name: String, existing: String },
     #[error("there is no category with id {0}")]
@@ -374,6 +383,12 @@ mod tests {
                 existing: "Everyday".to_owned(),
             },
             Error::UnknownAccount(AccountId(42)),
+            Error::AccountCurrencyFixed {
+                account: currency,
+                given: currency,
+            },
+            Error::AccountChanged,
+            Error::AccountContentsChanged,
             Error::DuplicateCategoryName {
                 name: "groceries".to_owned(),
                 existing: "Groceries".to_owned(),

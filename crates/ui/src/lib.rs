@@ -1,6 +1,7 @@
 // https://app.paper.design/file/01M9KXSZTZJCSFPMXKHQN434RN/p-1-0
 
 pub mod button;
+pub mod dialog;
 pub mod empty_state;
 mod focus;
 pub mod icon;
@@ -16,15 +17,15 @@ pub mod watch;
 mod window_frame;
 
 use gpui::{
-    AnyElement, App, Bounds, Context, Entity, FocusHandle, KeyBinding, SharedString, Subscription,
-    Window, actions, div, prelude::*, px, size,
+    AnyElement, AnyView, App, Bounds, Context, Entity, FocusHandle, KeyBinding, SharedString,
+    Subscription, Window, actions, div, prelude::*, px, size,
 };
 use stacktite_ledger::Ledger;
 
 use button::Button;
 use import_sheet::{ImportSheet, ImportSheetEvent};
 use places::accounts::{AccountOpened, AccountsView};
-use places::ledger::{Drill, LedgerView};
+use places::ledger::{AccountDeleted, Drill, LedgerView};
 use places::not_built::NotBuiltView;
 use places::{GoBack, OpenAccounts, OpenHome, OpenLedger, OpenTrends, Place};
 use sidebar::Sidebar;
@@ -64,6 +65,7 @@ pub fn bind_all_keys(cx: &mut App) {
     places::bind_keys(cx);
     places::accounts::bind_keys(cx);
     sidebar::bind_keys(cx);
+    dialog::bind_keys(cx);
     import_sheet::bind_keys(cx);
 }
 
@@ -110,8 +112,8 @@ impl Shell {
         let account_opened = cx.subscribe_in(
             &accounts,
             window,
-            |shell: &mut Shell, _, opened: &AccountOpened, _, cx| {
-                shell.drill(Drill::from_account(opened, Place::Accounts), cx)
+            |shell: &mut Shell, _, opened: &AccountOpened, window, cx| {
+                shell.drill(Drill::from_account(opened, Place::Accounts), window, cx)
             },
         );
         Shell {
@@ -133,8 +135,16 @@ impl Shell {
         }
     }
 
+    fn dialog(&self, cx: &App) -> Option<AnyView> {
+        self.drilled.as_ref()?.read(cx).dialog()
+    }
+
+    fn is_covered(&self, cx: &App) -> bool {
+        self.import.is_some() || self.dialog(cx).is_some()
+    }
+
     fn import_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.import.is_some() || self.choosing_file {
+        if self.is_covered(cx) || self.choosing_file {
             return;
         }
         self.choosing_file = true;
@@ -164,6 +174,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.dialog(cx).is_some() {
+            self.focus_before_import = window.focused(cx);
+        }
         let watch = self.watch.clone();
         let sheet = cx.new(|cx| ImportSheet::new(path, watch, window, cx));
         cx.subscribe_in(&sheet, window, |shell, _sheet, event, window, cx| {
@@ -182,7 +195,7 @@ impl Shell {
     }
 
     fn open(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
-        if self.import.is_some() {
+        if self.is_covered(cx) {
             return;
         }
         if self
@@ -202,18 +215,30 @@ impl Shell {
         }
     }
 
-    fn drill(&mut self, drill: Drill, cx: &mut Context<Self>) {
-        if self.import.is_some() {
+    fn drill(&mut self, drill: Drill, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_covered(cx) {
             return;
         }
         let watch = self.watch.clone();
-        self.drilled = Some(cx.new(|cx| LedgerView::drilled(watch, drill, cx)));
+        let view = cx.new(|cx| LedgerView::drilled(watch, drill, cx));
+        cx.subscribe_in(
+            &view,
+            window,
+            |shell, _view, deleted: &AccountDeleted, window, cx| {
+                shell.open(Place::Accounts, window, cx);
+                shell
+                    .accounts
+                    .update(cx, |view, cx| view.focus_beside(deleted.0, window, cx));
+            },
+        )
+        .detach();
+        self.drilled = Some(view);
         self.current = Place::Ledger;
         cx.notify();
     }
 
     fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.import.is_some() {
+        if self.is_covered(cx) {
             return;
         }
         let Some(drill) = self
@@ -233,7 +258,8 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let sheet_top = self.import.as_ref().map(|_| import_sheet::ABOVE_SHEET);
+        let dialog = self.dialog(cx);
+        let sheet_top = self.is_covered(cx).then_some(import_sheet::ABOVE_SHEET);
         let title_strip = || TitleStrip::new().above_sheet(sheet_top);
         let ledger = self.drilled.as_ref().unwrap_or(&self.ledger);
         let content = div()
@@ -281,6 +307,7 @@ impl Render for Shell {
                 self.current,
                 content(self.current, ledger, &self.accounts, &self.not_built),
             ))
+            .children(dialog)
             .children(self.import.clone())
             .when(sheet_top.is_some(), |content| content.child(title_strip()))
             .child(window_frame::controls(
