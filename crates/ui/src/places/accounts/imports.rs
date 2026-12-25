@@ -315,11 +315,13 @@ impl ImportsDialog {
         cx.notify();
     }
 
-    fn ask_to_undo(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(row) = self.rows().get(index).filter(|row| !row.undo.is_nothing()) else {
+    fn ask_to_undo(&mut self, import: ImportId, window: &mut Window, cx: &mut Context<Self>) {
+        let mut rows = self.rows().iter().enumerate();
+        let Some((index, row)) = rows.find(|(_, row)| row.id == import && !row.undo.is_nothing())
+        else {
             return;
         };
-        let (import, file_name, effect) = (row.id, row.file_name.clone(), row.undo);
+        let (file_name, effect) = (row.file_name.clone(), row.undo);
         self.current = index;
         self.notice = None;
         let question = question(&file_name, &effect);
@@ -438,13 +440,14 @@ impl ImportsDialog {
                         .child("Nothing to undo")
                         .into_any_element()
                 } else {
+                    let import = row.id;
                     div()
-                        .id(("undo-import", index))
+                        .id(SharedString::from(format!("undo-import-{import}")))
                         .cursor_pointer()
                         .text_color(theme::COLOR_ACCENT_TEXT)
                         .hover(|style| style.text_color(theme::COLOR_INK))
                         .on_click(cx.listener(move |dialog, _, window, cx| {
-                            dialog.ask_to_undo(index, window, cx)
+                            dialog.ask_to_undo(import, window, cx)
                         }))
                         .child("Undo\u{2026}")
                         .into_any_element()
@@ -478,7 +481,9 @@ impl ImportsDialog {
                         cx.listener(|dialog, _: &FocusImportBelow, _, cx| dialog.step(true, cx)),
                     )
                     .on_action(cx.listener(|dialog, _: &AskToUndo, window, cx| {
-                        dialog.ask_to_undo(dialog.current, window, cx)
+                        if let Some(row) = dialog.rows().get(dialog.current) {
+                            dialog.ask_to_undo(row.id, window, cx)
+                        }
                     }))
             })
             .child(rows)
@@ -1185,6 +1190,33 @@ mod tests {
                 open.press("down", cx);
                 open.press("enter", cx);
                 assert!(open.asks(cx));
+            });
+        }
+
+        #[test]
+        fn undo_asks_about_the_import_that_was_clicked_when_the_rows_have_moved() {
+            open(&["oct.csv", "nov.csv"], async |open, cx| {
+                let clicked = listed(&open.ledger, open.account).rows[0].id;
+                let ask = |cx: &mut AsyncApp| {
+                    open.window
+                        .update(cx, |_, window, cx| {
+                            open.dialog.update(cx, |dialog, cx| {
+                                dialog.ask_to_undo(clicked, window, cx);
+                                let asked = dialog.confirming.as_ref();
+                                asked.map(|confirming| confirming.file_name.to_string())
+                            })
+                        })
+                        .unwrap()
+                };
+                import(&open.ledger, open.account, "dec.csv", 4..6, false);
+                open.until(cx, |dialog| dialog.rows().len() == 3).await;
+                assert_eq!(ask(cx).as_deref(), Some("nov.csv"));
+
+                open.press("escape", cx);
+                let row = listed(&open.ledger, open.account).rows[1].clone();
+                open.ledger.undo_import(clicked, &row.undo).unwrap();
+                open.until(cx, |dialog| dialog.rows().len() == 2).await;
+                assert_eq!(ask(cx), None);
             });
         }
 
