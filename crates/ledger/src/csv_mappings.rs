@@ -5,23 +5,18 @@ use stacktite_core::{
     AmountColumns, CsvDelimiter, CsvMapping, DateOrder, DecimalSeparator, MoneyOut, PendingMarker,
 };
 
-use crate::{AccountId, Ledger, Result};
+use crate::{AccountId, Result};
 
-impl Ledger {
-    pub fn csv_mappings(&self) -> Result<HashMap<AccountId, CsvMapping>> {
-        self.read(|conn| {
-            let mut statement = conn.prepare(
-                "SELECT account_id, delimiter, header_rows, date_column, date_order,
-                        amount_column, money_in_column, money_out_column, money_out,
-                        decimal_separator, payee_column, memo_column, pending_column,
-                        pending_value, transaction_id_column
-                 FROM csv_mappings",
-            )?;
-            let rows =
-                statement.query_map([], |row| Ok((AccountId(row.get(0)?), mapping(row)?)))?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
-        })
-    }
+pub(crate) fn all(conn: &Connection) -> Result<HashMap<AccountId, CsvMapping>> {
+    let mut statement = conn.prepare(
+        "SELECT account_id, delimiter, header_rows, date_column, date_order,
+                amount_column, money_in_column, money_out_column, money_out,
+                decimal_separator, payee_column, memo_column, pending_column,
+                pending_value, transaction_id_column
+         FROM csv_mappings",
+    )?;
+    let rows = statement.query_map([], |row| Ok((AccountId(row.get(0)?), mapping(row)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 pub(crate) fn save(conn: &Connection, account: AccountId, mapping: &CsvMapping) -> Result<()> {
@@ -204,7 +199,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::{Error, ImportSource, ImportTarget};
+    use crate::{Error, ImportSource, ImportTarget, Ledger};
 
     fn gbp() -> Currency {
         Currency::new("GBP").unwrap()
@@ -265,6 +260,10 @@ mod tests {
         }
     }
 
+    fn saved(ledger: &Ledger) -> HashMap<AccountId, CsvMapping> {
+        ledger.import_start().unwrap().1.csv_mappings
+    }
+
     fn import_csv(ledger: &Ledger, account: AccountId, payee: &str, mapping: &CsvMapping) {
         let source = ImportSource::csv("nov.csv", mapping.clone());
         let preview = ledger
@@ -277,7 +276,7 @@ mod tests {
     fn an_account_has_no_mapping_until_a_csv_import_saves_one() {
         let ledger = Ledger::open_in_memory().unwrap();
         let everyday = account(&ledger, "Everyday");
-        assert!(ledger.csv_mappings().unwrap().is_empty());
+        assert!(saved(&ledger).is_empty());
 
         let preview = ledger
             .preview_import(
@@ -287,13 +286,10 @@ mod tests {
             )
             .unwrap();
         ledger.commit_import(&preview).unwrap();
-        assert!(ledger.csv_mappings().unwrap().is_empty());
+        assert!(saved(&ledger).is_empty());
 
         import_csv(&ledger, everyday, "pret", &full());
-        assert_eq!(
-            ledger.csv_mappings().unwrap(),
-            HashMap::from([(everyday, full())])
-        );
+        assert_eq!(saved(&ledger), HashMap::from([(everyday, full())]));
     }
 
     #[test]
@@ -304,7 +300,7 @@ mod tests {
         import_csv(&ledger, first, "costa", &full());
         import_csv(&ledger, second, "costa", &plain());
         assert_eq!(
-            ledger.csv_mappings().unwrap(),
+            saved(&ledger),
             HashMap::from([(first, full()), (second, plain())])
         );
     }
@@ -318,7 +314,7 @@ mod tests {
         import_csv(&ledger, second, "costa", &full());
         import_csv(&ledger, first, "pret", &plain());
         assert_eq!(
-            ledger.csv_mappings().unwrap(),
+            saved(&ledger),
             HashMap::from([(first, plain()), (second, full())])
         );
     }
@@ -336,10 +332,7 @@ mod tests {
             .unwrap();
         preview.set_new_account(account).unwrap();
         let outcome = ledger.commit_import(&preview).unwrap();
-        assert_eq!(
-            ledger.csv_mappings().unwrap(),
-            HashMap::from([(outcome.account, plain())])
-        );
+        assert_eq!(saved(&ledger), HashMap::from([(outcome.account, plain())]));
     }
 
     #[test]
@@ -357,7 +350,7 @@ mod tests {
         preview.set_new_account(taken).unwrap();
         let refused = ledger.commit_import(&preview);
         assert!(matches!(refused, Err(Error::DuplicateAccountName { .. })));
-        assert!(ledger.csv_mappings().unwrap().is_empty());
+        assert!(saved(&ledger).is_empty());
     }
 
     #[test]
@@ -382,7 +375,7 @@ mod tests {
             Ok(())
         });
         assert!(matches!(half_pending, Err(Error::Sqlite(_))));
-        assert!(ledger.csv_mappings().unwrap().is_empty());
+        assert!(saved(&ledger).is_empty());
     }
 
     #[test]

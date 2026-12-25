@@ -445,15 +445,7 @@ impl ImportSheet {
             let (before, result) = cx
                 .background_spawn(async move {
                     let before = ledger.revision().ok();
-                    let read = ledger.list_accounts().and_then(|(revision, accounts)| {
-                        Ok((
-                            revision,
-                            accounts,
-                            ledger.last_imported_account()?,
-                            ledger.csv_mappings()?,
-                        ))
-                    });
-                    (before, read)
+                    (before, ledger.import_start())
                 })
                 .await;
             this.update_in(cx, |sheet, window, cx| {
@@ -463,9 +455,9 @@ impl ImportSheet {
                 };
                 let again = sheet.freshness.loaded(read_at);
                 match result {
-                    Ok((_, accounts, last, saved)) => {
-                        sheet.saved = saved;
-                        sheet.accounts_read(accounts, last, window, cx);
+                    Ok((_, start)) => {
+                        sheet.saved = start.csv_mappings;
+                        sheet.accounts_read(start.accounts, start.last_imported, window, cx);
                     }
                     Err(error) => {
                         sheet.accounts_failure = Some(
@@ -2429,11 +2421,20 @@ fn list_row(row: &Row, last_problem: bool, link: Option<Stateful<Div>>) -> Div {
             date,
             payee,
             amount: money,
+            repeats,
         } => line()
             .border_color(theme::COLOR_HAIRLINE_SOFT)
             .text_size(theme::TEXT_LABEL)
             .child(lead(date.clone()))
             .child(truncated(payee.clone()).text_color(theme::COLOR_MUTED))
+            .children(repeats.clone().map(|text| {
+                div()
+                    .min_w(theme::CONTAINER_COLUMN_CATEGORY)
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_color(theme::COLOR_FAINT)
+                    .child(text)
+            }))
             .child(amount(money.clone(), theme::COLOR_MUTED)),
         Row::NewHead { text, .. } => group_head(text.clone()),
     }

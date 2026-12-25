@@ -90,6 +90,10 @@ struct Unclaimed {
 }
 
 impl Unclaimed {
+    fn take_without_bank_id(&mut self) -> Option<TransactionId> {
+        self.without_bank_id.pop_front().map(|stored| stored.id)
+    }
+
     fn take_lowest(&mut self) -> Option<Stored> {
         let from = match (self.without_bank_id.front(), self.with_bank_id.front()) {
             (Some(without), Some(with)) if with.occurrence < without.occurrence => {
@@ -133,22 +137,18 @@ pub(super) fn match_lines<'a>(lines: &[Line<'a>], candidates: &Candidates<'a>) -
         );
     }
 
-    let mut saved: HashMap<&str, TransactionId> = HashMap::new();
+    let repeats = repeated_lines(lines);
     let mut bank_ids_to_save = Vec::new();
-    for (line, found) in lines.iter().zip(&mut found) {
-        if found.is_none()
+    for (index, line) in lines.iter().enumerate() {
+        if found[index].is_none()
+            && repeats[index].is_none()
             && let Some(bank_id) = line.bank_id
-        {
-            if let Some(&id) = saved.get(bank_id) {
-                *found = Some(LineMatch::AlreadyImported(id));
-            } else if let Some(stored) = unclaimed
+            && let Some(id) = unclaimed
                 .get_mut(&line.content)
-                .and_then(|unclaimed| unclaimed.without_bank_id.pop_front())
-            {
-                saved.insert(bank_id, stored.id);
-                bank_ids_to_save.push((stored.id, bank_id));
-                *found = Some(LineMatch::AlreadyImported(stored.id));
-            }
+                .and_then(Unclaimed::take_without_bank_id)
+        {
+            bank_ids_to_save.push((id, bank_id));
+            found[index] = Some(LineMatch::AlreadyImported(id));
         }
     }
 
@@ -163,24 +163,57 @@ pub(super) fn match_lines<'a>(lines: &[Line<'a>], candidates: &Candidates<'a>) -
         }
     }
 
-    for (line, found) in lines.iter().zip(&mut found) {
-        if found.is_none()
+    for (line, repeat) in lines.iter().zip(&repeats) {
+        if let Some(first) = *repeat
+            && found[first].is_none()
+            && let Some(bank_id) = line.bank_id
+            && let Some(id) = unclaimed
+                .get_mut(&line.content)
+                .and_then(Unclaimed::take_without_bank_id)
+        {
+            bank_ids_to_save.push((id, bank_id));
+            found[first] = Some(LineMatch::AlreadyImported(id));
+        }
+    }
+
+    for (index, line) in lines.iter().enumerate() {
+        if found[index].is_none()
+            && repeats[index].is_none()
             && line.bank_id.is_some()
             && let Some(stored) = unclaimed
                 .get_mut(&line.content)
                 .and_then(|unclaimed| unclaimed.with_bank_id.pop_front())
         {
-            *found = Some(LineMatch::PossibleDuplicate(stored.id));
+            found[index] = Some(LineMatch::PossibleDuplicate(stored.id));
         }
     }
 
     Matches {
-        lines: found
-            .into_iter()
-            .map(|found| found.unwrap_or(LineMatch::New))
+        lines: repeats
+            .iter()
+            .enumerate()
+            .map(|(index, repeat)| {
+                let found = found[repeat.unwrap_or(index)].unwrap_or(LineMatch::New);
+                match (repeat, found) {
+                    (None, _) | (_, LineMatch::AlreadyImported(_)) => found,
+                    (Some(first), _) => LineMatch::RepeatsLine(*first),
+                }
+            })
             .collect(),
         bank_ids_to_save,
     }
+}
+
+fn repeated_lines(lines: &[Line<'_>]) -> Vec<Option<usize>> {
+    let mut first_with: HashMap<&str, usize> = HashMap::new();
+    lines
+        .iter()
+        .enumerate()
+        .map(|(index, line)| {
+            let first = *first_with.entry(line.bank_id?).or_insert(index);
+            (first != index).then_some(first)
+        })
+        .collect()
 }
 
 pub(super) fn renumber<'a>(

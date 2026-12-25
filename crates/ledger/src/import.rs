@@ -1,7 +1,9 @@
+use std::collections::HashMap;
+
 use rusqlite::{Connection, OptionalExtension, params};
 use stacktite_core::{Account, CsvMapping, Currency, Statement, StatementLine, Transaction};
 
-use crate::accounts::NewAccount;
+use crate::accounts::{NewAccount, StoredAccount, all_accounts};
 use crate::csv_mappings;
 use crate::transactions::{account_currency, insert_transactions};
 use crate::{AccountId, Error, Ledger, Result, Revision, TransactionId};
@@ -16,6 +18,13 @@ impl std::fmt::Display for ImportId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportStart {
+    pub accounts: Vec<StoredAccount>,
+    pub last_imported: Option<AccountId>,
+    pub csv_mappings: HashMap<AccountId, CsvMapping>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,6 +74,7 @@ pub enum LineMatch {
     New,
     AlreadyImported(TransactionId),
     PossibleDuplicate(TransactionId),
+    RepeatsLine(usize),
 }
 
 impl LineMatch {
@@ -151,6 +161,10 @@ impl ImportPreview {
         self.count(|m| matches!(m, LineMatch::PossibleDuplicate(_)))
     }
 
+    pub fn repeated_count(&self) -> usize {
+        self.count(|m| matches!(m, LineMatch::RepeatsLine(_)))
+    }
+
     fn count(&self, kind: impl Fn(LineMatch) -> bool) -> usize {
         self.matches.iter().filter(|m| kind(**m)).count()
     }
@@ -175,6 +189,7 @@ pub enum LineOutcome {
     Added(TransactionId),
     AlreadyImported(TransactionId),
     LeftOut(TransactionId),
+    RepeatsLine(usize),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -212,6 +227,16 @@ const SAVE_BANK_TRANSACTION_ID: &str = "UPDATE transactions SET bank_transaction
      WHERE id = ?1 AND bank_transaction_id IS NULL";
 
 impl Ledger {
+    pub fn import_start(&self) -> Result<(Revision, ImportStart)> {
+        self.read_with_revision(|conn| {
+            Ok(ImportStart {
+                accounts: all_accounts(conn)?,
+                last_imported: last_imported_account(conn)?,
+                csv_mappings: csv_mappings::all(conn)?,
+            })
+        })
+    }
+
     pub fn preview_import(
         &self,
         target: ImportTarget,
@@ -241,7 +266,8 @@ impl Ledger {
                     currency,
                     details: None,
                 };
-                let matches = vec![LineMatch::New; statement.lines().len()];
+                let lines = Line::all(&statement);
+                let matches = matching::match_lines(&lines, &Candidates::default()).lines;
                 (self.revision()?, destination, matches)
             }
         };
@@ -287,19 +313,17 @@ impl Ledger {
             )
         })
     }
+}
 
-    pub fn last_imported_account(&self) -> Result<Option<AccountId>> {
-        self.read(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT account_id FROM imports ORDER BY id DESC LIMIT 1",
-                    [],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .map(AccountId))
-        })
-    }
+fn last_imported_account(conn: &Connection) -> Result<Option<AccountId>> {
+    Ok(conn
+        .query_row(
+            "SELECT account_id FROM imports ORDER BY id DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?
+        .map(AccountId))
 }
 
 enum CommitInto<'a> {
@@ -357,7 +381,7 @@ fn commit_lines(
         .map(|(found, &left_out)| match found {
             LineMatch::New => true,
             LineMatch::PossibleDuplicate(_) => !left_out,
-            LineMatch::AlreadyImported(_) => false,
+            LineMatch::AlreadyImported(_) | LineMatch::RepeatsLine(_) => false,
         })
         .collect();
     let mut renumbered = matching::renumber(&lines, &kept, &candidates)?;
@@ -391,6 +415,7 @@ fn commit_lines(
             (_, Some(id)) => LineOutcome::Added(id),
             (LineMatch::AlreadyImported(id), None) => LineOutcome::AlreadyImported(*id),
             (LineMatch::PossibleDuplicate(id), None) => LineOutcome::LeftOut(*id),
+            (LineMatch::RepeatsLine(first), None) => LineOutcome::RepeatsLine(*first),
             (LineMatch::New, None) => unreachable!("every new line is kept and stored"),
         })
         .collect();
@@ -494,11 +519,11 @@ mod histories;
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::time::{Duration, Instant};
 
     use stacktite_core::{
-        Account, AccountKind, Currency, Date, Fingerprint, Money, StatementAccount, StatementLine,
+        Account, AccountKind, AmountColumns, CsvDelimiter, Currency, Date, DateOrder,
+        DecimalSeparator, Fingerprint, Money, MoneyOut, StatementAccount, StatementLine,
     };
 
     use super::*;
@@ -597,6 +622,10 @@ mod tests {
             .unwrap()
     }
 
+    fn last_imported(ledger: &Ledger) -> Option<AccountId> {
+        ledger.import_start().unwrap().1.last_imported
+    }
+
     fn kinds(matches: &[LineMatch]) -> Vec<&'static str> {
         matches
             .iter()
@@ -604,6 +633,7 @@ mod tests {
                 LineMatch::New => "new",
                 LineMatch::AlreadyImported(_) => "already",
                 LineMatch::PossibleDuplicate(_) => "possible",
+                LineMatch::RepeatsLine(_) => "repeats",
             })
             .collect()
     }
@@ -616,6 +646,7 @@ mod tests {
                 LineOutcome::Added(_) => "added",
                 LineOutcome::AlreadyImported(_) => "already",
                 LineOutcome::LeftOut(_) => "left out",
+                LineOutcome::RepeatsLine(_) => "repeats",
             })
             .collect()
     }
@@ -1377,6 +1408,266 @@ mod tests {
     }
 
     #[test]
+    fn two_lines_with_one_new_id_store_one_transaction() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let stored_first = create_account(&ledger, "Everyday", "GBP");
+        for repeat in [
+            line(1, -450, "Costa", Some("A")),
+            line(2, -500, "Costa Coffee", Some("A")),
+        ] {
+            for target in [
+                ImportTarget::Account(stored_first),
+                ImportTarget::NewAccount(currency("GBP")),
+            ] {
+                ledger
+                    .write(|tx| Ok(tx.execute("DELETE FROM transactions", [])?))
+                    .unwrap();
+                let lines = vec![
+                    line(1, -450, "Costa", Some("A")),
+                    line(1, -100, "Bus", None),
+                    repeat.clone(),
+                ];
+                let mut preview = ledger
+                    .preview_import(target, statement(lines.clone()), "dec.ofx")
+                    .unwrap();
+                assert_eq!(
+                    preview.matches(),
+                    [LineMatch::New, LineMatch::New, LineMatch::RepeatsLine(0)]
+                );
+                assert_eq!((preview.new_count(), preview.repeated_count()), (2, 1));
+                assert_eq!(preview.already_imported_count(), 0);
+                if target == ImportTarget::NewAccount(currency("GBP")) {
+                    let name = format!("New for {}", repeat.payee);
+                    preview.set_new_account(account(&name, "GBP")).unwrap();
+                }
+
+                let outcome = ledger.commit_import(&preview).unwrap();
+
+                assert_eq!(outcomes(&outcome), ["added", "added", "repeats"]);
+                assert_eq!(outcome.lines[2], LineOutcome::RepeatsLine(0));
+                assert_eq!((outcome.added(), outcome.skipped()), (2, 1));
+                let recorded: (i64, i64) = ledger
+                    .read(|conn| {
+                        Ok(conn.query_row(
+                            "SELECT added, skipped FROM imports WHERE id = ?1",
+                            [outcome.import.0],
+                            |row| Ok((row.get(0)?, row.get(1)?)),
+                        )?)
+                    })
+                    .unwrap();
+                assert_eq!(recorded, (2, 1));
+                let kept = [
+                    ("2026-12-01|-1.00|bus|0".to_owned(), None),
+                    ("2026-12-01|-4.50|costa|0".to_owned(), some("A")),
+                ];
+                assert_eq!(prints(&ledger, outcome.account), kept);
+
+                let again = import(&ledger, outcome.account, lines);
+                assert_eq!(outcomes(&again), ["already"; 3]);
+                assert_eq!(again.lines[0], again.lines[2]);
+                assert_eq!(prints(&ledger, outcome.account), kept);
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_repeating_a_possible_duplicate_is_stored_neither_when_it_is_kept_nor_left_out() {
+        for left_out in [false, true] {
+            let ledger = Ledger::open_in_memory().unwrap();
+            let account = create_account(&ledger, "Everyday", "GBP");
+            let first = import(&ledger, account, vec![line(1, -450, "Costa", Some("A"))]);
+            let LineOutcome::Added(a) = first.lines[0] else {
+                panic!()
+            };
+            let mut preview = ledger
+                .preview_import(
+                    ImportTarget::Account(account),
+                    statement(vec![
+                        line(1, -450, "Costa", Some("B")),
+                        line(1, -450, "Costa", Some("B")),
+                    ]),
+                    "dec.ofx",
+                )
+                .unwrap();
+            assert_eq!(
+                preview.matches(),
+                [LineMatch::PossibleDuplicate(a), LineMatch::RepeatsLine(0)]
+            );
+            assert!(matches!(
+                preview.set_left_out(1, true),
+                Err(Error::NotAPossibleDuplicate { line: 1 })
+            ));
+            preview.set_left_out(0, left_out).unwrap();
+
+            let outcome = ledger.commit_import(&preview).unwrap();
+
+            let ids: Vec<_> = prints(&ledger, account)
+                .into_iter()
+                .map(|(_, id)| id)
+                .collect();
+            if left_out {
+                assert_eq!(
+                    outcome.lines,
+                    [LineOutcome::LeftOut(a), LineOutcome::RepeatsLine(0)]
+                );
+                assert_eq!((outcome.added(), outcome.skipped()), (0, 2));
+                assert_eq!(ids, [some("A")]);
+            } else {
+                assert_eq!(outcomes(&outcome), ["added", "repeats"]);
+                assert_eq!((outcome.added(), outcome.skipped()), (1, 1));
+                assert_eq!(ids, [some("A"), some("B")]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_repeat_finds_the_stored_transaction_its_first_line_does_not_look_like() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let account = create_account(&ledger, "Everyday", "GBP");
+        import(&ledger, account, vec![line(2, -500, "Costa", None)]);
+
+        let outcome = import(
+            &ledger,
+            account,
+            vec![
+                line(1, -450, "Costa Coffee", Some("A")),
+                line(2, -500, "Costa", Some("A")),
+            ],
+        );
+
+        assert_eq!(outcomes(&outcome), ["already", "already"]);
+        assert_eq!(outcome.lines[0], outcome.lines[1]);
+        assert_eq!(
+            prints(&ledger, account),
+            [("2026-12-02|-5.00|costa|0".to_owned(), some("A"))]
+        );
+    }
+
+    #[test]
+    fn a_repeat_takes_no_stored_transaction_from_another_line() {
+        let costa = |id| line(1, -450, "Costa", id);
+        let pret = |id| line(2, -300, "Pret", id);
+        for (held, lines, expected) in [
+            (
+                vec![costa(Some("Y")), costa(Some("Z"))],
+                vec![costa(Some("A")), costa(Some("A")), costa(Some("B"))],
+                ["possible 0", "repeats", "possible 1"],
+            ),
+            (
+                vec![costa(None)],
+                vec![pret(Some("A")), costa(Some("A")), costa(None)],
+                ["new", "repeats", "already 0"],
+            ),
+            (
+                vec![costa(None)],
+                vec![pret(Some("A")), costa(Some("A")), costa(Some("B"))],
+                ["new", "repeats", "already 0"],
+            ),
+            (
+                vec![costa(None), costa(None)],
+                vec![costa(Some("A")), costa(Some("A")), costa(None)],
+                ["already 0", "already 0", "already 1"],
+            ),
+        ] {
+            let ledger = Ledger::open_in_memory().unwrap();
+            let account = create_account(&ledger, "Everyday", "GBP");
+            let held = import(&ledger, account, held).lines;
+            let place = |id: TransactionId| {
+                held.iter()
+                    .position(|line| *line == LineOutcome::Added(id))
+                    .unwrap()
+            };
+
+            let preview = ledger
+                .preview_import(
+                    ImportTarget::Account(account),
+                    statement(lines.clone()),
+                    "dec.ofx",
+                )
+                .unwrap();
+
+            let found: Vec<String> = preview
+                .matches()
+                .iter()
+                .map(|found| match *found {
+                    LineMatch::New => "new".to_owned(),
+                    LineMatch::AlreadyImported(id) => format!("already {}", place(id)),
+                    LineMatch::PossibleDuplicate(id) => format!("possible {}", place(id)),
+                    LineMatch::RepeatsLine(_) => "repeats".to_owned(),
+                })
+                .collect();
+            assert_eq!(found, expected, "{lines:?}");
+        }
+    }
+
+    #[test]
+    fn a_repeat_leaves_its_occurrence_free_for_another_line() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let account = create_account(&ledger, "Everyday", "GBP");
+        import(&ledger, account, vec![line(1, -450, "Costa", Some("Z"))]);
+
+        let outcome = import(
+            &ledger,
+            account,
+            vec![
+                line(1, -450, "Costa", Some("A")),
+                line(1, -450, "Costa", Some("A")),
+                line(1, -450, "Costa", Some("B")),
+            ],
+        );
+
+        assert_eq!(outcomes(&outcome), ["added", "repeats", "added"]);
+        assert_eq!(
+            prints(&ledger, account),
+            [
+                ("2026-12-01|-4.50|costa|0".to_owned(), some("Z")),
+                ("2026-12-01|-4.50|costa|1".to_owned(), some("A")),
+                ("2026-12-01|-4.50|costa|2".to_owned(), some("B")),
+            ]
+        );
+    }
+
+    #[test]
+    fn both_lines_with_one_id_are_skipped_when_another_import_stores_it_after_the_preview() {
+        for (stored_id, left_out) in [(Some("B"), false), (Some("B"), true), (None, false)] {
+            let app = TempLedger::new();
+            let account = create_account(&app.ledger, "Everyday", "GBP");
+            if left_out {
+                import(
+                    &app.ledger,
+                    account,
+                    vec![line(1, -450, "Costa", Some("A"))],
+                );
+            }
+            let mut preview = app
+                .ledger
+                .preview_import(
+                    ImportTarget::Account(account),
+                    statement(vec![
+                        line(1, -450, "Costa", Some("B")),
+                        line(1, -450, "Costa", Some("B")),
+                    ]),
+                    "dec.ofx",
+                )
+                .unwrap();
+            if left_out {
+                preview.set_left_out(0, true).unwrap();
+            }
+            assert_eq!(kinds(preview.matches())[1], "repeats");
+            let other = Ledger::open(&app.path).unwrap();
+            import(&other, account, vec![line(1, -450, "Costa", stored_id)]);
+            let held = stored(&app.ledger, account).len();
+
+            let outcome = app.ledger.commit_import(&preview).unwrap();
+
+            assert_eq!(outcomes(&outcome), ["already", "already"]);
+            assert_eq!(outcome.lines[0], outcome.lines[1]);
+            assert_eq!((outcome.added(), outcome.skipped()), (0, 2));
+            assert_eq!(stored(&app.ledger, account).len(), held);
+        }
+    }
+
+    #[test]
     fn a_line_keeps_its_own_occurrence_when_it_is_free() {
         let ledger = Ledger::open_in_memory().unwrap();
         let account = create_account(&ledger, "Everyday", "GBP");
@@ -1506,7 +1797,7 @@ mod tests {
 
     #[test]
     fn a_commit_whose_lines_now_match_differently_writes_nothing() {
-        let cases: [(&str, Vec<StatementLine>, &[&str], &str); 4] = [
+        let cases: [(&str, Vec<StatementLine>, &[&str], &str); 7] = [
             (
                 "new becomes a possible duplicate",
                 vec![line(1, -450, "Costa", Some("A"))],
@@ -1537,11 +1828,40 @@ mod tests {
                 "UPDATE transactions SET bank_transaction_id = 'Z'
                  WHERE account_id = ?1 AND payee = 'Bakery'",
             ),
+            (
+                "the line a repeat follows becomes a possible duplicate",
+                vec![
+                    line(3, -900, "Cinema", Some("C")),
+                    line(3, -900, "Cinema", Some("C")),
+                ],
+                &["new", "repeats"],
+                "INSERT INTO transactions
+                     (account_id, posted, amount_minor, payee, fingerprint, bank_transaction_id)
+                 VALUES (?1, '2026-12-03', -900, 'Cinema', '2026-12-03|-9.00|cinema|0', 'Z')",
+            ),
+            (
+                "the possible duplicate a repeat follows becomes new",
+                vec![
+                    line(1, -450, "Costa", Some("B")),
+                    line(1, -450, "Costa", Some("B")),
+                ],
+                &["possible", "repeats"],
+                "DELETE FROM transactions WHERE account_id = ?1",
+            ),
+            (
+                "two lines with one id already imported become new and a repeat",
+                vec![
+                    line(1, -450, "Costa", Some("A")),
+                    line(1, -450, "Costa", Some("A")),
+                ],
+                &["already", "already"],
+                "DELETE FROM transactions WHERE account_id = ?1",
+            ),
         ];
         for (case, lines, seen, change) in cases {
             let app = TempLedger::new();
             let account = create_account(&app.ledger, "Everyday", "GBP");
-            if seen != ["new"] {
+            if seen[0] != "new" {
                 import(
                     &app.ledger,
                     account,
@@ -1666,7 +1986,7 @@ mod tests {
         assert_eq!(accounts[0].account.name(), "Everyday");
         assert_eq!(stored(&ledger, id).len(), 3);
         assert_eq!(import_rows(&ledger), 1);
-        assert_eq!(ledger.last_imported_account().unwrap(), Some(id));
+        assert_eq!(last_imported(&ledger), Some(id));
         assert_ne!(revision, before);
 
         let again = import(&ledger, id, lines);
@@ -1689,7 +2009,7 @@ mod tests {
         assert_eq!(ledger.revision().unwrap(), before);
         assert!(ledger.list_accounts().unwrap().1.is_empty());
         assert_eq!(import_rows(&ledger), 0);
-        assert_eq!(ledger.last_imported_account().unwrap(), None);
+        assert_eq!(last_imported(&ledger), None);
     }
 
     #[test]
@@ -1807,26 +2127,66 @@ mod tests {
         let preview = preview_new(&ledger, account("Everyday", "JPY"), Vec::new()).unwrap();
         let outcome = ledger.commit_import(&preview).unwrap();
         assert!(outcome.lines.is_empty());
-        assert_eq!(
-            ledger.last_imported_account().unwrap(),
-            Some(outcome.account)
-        );
+        assert_eq!(last_imported(&ledger), Some(outcome.account));
     }
 
     #[test]
     fn the_last_imported_account_is_the_one_the_newest_import_went_into() {
         let ledger = Ledger::open_in_memory().unwrap();
-        assert_eq!(ledger.last_imported_account().unwrap(), None);
+        assert_eq!(last_imported(&ledger), None);
         let first = create_account(&ledger, "First", "GBP");
         let second = create_account(&ledger, "Second", "GBP");
-        assert_eq!(ledger.last_imported_account().unwrap(), None);
+        assert_eq!(last_imported(&ledger), None);
 
         import(&ledger, second, vec![line(1, -450, "Costa", None)]);
         import(&ledger, first, vec![line(2, -450, "Costa", None)]);
-        assert_eq!(ledger.last_imported_account().unwrap(), Some(first));
+        assert_eq!(last_imported(&ledger), Some(first));
 
         import(&ledger, second, vec![line(1, -450, "Costa", None)]);
-        assert_eq!(ledger.last_imported_account().unwrap(), Some(second));
+        assert_eq!(last_imported(&ledger), Some(second));
+    }
+
+    #[test]
+    fn an_import_starts_from_one_read_of_the_accounts_the_last_import_and_the_mappings() {
+        let file = TempLedger::new();
+        for ledger in [file.ledger.clone(), Ledger::open_in_memory().unwrap()] {
+            let (revision, start) = ledger.import_start().unwrap();
+            assert_eq!(start, ImportStart::default());
+            assert_eq!(revision, ledger.revision().unwrap());
+
+            let savings = create_account(&ledger, "Savings", "GBP");
+            let everyday = create_account(&ledger, "Everyday", "GBP");
+            let mapping = CsvMapping {
+                delimiter: CsvDelimiter::Comma,
+                header_rows: 1,
+                date_column: 0,
+                date_order: DateOrder::DayMonthYear,
+                amount: AmountColumns::Signed(2),
+                money_out: MoneyOut::Negative,
+                decimal_separator: DecimalSeparator::Point,
+                payee_column: 1,
+                memo_column: None,
+                pending: None,
+                transaction_id_column: None,
+            };
+            let preview = ledger
+                .preview_import(
+                    ImportTarget::Account(savings),
+                    statement(vec![line(1, -450, "Costa", None)]),
+                    ImportSource::csv("dec.csv", mapping.clone()),
+                )
+                .unwrap();
+            ledger.commit_import(&preview).unwrap();
+
+            let (after, start) = ledger.import_start().unwrap();
+            assert_ne!(after, revision);
+            assert_eq!(after, ledger.revision().unwrap());
+            assert_eq!(start.accounts, ledger.list_accounts().unwrap().1);
+            let ids: Vec<_> = start.accounts.iter().map(|stored| stored.id).collect();
+            assert_eq!(ids, [everyday, savings]);
+            assert_eq!(start.last_imported, Some(savings));
+            assert_eq!(start.csv_mappings, HashMap::from([(savings, mapping)]));
+        }
     }
 
     #[test]
