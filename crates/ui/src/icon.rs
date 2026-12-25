@@ -15,6 +15,7 @@ pub enum Icon {
     SortDown,
     Close,
     ChevronDown,
+    ChevronLeft,
     WindowClose,
     WindowMinimise,
     WindowMaximise,
@@ -22,7 +23,7 @@ pub enum Icon {
 
 impl Icon {
     #[cfg(test)]
-    const ALL: [Icon; 16] = [
+    const ALL: [Icon; 17] = [
         Icon::Mark,
         Icon::Home,
         Icon::Ledger,
@@ -36,6 +37,7 @@ impl Icon {
         Icon::SortDown,
         Icon::Close,
         Icon::ChevronDown,
+        Icon::ChevronLeft,
         Icon::WindowClose,
         Icon::WindowMinimise,
         Icon::WindowMaximise,
@@ -56,6 +58,7 @@ impl Icon {
             Icon::SortDown => include_bytes!("../assets/icons/sort-down.svg"),
             Icon::Close => include_bytes!("../assets/icons/close.svg"),
             Icon::ChevronDown => include_bytes!("../assets/icons/chevron-down.svg"),
+            Icon::ChevronLeft => include_bytes!("../assets/icons/chevron-left.svg"),
             Icon::WindowClose => include_bytes!("../assets/icons/window-close.svg"),
             Icon::WindowMinimise => include_bytes!("../assets/icons/window-minimise.svg"),
             Icon::WindowMaximise => include_bytes!("../assets/icons/window-maximise.svg"),

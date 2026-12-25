@@ -1,14 +1,17 @@
 pub mod form;
 
+use std::collections::HashMap;
+
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, IntoElement, KeyBinding, ScrollHandle,
-    SharedString, Subscription, Window, actions, div, prelude::*,
+    App, BoxShadow, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, KeyBinding,
+    Pixels, ScrollHandle, SharedString, Subscription, Window, actions, div, point, prelude::*, px,
 };
-use stacktite_core::{AccountKind, Currency};
-use stacktite_ledger::AccountBalances;
+use stacktite_core::{Account, AccountKind, Currency};
+use stacktite_ledger::{AccountBalances, AccountId};
 
 use crate::button::Button;
 use crate::empty_state::EmptyState;
+use crate::focus;
 use crate::icon::Icon;
 use crate::input::{TextInput, TextInputEvent};
 use crate::money;
@@ -18,14 +21,33 @@ use crate::watch::{Freshness, LedgerWatch};
 
 pub const FORM_KEY_CONTEXT: &str = "AccountForm";
 
-actions!(accounts, [CancelAccount,]);
+pub const LIST_KEY_CONTEXT: &str = "AccountList";
+
+actions!(
+    accounts,
+    [
+        CancelAccount,
+        FocusRowAbove,
+        FocusRowBelow,
+        OpenFocusedAccount,
+    ]
+);
 
 pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([KeyBinding::new(
-        "escape",
-        CancelAccount,
-        Some(FORM_KEY_CONTEXT),
-    )]);
+    let list = Some(LIST_KEY_CONTEXT);
+    cx.bind_keys([
+        KeyBinding::new("escape", CancelAccount, Some(FORM_KEY_CONTEXT)),
+        KeyBinding::new("up", FocusRowAbove, list),
+        KeyBinding::new("down", FocusRowBelow, list),
+        KeyBinding::new("enter", OpenFocusedAccount, list),
+        KeyBinding::new("space", OpenFocusedAccount, list),
+    ]);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccountOpened {
+    pub account: AccountId,
+    pub name: SharedString,
 }
 
 pub fn kind_name(kind: AccountKind) -> &'static str {
@@ -46,8 +68,17 @@ pub(crate) fn kind_label(kind: AccountKind) -> &'static str {
     }
 }
 
+pub(super) fn detail(account: &Account) -> SharedString {
+    let mut detail = format!("{} · {}", kind_name(account.kind()), account.currency());
+    if account.opening_balance().is_none() {
+        detail.push_str(" · no opening balance");
+    }
+    detail.into()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Row {
+    id: AccountId,
     name: SharedString,
     detail: SharedString,
     balance: SharedString,
@@ -71,17 +102,11 @@ impl Model {
         let rows = balances
             .accounts
             .iter()
-            .map(|entry| {
-                let account = &entry.account;
-                let mut detail = format!("{} · {}", kind_name(account.kind()), account.currency());
-                if account.opening_balance().is_none() {
-                    detail.push_str(" · no opening balance");
-                }
-                Row {
-                    name: account.name().to_owned().into(),
-                    detail: detail.into(),
-                    balance: money::format(entry.balance).into(),
-                }
+            .map(|entry| Row {
+                id: entry.id,
+                name: entry.account.name().to_owned().into(),
+                detail: detail(&entry.account),
+                balance: money::format(entry.balance).into(),
             })
             .collect();
         let one_currency = balances.totals.len() == 1;
@@ -138,6 +163,7 @@ pub struct AccountsView {
     freshness: Freshness,
     form: Option<AccountForm>,
     next_form_id: u64,
+    row_focus: HashMap<AccountId, FocusHandle>,
     add_focus: FocusHandle,
     kind_focus: FocusHandle,
     submit_focus: FocusHandle,
@@ -145,6 +171,8 @@ pub struct AccountsView {
     scroll: ScrollHandle,
     _watch: Subscription,
 }
+
+impl EventEmitter<AccountOpened> for AccountsView {}
 
 impl AccountsView {
     pub fn new(watch: Entity<LedgerWatch>, cx: &mut Context<Self>) -> Self {
@@ -161,6 +189,7 @@ impl AccountsView {
             freshness: Freshness::default(),
             form: None,
             next_form_id: 0,
+            row_focus: HashMap::new(),
             add_focus: cx.focus_handle(),
             kind_focus: cx.focus_handle(),
             submit_focus: cx.focus_handle(),
@@ -185,7 +214,13 @@ impl AccountsView {
             this.update(cx, |view, cx| {
                 let (read_at, load) = match result {
                     Ok((revision, balances)) => {
-                        (Some(revision), Load::Loaded(Model::new(&balances)))
+                        let model = Model::new(&balances);
+                        for row in &model.rows {
+                            view.row_focus
+                                .entry(row.id)
+                                .or_insert_with(|| cx.focus_handle());
+                        }
+                        (Some(revision), Load::Loaded(model))
                     }
                     Err(error) => (before, Load::Failed(error.to_string().into())),
                 };
@@ -205,6 +240,70 @@ impl AccountsView {
             .ok();
         })
         .detach();
+    }
+
+    fn rows(&self) -> &[Row] {
+        match &self.load {
+            Load::Loaded(model) => &model.rows,
+            _ => &[],
+        }
+    }
+
+    pub fn focus_account(
+        &mut self,
+        account: AccountId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(index) = self.rows().iter().position(|row| row.id == account) {
+            self.focus_row(index, window, cx);
+        }
+    }
+
+    fn focused_row(&self, window: &Window) -> Option<usize> {
+        self.rows().iter().position(|row| {
+            self.row_focus
+                .get(&row.id)
+                .is_some_and(|handle| handle.is_focused(window))
+        })
+    }
+
+    fn focus_row(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(handle) = self
+            .rows()
+            .get(index)
+            .and_then(|row| self.row_focus.get(&row.id))
+        else {
+            return;
+        };
+        window.focus(handle, cx);
+        let top = LIST_HEAD + theme::SPACING_ROW_CHECKLIST * index as f32;
+        let mut offset = self.scroll.offset();
+        offset.y = offset_showing(
+            offset.y,
+            top,
+            top + theme::SPACING_ROW_CHECKLIST,
+            self.scroll.bounds().size.height,
+        );
+        self.scroll.set_offset(offset);
+        cx.notify();
+    }
+
+    fn step_row(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(focused) = self.focused_row(window) {
+            let next = next_row(focused, down, self.rows().len());
+            self.focus_row(next, window, cx);
+        }
+    }
+
+    fn open_row(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some(row) = self.rows().get(index) {
+            let opened = AccountOpened {
+                account: row.id,
+                name: row.name.clone(),
+            };
+            cx.emit(opened);
+        }
     }
 
     fn starting_currency(&self) -> Currency {
@@ -473,7 +572,9 @@ impl Render for AccountsView {
                     .mx(-theme::SPACING_1)
                     .px(theme::SPACING_1)
                     .pb(theme::SPACING_8)
-                    .when(!model.rows.is_empty(), |content| content.child(list(model)))
+                    .when(!model.rows.is_empty(), |content| {
+                        content.child(self.render_list(model, window, cx))
+                    })
                     .child(below)
                     .into_any_element()
             }
@@ -567,8 +668,8 @@ impl AccountsView {
     }
 }
 
-const CURRENCY_FIELD: gpui::Pixels = theme::CONTAINER_COLUMN_FIGURE;
-const DATE_FIELD: gpui::Pixels = theme::CONTAINER_COLUMN_AMOUNT;
+const CURRENCY_FIELD: Pixels = theme::CONTAINER_COLUMN_FIGURE;
+const DATE_FIELD: Pixels = theme::CONTAINER_COLUMN_AMOUNT;
 
 fn opening_balance(form: &AccountForm) -> impl IntoElement {
     div()
@@ -683,40 +784,120 @@ fn failed(message: SharedString) -> impl IntoElement {
     )
 }
 
-fn list(model: &Model) -> impl IntoElement {
-    div()
-        .flex()
-        .flex_col()
-        .text_size(theme::TEXT_META)
-        .line_height(theme::LEADING_LABEL)
-        .child(
-            div()
-                .h(LIST_HEAD)
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(theme::SPACING_4)
-                .px(theme::SPACING_4)
-                .border_b_1()
-                .border_color(theme::COLOR_HAIRLINE)
-                .text_color(theme::COLOR_FAINT)
-                .child(div().flex_1().min_w_0().child("Account"))
-                .child(
-                    div()
-                        .w(theme::CONTAINER_COLUMN_AMOUNT)
-                        .flex_none()
-                        .text_right()
-                        .child("Balance"),
-                ),
-        )
-        .children(model.rows.iter().map(row))
-        .children(model.totals.iter().map(total))
+fn next_row(focused: usize, down: bool, rows: usize) -> usize {
+    if down {
+        (focused + 1).min(rows.saturating_sub(1))
+    } else {
+        focused.saturating_sub(1)
+    }
 }
 
-const LIST_HEAD: gpui::Pixels = gpui::px(28.);
+fn offset_showing(offset: Pixels, top: Pixels, bottom: Pixels, viewport: Pixels) -> Pixels {
+    if viewport <= px(0.) {
+        offset
+    } else if top + offset < px(0.) {
+        -top
+    } else if bottom + offset > viewport {
+        viewport - bottom
+    } else {
+        offset
+    }
+}
 
-fn row(row: &Row) -> impl IntoElement {
+impl AccountsView {
+    fn render_list(
+        &self,
+        model: &Model,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let tab_stop = self.focused_row(window).unwrap_or(0);
+        let rows: Vec<_> = model
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                let handle = focus::tab_stop(self.row_focus.get(&row.id)?, index == tab_stop);
+                Some(
+                    account_row(row, handle)
+                        .on_click(cx.listener(move |view, _, _, cx| view.open_row(index, cx))),
+                )
+            })
+            .collect();
+        let rows = div()
+            .key_context(LIST_KEY_CONTEXT)
+            .on_action(
+                cx.listener(|view, _: &FocusRowAbove, window, cx| view.step_row(false, window, cx)),
+            )
+            .on_action(
+                cx.listener(|view, _: &FocusRowBelow, window, cx| view.step_row(true, window, cx)),
+            )
+            .on_action(cx.listener(|view, _: &OpenFocusedAccount, window, cx| {
+                if let Some(index) = view.focused_row(window) {
+                    view.open_row(index, cx);
+                }
+            }))
+            .flex()
+            .flex_col()
+            .children(rows);
+        div()
+            .flex()
+            .flex_col()
+            .text_size(theme::TEXT_META)
+            .line_height(theme::LEADING_LABEL)
+            .child(list_head())
+            .child(rows)
+            .children(model.totals.iter().map(total))
+    }
+}
+
+fn list_head() -> impl IntoElement {
     div()
+        .h(LIST_HEAD)
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(theme::SPACING_4)
+        .px(theme::SPACING_4)
+        .border_b_1()
+        .border_color(theme::COLOR_HAIRLINE)
+        .text_color(theme::COLOR_FAINT)
+        .child(div().flex_1().min_w_0().child("Account"))
+        .child(
+            div()
+                .w(theme::CONTAINER_COLUMN_AMOUNT)
+                .flex_none()
+                .text_right()
+                .child("Balance"),
+        )
+}
+
+const LIST_HEAD: Pixels = px(28.);
+
+const ACCENT_BAR: Pixels = px(2.);
+
+fn accent_bar() -> BoxShadow {
+    BoxShadow {
+        color: theme::COLOR_ACCENT.into(),
+        offset: point(ACCENT_BAR, px(0.)),
+        blur_radius: px(0.),
+        spread_radius: px(0.),
+        inset: true,
+    }
+}
+
+fn account_row(row: &Row, focus: &FocusHandle) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(SharedString::from(format!("account-{}", row.id)))
+        .track_focus(focus)
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::COLOR_SURFACE))
+        .active(|style| style.bg(theme::COLOR_SURFACE_HOVER))
+        .focus_visible(|style| {
+            style
+                .bg(theme::COLOR_SURFACE_HOVER)
+                .shadow(vec![accent_bar()])
+        })
         .h(theme::SPACING_ROW_CHECKLIST)
         .flex_none()
         .flex()
@@ -818,15 +999,18 @@ mod tests {
             ("Meridian", AccountKind::CreditCard, "GBP", Some(-120_462)),
         ]);
         let rows = model(&ledger).rows;
+        let (_, balances) = ledger.list_account_balances().unwrap();
         assert_eq!(
             rows,
             [
                 Row {
+                    id: balances.accounts[0].id,
                     name: "Everyday".into(),
                     detail: "Current account · GBP".into(),
                     balance: "£2,148.36".into(),
                 },
                 Row {
+                    id: balances.accounts[1].id,
                     name: "Meridian".into(),
                     detail: "Credit card · GBP".into(),
                     balance: "\u{2212}£1,204.62".into(),
@@ -900,5 +1084,29 @@ mod tests {
             assert!(!kind_name(kind).is_empty());
             assert!(!kind_label(kind).is_empty());
         }
+    }
+
+    #[test]
+    fn arrows_move_one_account_and_stop_at_the_ends() {
+        assert_eq!(next_row(0, true, 3), 1);
+        assert_eq!(next_row(2, true, 3), 2);
+        assert_eq!(next_row(2, false, 3), 1);
+        assert_eq!(next_row(0, false, 3), 0);
+    }
+
+    #[test]
+    fn a_focused_row_off_screen_scrolls_just_into_view() {
+        let shown = |offset: f32, top: f32| {
+            f32::from(offset_showing(px(offset), px(top), px(top + 44.), px(200.)))
+        };
+        assert_eq!(shown(0., 28.), 0.);
+        assert_eq!(shown(0., 204.), -48.);
+        assert_eq!(shown(-100., 28.), -28.);
+        assert_eq!(shown(-100., 116.), -100.);
+    }
+
+    #[test]
+    fn a_list_not_laid_out_yet_keeps_its_scroll() {
+        assert_eq!(offset_showing(px(-10.), px(28.), px(72.), px(0.)), px(-10.));
     }
 }

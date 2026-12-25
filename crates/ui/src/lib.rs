@@ -23,10 +23,10 @@ use stacktite_ledger::Ledger;
 
 use button::Button;
 use import_sheet::{ImportSheet, ImportSheetEvent};
-use places::accounts::AccountsView;
-use places::ledger::LedgerView;
+use places::accounts::{AccountOpened, AccountsView};
+use places::ledger::{Drill, LedgerView};
 use places::not_built::NotBuiltView;
-use places::{OpenAccounts, OpenHome, OpenLedger, OpenTrends, Place};
+use places::{GoBack, OpenAccounts, OpenHome, OpenLedger, OpenTrends, Place};
 use sidebar::Sidebar;
 use watch::LedgerWatch;
 use window_frame::TitleStrip;
@@ -88,12 +88,14 @@ struct Shell {
     import_focus: FocusHandle,
     focus_before_import: Option<FocusHandle>,
     ledger: Entity<LedgerView>,
+    drilled: Option<Entity<LedgerView>>,
     accounts: Entity<AccountsView>,
     not_built: Entity<NotBuiltView>,
     focus: FocusHandle,
     nav_focus: [FocusHandle; 4],
     current: Place,
     _refocus: Subscription,
+    _account_opened: Subscription,
 }
 
 impl Shell {
@@ -104,9 +106,18 @@ impl Shell {
             window.focus(&shell.focus, cx)
         });
         let watch = cx.new(|cx| LedgerWatch::new(ledger, cx));
+        let accounts = cx.new(|cx| AccountsView::new(watch.clone(), cx));
+        let account_opened = cx.subscribe_in(
+            &accounts,
+            window,
+            |shell: &mut Shell, _, opened: &AccountOpened, _, cx| {
+                shell.drill(Drill::from_account(opened, Place::Accounts), cx)
+            },
+        );
         Shell {
             ledger: cx.new(|cx| LedgerView::new(watch.clone(), cx)),
-            accounts: cx.new(|cx| AccountsView::new(watch.clone(), cx)),
+            drilled: None,
+            accounts,
             not_built: cx.new(|cx| NotBuiltView::new(watch.clone(), Place::FIRST, cx)),
             watch,
             import: None,
@@ -118,6 +129,7 @@ impl Shell {
             nav_focus: std::array::from_fn(|_| cx.focus_handle()),
             current: Place::FIRST,
             _refocus: refocus,
+            _account_opened: account_opened,
         }
     }
 
@@ -180,16 +192,50 @@ impl Shell {
         {
             window.focus(&self.nav_focus[place.index()], cx);
         }
+        let cleared = self.drilled.take().is_some();
         if self.current != place {
             self.current = place;
             self.not_built.update(cx, |view, cx| view.show(place, cx));
             cx.notify();
+        } else if cleared {
+            cx.notify();
+        }
+    }
+
+    fn drill(&mut self, drill: Drill, cx: &mut Context<Self>) {
+        if self.import.is_some() {
+            return;
+        }
+        let watch = self.watch.clone();
+        self.drilled = Some(cx.new(|cx| LedgerView::drilled(watch, drill, cx)));
+        self.current = Place::Ledger;
+        cx.notify();
+    }
+
+    fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.import.is_some() {
+            return;
+        }
+        let Some(drill) = self
+            .drilled
+            .as_ref()
+            .and_then(|view| view.read(cx).drill().cloned())
+        else {
+            return;
+        };
+        self.open(drill.from, window, cx);
+        if drill.from == Place::Accounts {
+            self.accounts
+                .update(cx, |view, cx| view.focus_account(drill.account, window, cx));
         }
     }
 }
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let sheet_top = self.import.as_ref().map(|_| import_sheet::ABOVE_SHEET);
+        let title_strip = || TitleStrip::new().above_sheet(sheet_top);
+        let ledger = self.drilled.as_ref().unwrap_or(&self.ledger);
         let content = div()
             .track_focus(&self.focus)
             .on_action(
@@ -208,6 +254,7 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &OpenAccounts, window, cx| {
                 this.open(Place::Accounts, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go_back(window, cx)))
             .on_action(cx.listener(|this, _: &ImportFile, window, cx| this.import_file(window, cx)))
             .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
             .on_action(|_: &FocusPrevious, window, cx| window.focus_prev(cx))
@@ -221,6 +268,7 @@ impl Render for Shell {
             .font_features(theme::font_features())
             .text_size(theme::TEXT_BODY)
             .line_height(theme::LEADING_BODY)
+            .when(sheet_top.is_none(), |content| content.child(title_strip()))
             .child(
                 Sidebar::new(
                     self.current,
@@ -231,13 +279,14 @@ impl Render for Shell {
             )
             .child(main(
                 self.current,
-                content(self.current, &self.ledger, &self.accounts, &self.not_built),
+                content(self.current, ledger, &self.accounts, &self.not_built),
             ))
             .children(self.import.clone())
-            .child(
-                TitleStrip::new()
-                    .above_sheet(self.import.as_ref().map(|_| import_sheet::ABOVE_SHEET)),
-            );
+            .when(sheet_top.is_some(), |content| content.child(title_strip()))
+            .child(window_frame::controls(
+                sheet_top.is_some(),
+                window.window_controls(),
+            ));
         window_frame::frame(content, window)
     }
 }
@@ -257,17 +306,9 @@ fn main(place: Place, content: AnyElement) -> impl IntoElement {
         .flex_col()
         .px(theme::SPACING_8)
         .overflow_hidden()
-        .child(
-            div()
-                .h(theme::SPACING_TITLE_AREA)
-                .flex_none()
-                .flex()
-                .items_center()
-                .text_size(theme::TEXT_FIGURE)
-                .line_height(theme::LEADING_FIGURE)
-                .font_weight(theme::FONT_WEIGHT_MEDIUM)
-                .child(place.title()),
-        )
+        .when(place != Place::Ledger, |main| {
+            main.child(places::title_area().child(place.title()))
+        })
         .child(content)
 }
 

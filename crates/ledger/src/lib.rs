@@ -5,13 +5,16 @@ mod import;
 mod migrations;
 mod transactions;
 
-pub use accounts::{AccountBalance, AccountBalances, AccountId, CurrencyTotal, StoredAccount};
+pub use accounts::{
+    AccountBalance, AccountBalances, AccountFigures, AccountId, CurrencyTotal, StoredAccount,
+};
 pub use categories::{CategoryId, StoredCategory};
 pub use import::{
     ImportId, ImportOutcome, ImportPreview, ImportSource, ImportTarget, LineMatch, LineOutcome,
 };
 pub use transactions::{
-    MAX_PAGE_SIZE, StoredTransaction, TransactionCursor, TransactionId, TransactionPage,
+    MAX_PAGE_SIZE, StoredTransaction, TransactionCursor, TransactionFilter, TransactionId,
+    TransactionPage,
 };
 
 use std::cell::Cell;

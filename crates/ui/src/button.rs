@@ -226,6 +226,44 @@ impl RenderOnce for Button {
     }
 }
 
+const BACK: gpui::Pixels = px(26.);
+const BACK_ICON: gpui::Pixels = px(12.);
+
+pub fn back(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    focus: &FocusHandle,
+    on_press: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    let on_press = Rc::new(on_press);
+    let on_key = on_press.clone();
+    div()
+        .id(id)
+        .key_context(KEY_CONTEXT)
+        .track_focus(focus::control(focus, false))
+        .occlude()
+        .h(BACK)
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(theme::SPACING_1_5)
+        .pl(theme::SPACING_1)
+        .pr(theme::SPACING_2)
+        .rounded(theme::RADIUS_MD)
+        .text_size(theme::TEXT_META)
+        .line_height(theme::LEADING_LABEL)
+        .text_color(theme::COLOR_INK_2)
+        .shadow(resting_shadow(Variant::Quiet))
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::COLOR_SURFACE))
+        .active(|style| style.bg(theme::COLOR_SURFACE_HOVER))
+        .focus_visible(|style| style.shadow(focus_shadow(Variant::Quiet)))
+        .on_click(move |_, window, cx| on_press(window, cx))
+        .on_action(move |_: &Press, window, cx| on_key(window, cx))
+        .child(Icon::ChevronLeft.render(BACK_ICON, theme::COLOR_MUTED))
+        .child(label.into())
+}
+
 fn ring(colour: impl Into<Hsla>, spread: f32, inset: bool) -> BoxShadow {
     BoxShadow {
         color: colour.into(),

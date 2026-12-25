@@ -567,7 +567,11 @@ mod tests {
 
     fn stored(ledger: &Ledger, account: AccountId) -> Vec<StoredTransaction> {
         let (_, page) = ledger
-            .list_transactions(Some(account), None, crate::MAX_PAGE_SIZE)
+            .list_transactions(
+                &crate::TransactionFilter::account(account),
+                None,
+                crate::MAX_PAGE_SIZE,
+            )
             .unwrap();
         assert!(page.next.is_none(), "more than one page");
         page.transactions

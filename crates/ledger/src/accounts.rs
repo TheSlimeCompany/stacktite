@@ -39,6 +39,17 @@ pub struct AccountBalances {
     pub totals: Vec<CurrencyTotal>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AccountFigures {
+    pub account: AccountBalance,
+    pub money_in: Money,
+    pub money_out: Money,
+    pub last_import: Option<Date>,
+}
+
+const COUNTS_TOWARDS_BALANCE: &str =
+    "(a.opening_balance_on IS NULL OR t.posted > a.opening_balance_on)";
+
 impl Ledger {
     pub fn create_account(&self, account: &Account) -> Result<AccountId> {
         let row = NewAccount::new(account);
@@ -59,17 +70,15 @@ impl Ledger {
 
     pub fn list_account_balances(&self) -> Result<(Revision, AccountBalances)> {
         self.read_with_revision(|conn: &Connection| {
-            let mut statement = conn.prepare(
+            let mut statement = conn.prepare(&format!(
                 "SELECT a.id, a.name, a.kind, a.currency,
                         a.opening_balance_minor, a.opening_balance_on,
                         (SELECT SUM(t.amount_minor)
                          FROM transactions t
-                         WHERE t.account_id = a.id
-                           AND (a.opening_balance_on IS NULL
-                                OR t.posted > a.opening_balance_on))
+                         WHERE t.account_id = a.id AND {COUNTS_TOWARDS_BALANCE})
                  FROM accounts a
-                 ORDER BY a.name_key, a.id",
-            )?;
+                 ORDER BY a.name_key, a.id"
+            ))?;
             let rows = statement.query_map([], |row| {
                 Ok((stored_account(row)?, row.get::<_, Option<i64>>(6)?))
             })?;
@@ -80,6 +89,53 @@ impl Ledger {
             }
             let totals = totals(&accounts)?;
             Ok(AccountBalances { accounts, totals })
+        })
+    }
+
+    pub fn account_figures(&self, account: AccountId) -> Result<(Revision, AccountFigures)> {
+        self.read_with_revision(|conn: &Connection| {
+            let (stored, balance, money_in, money_out, last_import) = conn
+                .query_row(
+                    &format!(
+                        "SELECT a.id, a.name, a.kind, a.currency,
+                                a.opening_balance_minor, a.opening_balance_on,
+                                SUM(CASE WHEN {COUNTS_TOWARDS_BALANCE} THEN t.amount_minor END),
+                                SUM(max(t.amount_minor, 0)),
+                                SUM(min(t.amount_minor, 0)),
+                                (SELECT date(i.imported_at, 'localtime')
+                                 FROM imports i
+                                 WHERE i.account_id = a.id
+                                 ORDER BY i.id DESC
+                                 LIMIT 1)
+                         FROM accounts a
+                         LEFT JOIN transactions t ON t.account_id = a.id
+                         WHERE a.id = ?1
+                         GROUP BY a.id"
+                    ),
+                    [account.0],
+                    |row| {
+                        let sum = |column| -> rusqlite::Result<i64> {
+                            Ok(row.get::<_, Option<i64>>(column)?.unwrap_or(0))
+                        };
+                        let last_import = row
+                            .get::<_, Option<String>>(9)?
+                            .map(|on| Date::from_iso(&on))
+                            .transpose()
+                            .map_err(|e| {
+                                rusqlite::Error::FromSqlConversionFailure(9, Type::Text, e.into())
+                            })?;
+                        Ok((stored_account(row)?, sum(6)?, sum(7)?, sum(8)?, last_import))
+                    },
+                )
+                .optional()?
+                .ok_or(Error::UnknownAccount(account))?;
+            let currency = stored.account.currency();
+            Ok(AccountFigures {
+                account: with_balance(stored, balance)?,
+                money_in: Money::from_minor(money_in, currency),
+                money_out: Money::from_minor(money_out, currency),
+                last_import,
+            })
         })
     }
 }
@@ -915,6 +971,139 @@ mod tests {
                     ..
                 )))
             ),
+            "{result:?}"
+        );
+    }
+
+    fn figures(ledger: &Ledger, account: AccountId) -> AccountFigures {
+        ledger.account_figures(account).unwrap().1
+    }
+
+    #[test]
+    fn figures_split_money_in_from_money_out_for_one_account_only() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let everyday = account_with(
+            &ledger,
+            &account("Everyday", AccountKind::Current, "GBP"),
+            &[
+                ("2026-12-01", 10_000),
+                ("2026-12-02", -450),
+                ("2026-12-03", 0),
+                ("2026-12-04", -50),
+                ("2026-12-05", 25),
+            ],
+        );
+        account_with(
+            &ledger,
+            &account("Savings", AccountKind::Savings, "GBP"),
+            &[("2026-12-01", 7), ("2026-12-01", -7)],
+        );
+
+        let figures = figures(&ledger, everyday);
+        assert_eq!(figures.account.id, everyday);
+        assert_eq!(figures.account.balance.minor(), 9_525);
+        assert_eq!(figures.money_in.minor(), 10_025);
+        assert_eq!(figures.money_out.minor(), -500);
+        assert_eq!(figures.last_import, None);
+    }
+
+    #[test]
+    fn figures_give_the_same_balance_as_the_accounts_list() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let days = [("2025-12-31", -5), ("2026-01-01", -7), ("2026-02-01", -11)];
+        account_with(
+            &ledger,
+            &with_opening("A yen", "JPY", 1_000, "2026-01-01"),
+            &days,
+        );
+        account_with(
+            &ledger,
+            &with_opening("B dinar", "KWD", -1_000, "2026-01-01"),
+            &days,
+        );
+        account_with(
+            &ledger,
+            &account("C no start", AccountKind::Cash, "GBP"),
+            &days,
+        );
+        account_with(
+            &ledger,
+            &with_opening("D empty", "EUR", 42, "2026-01-01"),
+            &[],
+        );
+
+        for listed in balances(&ledger).accounts {
+            assert_eq!(figures(&ledger, listed.id).account, listed);
+        }
+    }
+
+    #[test]
+    fn money_out_counts_transactions_the_opening_balance_already_includes() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let id = account_with(
+            &ledger,
+            &with_opening("Everyday", "GBP", 1_000, "2026-01-01"),
+            &[("2025-12-31", -5), ("2026-02-01", -11)],
+        );
+        let figures = figures(&ledger, id);
+        assert_eq!(figures.account.balance.minor(), 989);
+        assert_eq!(figures.money_out.minor(), -16);
+    }
+
+    #[test]
+    fn the_last_import_is_the_accounts_latest_and_not_another_accounts() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let everyday = ledger
+            .create_account(&account("Everyday", AccountKind::Current, "GBP"))
+            .unwrap();
+        let savings = ledger
+            .create_account(&account("Savings", AccountKind::Savings, "GBP"))
+            .unwrap();
+        ledger
+            .write(|tx| {
+                for (account, at) in [
+                    (everyday, "2026-11-02T12:00:00Z"),
+                    (everyday, "2026-12-11T12:00:00Z"),
+                    (savings, "2026-12-20T12:00:00Z"),
+                ] {
+                    tx.execute(
+                        "INSERT INTO imports (account_id, imported_at, file_name, added, skipped)
+                         VALUES (?1, ?2, 'synthetic.csv', 0, 0)",
+                        params![account.0, at],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let day = |id| figures(&ledger, id).last_import.unwrap();
+        let near = |day: Date, expected: [u8; 2]| {
+            assert_eq!((day.year(), day.month()), (2026, 12));
+            assert!(expected.contains(&day.day()), "{day:?}");
+        };
+        near(day(everyday), [11, 12]);
+        near(day(savings), [20, 21]);
+    }
+
+    #[test]
+    fn figures_come_with_the_revision_read_at() {
+        let file = TempLedger::new();
+        for ledger in [file.ledger.clone(), Ledger::open_in_memory().unwrap()] {
+            let id = ledger
+                .create_account(&account("Everyday", AccountKind::Current, "GBP"))
+                .unwrap();
+            let (revision, _) = ledger.account_figures(id).unwrap();
+            assert_eq!(revision, ledger.revision().unwrap());
+        }
+    }
+
+    #[test]
+    fn an_unknown_account_has_no_figures() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let missing = AccountId(42);
+        let result = ledger.account_figures(missing);
+        assert!(
+            matches!(result, Err(Error::UnknownAccount(id)) if id == missing),
             "{result:?}"
         );
     }

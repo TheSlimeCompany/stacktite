@@ -2,11 +2,15 @@ pub mod accounts;
 pub mod ledger;
 pub mod not_built;
 
-use gpui::{Action, KeyBinding, actions};
+use gpui::{Action, Div, KeyBinding, actions, div, prelude::*};
 
 use crate::icon::Icon;
+use crate::theme;
 
-actions!(places, [OpenHome, OpenLedger, OpenTrends, OpenAccounts,]);
+actions!(
+    places,
+    [OpenHome, OpenLedger, OpenTrends, OpenAccounts, GoBack,]
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Place {
@@ -68,8 +72,26 @@ impl Place {
     }
 }
 
+pub(crate) fn title_area() -> Div {
+    div()
+        .h(theme::SPACING_TITLE_AREA)
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(theme::SPACING_3)
+        .text_size(theme::TEXT_FIGURE)
+        .line_height(theme::LEADING_FIGURE)
+        .font_weight(theme::FONT_WEIGHT_MEDIUM)
+}
+
 pub fn bind_keys(cx: &mut gpui::App) {
-    cx.bind_keys(key_bindings(cfg!(target_os = "macos")));
+    let macos = cfg!(target_os = "macos");
+    cx.bind_keys(key_bindings(macos));
+    cx.bind_keys([back_binding(macos)]);
+}
+
+fn back_binding(macos: bool) -> KeyBinding {
+    KeyBinding::new(if macos { "cmd-[" } else { "ctrl-[" }, GoBack, None)
 }
 
 fn key_bindings(macos: bool) -> Vec<KeyBinding> {
@@ -136,6 +158,21 @@ mod tests {
                     place.title()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn back_is_bound_to_the_left_bracket_with_the_platform_modifier() {
+        for macos in [true, false] {
+            let binding = back_binding(macos);
+            let [keystroke] = binding.keystrokes() else {
+                panic!("back needs one keystroke");
+            };
+            let keystroke = keystroke.inner();
+            assert_eq!(keystroke.key, "[");
+            assert_eq!(keystroke.modifiers.platform, macos);
+            assert_eq!(keystroke.modifiers.control, !macos);
+            assert!(binding.action().partial_eq(&GoBack));
         }
     }
 }

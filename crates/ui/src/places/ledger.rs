@@ -8,10 +8,13 @@ use gpui::{
 };
 use stacktite_core::{Date, Transaction};
 use stacktite_ledger::{
-    AccountId, Ledger, MAX_PAGE_SIZE, Revision, StoredTransaction, TransactionCursor,
+    AccountFigures, AccountId, Ledger, MAX_PAGE_SIZE, Revision, StoredTransaction,
+    TransactionCursor, TransactionFilter,
 };
 
-use super::accounts::{centred, error_line};
+use super::accounts::{self, AccountOpened, centred, error_line};
+use super::{GoBack, Place, title_area};
+use crate::button;
 use crate::empty_state::EmptyState;
 use crate::icon::Icon;
 use crate::money;
@@ -92,8 +95,53 @@ fn year_of_day(days: u64) -> u16 {
     u16::try_from(year).unwrap_or(u16::MAX)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Drill {
+    pub account: AccountId,
+    pub name: SharedString,
+    pub from: Place,
+}
+
+impl Drill {
+    pub fn from_account(opened: &AccountOpened, from: Place) -> Self {
+        Drill {
+            account: opened.account,
+            name: opened.name.clone(),
+            from,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Figures {
+    name: SharedString,
+    detail: SharedString,
+    balance: SharedString,
+    money_in: SharedString,
+    money_out: SharedString,
+    last_import: SharedString,
+}
+
+impl Figures {
+    fn new(figures: &AccountFigures, this_year: u16) -> Self {
+        let account = &figures.account.account;
+        Figures {
+            name: account.name().to_owned().into(),
+            detail: accounts::detail(account),
+            balance: money::format(figures.account.balance).into(),
+            money_in: money::format(figures.money_in).into(),
+            money_out: money::format_unsigned(figures.money_out).into(),
+            last_import: figures
+                .last_import
+                .map_or("Never".into(), |on| date_label(on, this_year).into()),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Register {
+    filter: TransactionFilter,
+    figures: Option<Figures>,
     revision: Revision,
     rows: Vec<Row>,
     next: Option<TransactionCursor>,
@@ -104,20 +152,29 @@ struct Register {
 }
 
 impl Register {
-    fn read(ledger: &Ledger, at_least: usize, this_year: u16) -> stacktite_ledger::Result<Self> {
-        let (revision, first) = ledger.list_transactions(None, None, PAGE_SIZE)?;
+    fn read(
+        ledger: &Ledger,
+        filter: TransactionFilter,
+        at_least: usize,
+        this_year: u16,
+    ) -> stacktite_ledger::Result<Self> {
+        let (revision, first) = ledger.list_transactions(&filter, None, PAGE_SIZE)?;
         let mut transactions = first.transactions;
         let mut next = first.next;
         while let Some(after) = next
             && transactions.len() < at_least
         {
-            let (read_at, page) = ledger.list_transactions(None, Some(after), PAGE_SIZE)?;
+            let (read_at, page) = ledger.list_transactions(&filter, Some(after), PAGE_SIZE)?;
             if read_at != revision {
                 break;
             }
             transactions.extend(page.transactions);
             next = page.next;
         }
+        let figures = match filter.account {
+            Some(account) => Some(Figures::new(&ledger.account_figures(account)?.1, this_year)),
+            None => None,
+        };
         let (_, accounts) = ledger.list_accounts()?;
         let accounts: HashMap<_, _> = accounts
             .into_iter()
@@ -133,6 +190,8 @@ impl Register {
             .map(|stored| Row::new(stored, &accounts, this_year))
             .collect();
         Ok(Register {
+            filter,
+            figures,
             revision,
             rows,
             next,
@@ -169,23 +228,37 @@ impl Register {
 
 enum Load {
     Loading,
-    Loaded(Register),
+    Loaded(Box<Register>),
     Failed(SharedString),
 }
 
 pub struct LedgerView {
     watch: Entity<LedgerWatch>,
+    drill: Option<Drill>,
     load: Load,
     freshness: Freshness,
     generation: u64,
     fetching: bool,
     scroll: UniformListScrollHandle,
     import_focus: FocusHandle,
+    back_focus: FocusHandle,
     _watch: Subscription,
 }
 
 impl LedgerView {
     pub fn new(watch: Entity<LedgerWatch>, cx: &mut Context<Self>) -> Self {
+        Self::showing(None, watch, cx)
+    }
+
+    pub fn drilled(watch: Entity<LedgerWatch>, drill: Drill, cx: &mut Context<Self>) -> Self {
+        Self::showing(Some(drill), watch, cx)
+    }
+
+    pub fn drill(&self) -> Option<&Drill> {
+        self.drill.as_ref()
+    }
+
+    fn showing(drill: Option<Drill>, watch: Entity<LedgerWatch>, cx: &mut Context<Self>) -> Self {
         let subscription = cx.observe(&watch, |view: &mut Self, watch, cx| {
             if let Some(latest) = watch.read(cx).revision()
                 && view.freshness.changed(latest)
@@ -195,12 +268,14 @@ impl LedgerView {
         });
         let mut view = LedgerView {
             watch,
+            drill,
             load: Load::Loading,
             freshness: Freshness::default(),
             generation: 0,
             fetching: false,
             scroll: UniformListScrollHandle::new(),
             import_focus: cx.focus_handle(),
+            back_focus: cx.focus_handle(),
             _watch: subscription,
         };
         if view.freshness.start() {
@@ -211,6 +286,10 @@ impl LedgerView {
 
     fn load(&mut self, cx: &mut Context<Self>) {
         let ledger = self.watch.read(cx).ledger().clone();
+        let filter = match &self.drill {
+            Some(drill) => TransactionFilter::account(drill.account),
+            None => TransactionFilter::everything(),
+        };
         let at_least = match &self.load {
             Load::Loaded(register) => register.rows.len().max(PAGE_SIZE),
             _ => PAGE_SIZE,
@@ -219,12 +298,15 @@ impl LedgerView {
             let (before, result) = cx
                 .background_spawn(async move {
                     let before = ledger.revision().ok();
-                    (before, Register::read(&ledger, at_least, current_year()))
+                    (
+                        before,
+                        Register::read(&ledger, filter, at_least, current_year()),
+                    )
                 })
                 .await;
             this.update(cx, |view, cx| {
                 let (read_at, load) = match result {
-                    Ok(register) => (Some(register.revision), Load::Loaded(register)),
+                    Ok(register) => (Some(register.revision), Load::Loaded(Box::new(register))),
                     Err(error) => (before, Load::Failed(error.to_string().into())),
                 };
                 let again = view.freshness.loaded(read_at);
@@ -258,12 +340,13 @@ impl LedgerView {
         };
         self.fetching = true;
         let generation = self.generation;
+        let filter = register.filter.clone();
         let ledger = self.watch.read(cx).ledger().clone();
         cx.spawn(async move |this, cx| {
             let result = cx
-                .background_spawn(
-                    async move { ledger.list_transactions(None, Some(after), PAGE_SIZE) },
-                )
+                .background_spawn(async move {
+                    ledger.list_transactions(&filter, Some(after), PAGE_SIZE)
+                })
                 .await;
             this.update(cx, |view, cx| {
                 view.fetching = false;
@@ -319,8 +402,13 @@ impl Render for LedgerView {
                 EmptyState::new(
                     Icon::Import,
                     "No transactions yet",
-                    "Import a CSV export from your bank. The file is read here and never \
-                     leaves this computer.",
+                    if self.drill.is_some() {
+                        "Import a CSV export from your bank into this account. The file is read \
+                         here and never leaves this computer."
+                    } else {
+                        "Import a CSV export from your bank. The file is read here and never \
+                         leaves this computer."
+                    },
                 )
                 .action(crate::import_button(
                     "import-into-ledger",
@@ -358,8 +446,107 @@ impl Render for LedgerView {
             .w_full()
             .flex()
             .flex_col()
+            .child(self.render_title())
+            .children(self.figures().map(render_figures))
             .child(content)
     }
+}
+
+impl LedgerView {
+    fn figures(&self) -> Option<&Figures> {
+        match &self.load {
+            Load::Loaded(register) => register.figures.as_ref(),
+            _ => None,
+        }
+    }
+
+    fn render_title(&self) -> impl IntoElement {
+        let Some(drill) = &self.drill else {
+            return title_area().child(Place::Ledger.title());
+        };
+        let figures = self.figures();
+        let name = figures.map_or(&drill.name, |figures| &figures.name);
+        title_area()
+            .child(
+                div()
+                    .font_weight(theme::FONT_WEIGHT_REGULAR)
+                    .flex_none()
+                    .child(button::back(
+                        "ledger-back",
+                        drill.from.title(),
+                        &self.back_focus,
+                        |window, cx| window.dispatch_action(Box::new(GoBack), cx),
+                    )),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(theme::SPACING_2_5)
+                    .child(div().min_w_0().truncate().child(name.clone()))
+                    .children(figures.map(|figures| {
+                        div()
+                            .flex_none()
+                            .whitespace_nowrap()
+                            .text_size(theme::TEXT_LABEL)
+                            .line_height(theme::LEADING_LABEL)
+                            .font_weight(theme::FONT_WEIGHT_REGULAR)
+                            .text_color(theme::COLOR_FAINT)
+                            .child(figures.detail.clone())
+                    })),
+            )
+    }
+}
+
+fn render_figures(figures: &Figures) -> impl IntoElement {
+    let medium = theme::FONT_WEIGHT_MEDIUM;
+    let regular = theme::FONT_WEIGHT_REGULAR;
+    div()
+        .flex_none()
+        .flex()
+        .flex_wrap()
+        .gap_x(theme::SPACING_12)
+        .gap_y(theme::SPACING_2)
+        .pt(theme::SPACING_1)
+        .pb(theme::SPACING_5)
+        .children(
+            [
+                ("Balance", &figures.balance, medium, theme::COLOR_INK),
+                ("Money in", &figures.money_in, medium, theme::COLOR_INK),
+                ("Money out", &figures.money_out, regular, theme::COLOR_INK),
+                (
+                    "Last import",
+                    &figures.last_import,
+                    regular,
+                    theme::COLOR_INK_2,
+                ),
+            ]
+            .map(|(label, value, weight, colour)| {
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .gap(theme::SPACING_1)
+                    .child(
+                        div()
+                            .text_size(theme::TEXT_META)
+                            .line_height(theme::LEADING_LABEL)
+                            .text_color(theme::COLOR_FAINT)
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .whitespace_nowrap()
+                            .text_size(theme::TEXT_KEY)
+                            .line_height(theme::LEADING_KEY)
+                            .font_weight(weight)
+                            .text_color(colour)
+                            .child(value.clone()),
+                    )
+            }),
+        )
 }
 
 pub(super) fn failed(message: SharedString) -> impl IntoElement {
@@ -539,6 +726,14 @@ mod tests {
         ledger
     }
 
+    fn read(
+        ledger: &Ledger,
+        at_least: usize,
+        this_year: u16,
+    ) -> stacktite_ledger::Result<Register> {
+        Register::read(ledger, TransactionFilter::everything(), at_least, this_year)
+    }
+
     #[test]
     fn dates_this_year_read_day_and_month() {
         assert_eq!(date_label(date(2026, 12, 12), 2026), "12 Dec");
@@ -608,7 +803,7 @@ mod tests {
             &[(date(2026, 12, 2), 1_234, "Refund")],
         );
 
-        let register = Register::read(&ledger, PAGE_SIZE, 2026).unwrap();
+        let register = read(&ledger, PAGE_SIZE, 2026).unwrap();
         let row = |date: &str, description: &str, account: &str, amount: &str, money_in| Row {
             date: date.to_owned().into(),
             description: description.to_owned().into(),
@@ -665,7 +860,7 @@ mod tests {
     #[test]
     fn an_empty_ledger_has_no_rows_and_nothing_more_to_read() {
         let ledger = Ledger::open_in_memory().unwrap();
-        let register = Register::read(&ledger, PAGE_SIZE, 2026).unwrap();
+        let register = read(&ledger, PAGE_SIZE, 2026).unwrap();
         assert!(register.rows.is_empty());
         assert!(!register.wants_more());
     }
@@ -673,7 +868,7 @@ mod tests {
     #[test]
     fn the_first_read_takes_one_page_and_leaves_the_rest_for_scrolling() {
         let ledger = ledger_with(PAGE_SIZE + 10);
-        let register = Register::read(&ledger, PAGE_SIZE, 2026).unwrap();
+        let register = read(&ledger, PAGE_SIZE, 2026).unwrap();
         assert_eq!(register.rows.len(), PAGE_SIZE);
         assert!(register.wants_more());
     }
@@ -681,9 +876,9 @@ mod tests {
     #[test]
     fn a_reload_reads_as_many_rows_as_were_shown() {
         let ledger = ledger_with(2 * PAGE_SIZE + 10);
-        let register = Register::read(&ledger, PAGE_SIZE + 1, 2026).unwrap();
+        let register = read(&ledger, PAGE_SIZE + 1, 2026).unwrap();
         assert_eq!(register.rows.len(), 2 * PAGE_SIZE);
-        let register = Register::read(&ledger, 3 * PAGE_SIZE, 2026).unwrap();
+        let register = read(&ledger, 3 * PAGE_SIZE, 2026).unwrap();
         assert_eq!(register.rows.len(), 2 * PAGE_SIZE + 10);
         assert!(!register.wants_more());
     }
@@ -691,25 +886,25 @@ mod tests {
     #[test]
     fn following_pages_reads_every_transaction_once_newest_first() {
         let ledger = ledger_with(2 * PAGE_SIZE + 10);
-        let mut register = Register::read(&ledger, PAGE_SIZE, 2026).unwrap();
+        let mut register = read(&ledger, PAGE_SIZE, 2026).unwrap();
         while register.wants_more() {
             let (read_at, page) = ledger
-                .list_transactions(None, register.next, PAGE_SIZE)
+                .list_transactions(&register.filter, register.next, PAGE_SIZE)
                 .unwrap();
             assert!(register.append(read_at, &page.transactions, page.next));
         }
         assert_eq!(register.rows.len(), 2 * PAGE_SIZE + 10);
-        let everything = Register::read(&ledger, usize::MAX, 2026).unwrap();
+        let everything = read(&ledger, usize::MAX, 2026).unwrap();
         assert_eq!(register.rows, everything.rows);
     }
 
     #[test]
     fn a_page_from_a_later_revision_is_dropped_and_asks_for_a_reload() {
         let ledger = ledger_with(PAGE_SIZE + 10);
-        let mut register = Register::read(&ledger, PAGE_SIZE, 2026).unwrap();
+        let mut register = read(&ledger, PAGE_SIZE, 2026).unwrap();
         account(&ledger, "Joint saver", "GBP");
         let (read_at, page) = ledger
-            .list_transactions(None, register.next, PAGE_SIZE)
+            .list_transactions(&register.filter, register.next, PAGE_SIZE)
             .unwrap();
         assert!(!register.append(read_at, &page.transactions, page.next));
         assert_eq!(register.rows.len(), PAGE_SIZE);
@@ -719,8 +914,84 @@ mod tests {
     #[test]
     fn a_failed_page_stops_further_reads() {
         let ledger = ledger_with(PAGE_SIZE + 10);
-        let mut register = Register::read(&ledger, PAGE_SIZE, 2026).unwrap();
+        let mut register = read(&ledger, PAGE_SIZE, 2026).unwrap();
         register.stalled = Some("disk I/O error".into());
         assert!(!register.wants_more());
+    }
+
+    fn read_account(ledger: &Ledger, account: AccountId) -> Register {
+        Register::read(ledger, TransactionFilter::account(account), PAGE_SIZE, 2026).unwrap()
+    }
+
+    #[test]
+    fn a_filtered_ledger_pages_through_only_its_own_account() {
+        let ledger = ledger_with(PAGE_SIZE + 10);
+        let saver = account(&ledger, "Saver", "EUR");
+        let lines: Vec<_> = (0..PAGE_SIZE + 3)
+            .map(|n| {
+                let day = u8::try_from(n % 28 + 1).unwrap();
+                (date(2026, 6, day), 200, "Interest")
+            })
+            .collect();
+        import(&ledger, saver, "EUR", &lines);
+
+        let mut register = read_account(&ledger, saver);
+        assert_eq!(register.rows.len(), PAGE_SIZE);
+        while register.wants_more() {
+            let (read_at, page) = ledger
+                .list_transactions(&register.filter, register.next, PAGE_SIZE)
+                .unwrap();
+            assert!(register.append(read_at, &page.transactions, page.next));
+        }
+        assert_eq!(register.rows.len(), PAGE_SIZE + 3);
+        assert!(register.rows.iter().all(|row| row.account == "Saver"));
+    }
+
+    #[test]
+    fn a_filtered_ledger_has_its_accounts_figures() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let kuwait = account(&ledger, "Kuwait current", "KWD");
+        import(
+            &ledger,
+            kuwait,
+            "KWD",
+            &[
+                (date(2026, 11, 29), -1_826_400, "Rent"),
+                (date(2026, 11, 30), 600_000, "Refund"),
+            ],
+        );
+        let mut figures = read_account(&ledger, kuwait).figures.unwrap();
+        assert_ne!(figures.last_import, "Never");
+        figures.last_import = "11 Dec".into();
+        assert_eq!(
+            figures,
+            Figures {
+                name: "Kuwait current".into(),
+                detail: "Current account · KWD · no opening balance".into(),
+                balance: "\u{2212}KWD 1,226.400".into(),
+                money_in: "KWD 600.000".into(),
+                money_out: "KWD 1,826.400".into(),
+                last_import: "11 Dec".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn an_account_with_nothing_imported_has_zero_figures_and_no_rows() {
+        let ledger = ledger_with(3);
+        let tokyo = account(&ledger, "Tokyo saver", "JPY");
+        let register = read_account(&ledger, tokyo);
+        assert!(register.rows.is_empty());
+        let figures = register.figures.unwrap();
+        assert_eq!(figures.balance, "¥0");
+        assert_eq!(figures.money_in, "¥0");
+        assert_eq!(figures.money_out, "¥0");
+        assert_eq!(figures.last_import, "Never");
+    }
+
+    #[test]
+    fn the_unfiltered_ledger_has_no_figures() {
+        let register = read(&ledger_with(3), PAGE_SIZE, 2026).unwrap();
+        assert_eq!(register.figures, None);
     }
 }
