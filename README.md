@@ -2,7 +2,7 @@
 
 A lifelong record of your financial life, kept in one SQLite file you own. You import the export files your bank already gives you, and a native desktop app shows your accounts and transactions. An MCP server lets AI clients (Claude Code, Claude Desktop, Codex, Pi) read the same data, so you can check every answer they give against your own records. [VISION.md](VISION.md) says where it is going and why.
 
-> **Status:** 0.1.0, the first release. The app opens on a sidebar with its four places. The Ledger lists every transaction, newest first, and Accounts lists your accounts with their balances and lets you add one; opening an account shows the Ledger with only its transactions, under its balance, money in, money out and last import, and is where you edit or delete it. Home and Trends have no content yet. You can import a bank's CSV export from the sidebar or with ⌘I (Ctrl-I on Linux and Windows): the import sheet asks which column holds what, remembers the answer for the account, and shows what the file would add before adding it. Lines already imported are skipped, so importing the same or an overlapping file again adds nothing twice. OFX and QFX import, categorising transactions and `stacktite mcp` are not implemented yet.
+> **Status:** 0.1.0, the first release. The app opens on a sidebar with its four places. The Ledger lists every transaction, newest first, and Accounts lists your accounts with their balances and lets you add one; opening an account shows the Ledger with only its transactions, under its balance, money in, money out and last import, and is where you edit or delete it. Home and Trends have no content yet. You can import a bank's CSV export from the sidebar or with ⌘I (Ctrl-I on Linux and Windows): the import sheet asks which column holds what, remembers the answer for the account, and shows what the file would add before adding it. Lines already imported are skipped, so importing the same or an overlapping file again adds nothing twice. Settings shows where the ledger is stored and saves a copy of it as a backup. OFX and QFX import, categorising transactions and `stacktite mcp` are not implemented yet.
 
 ## Building and running
 
@@ -52,7 +52,9 @@ On Linux and macOS, only you can open the directory when Stacktite creates it. A
 
 The database runs in WAL mode, so the desktop app and several MCP server processes can open it at the same time without a background daemon. Schema changes are forward-only migrations, and a build refuses to open, read or write a database whose schema is newer than it knows. An app that is open when a newer build upgrades the database stops using it and asks to be restarted.
 
-To back up your data, close Stacktite and copy `stacktite.db`. While it is open, a `stacktite.db-wal` file beside it can hold changes that are not in the main file yet.
+To back up your data, open Settings at the foot of the sidebar (⌘, on macOS, Ctrl-, elsewhere) and choose **Copy the database file…**. It saves everything in the ledger as one complete file, even while Stacktite or an MCP server is writing. On Linux and macOS only you can read the copy, but it isn't encrypted, so keep it somewhere you trust. If Stacktite is killed while copying, it can leave a file whose name starts with `stacktite-copy-` and ends in `.partial` or `.partial-journal`, which you can delete. Don't copy `stacktite.db` yourself while Stacktite is open: a `stacktite.db-wal` file beside it can hold changes that are not in the main file yet.
+
+To go back to a copy, close Stacktite and every `stacktite mcp`, move `stacktite.db` and any `stacktite.db-wal` and `stacktite.db-shm` out of the data directory, and put the copy there as `stacktite.db`.
 
 ## Workspace layout
 

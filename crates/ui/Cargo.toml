@@ -16,3 +16,4 @@ unicode-segmentation.workspace = true
 
 [dev-dependencies]
 stacktite-ledger = { workspace = true, features = ["test-support"] }
+tempfile.workspace = true

@@ -17,7 +17,7 @@ Stacktite aims to be the private home for a lifetime of that data, and a source 
 
 ## What Stacktite is
 
-1. **A record that lasts.** Every account, transaction, category and rule lives in a single SQLite file in your data directory. It works offline, needs no account and can be backed up by copying one file. It is built to hold decades of history from every bank you have used, and to outlive any bank, app or AI vendor.
+1. **A record that lasts.** Every account, transaction, category and rule lives in a single SQLite file in your data directory. It works offline, needs no account and can be backed up as one file. It is built to hold decades of history from every bank you have used, and to outlive any bank, app or AI vendor.
 2. **An importer that respects messy data.** Bank exports are inconsistent. Stacktite parses CSV, OFX 1.x/2.x and QFX into normalised statements, fingerprints each transaction so re-importing an overlapping file never creates duplicates, and shows you what will change before anything is committed.
 3. **A dashboard worth opening.** A fast, native GPUI app with a considered dark design: a home overview, a ledger table that stays smooth at tens of thousands of rows, import and review flows, per-account views, and charts for spending, income and balances over time.
 4. **A trustworthy data source for AI.** `stacktite mcp` exposes curated, read-only tools and reports over MCP. An AI client can answer "how much did I spend on travel this year compared with last?" by calling the same report the app draws its chart from, so the number in the chat matches the number on screen, and comes with a reference that leads back to the transactions behind it.

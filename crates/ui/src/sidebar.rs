@@ -3,13 +3,13 @@ use gpui::{
     actions, div, point, prelude::*, px,
 };
 
-use crate::ImportFile;
 use crate::button;
 use crate::focus;
 use crate::icon::Icon;
 use crate::places::Place;
 use crate::theme;
 use crate::window_frame;
+use crate::{IMPORT_KEY, ImportFile, OpenSettings, SETTINGS_KEY};
 
 pub const KEY_CONTEXT: &str = "Nav";
 
@@ -33,15 +33,22 @@ pub struct Sidebar {
     focus: [FocusHandle; 4],
     import: FocusHandle,
     import_failure: Option<SharedString>,
+    settings: FocusHandle,
 }
 
 impl Sidebar {
-    pub fn new(current: Place, focus: [FocusHandle; 4], import: FocusHandle) -> Self {
+    pub fn new(
+        current: Place,
+        focus: [FocusHandle; 4],
+        import: FocusHandle,
+        settings: FocusHandle,
+    ) -> Self {
         Sidebar {
             current,
             focus,
             import,
             import_failure: None,
+            settings,
         }
     }
 
@@ -120,7 +127,7 @@ impl RenderOnce for Sidebar {
             .child(div().h(window_frame::CONTROLS_HEIGHT).flex_none())
             .child(wordmark())
             .child(nav)
-            .child(foot(&self.import, self.import_failure))
+            .child(foot(&self.import, self.import_failure, &self.settings))
     }
 }
 
@@ -199,7 +206,11 @@ fn item(place: Place, current: bool, tab_stop: bool, handle: &FocusHandle) -> im
         )
 }
 
-fn foot(import: &FocusHandle, import_failure: Option<SharedString>) -> impl IntoElement {
+fn foot(
+    import: &FocusHandle,
+    import_failure: Option<SharedString>,
+    settings: &FocusHandle,
+) -> impl IntoElement {
     let actions = div()
         .flex()
         .flex_col()
@@ -208,6 +219,7 @@ fn foot(import: &FocusHandle, import_failure: Option<SharedString>) -> impl Into
             "import-a-file",
             Icon::Import,
             "Import a file",
+            IMPORT_KEY,
             import,
             |window, cx| window.dispatch_action(Box::new(ImportFile), cx),
         ))
@@ -219,7 +231,15 @@ fn foot(import: &FocusHandle, import_failure: Option<SharedString>) -> impl Into
                 .line_height(theme::LEADING_LABEL)
                 .text_color(theme::COLOR_BROKEN)
                 .child(failure)
-        }));
+        }))
+        .child(action(
+            "open-settings",
+            Icon::Settings,
+            "Settings",
+            SETTINGS_KEY,
+            settings,
+            |window, cx| window.dispatch_action(Box::new(OpenSettings), cx),
+        ));
     let status = div()
         .flex()
         .flex_col()
@@ -243,6 +263,7 @@ fn action(
     id: &'static str,
     icon: Icon,
     label: &'static str,
+    key: &'static str,
     handle: &FocusHandle,
     run: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
@@ -278,6 +299,14 @@ fn action(
                 .text_color(theme::COLOR_INK_2)
                 .group_hover(id, |style| style.text_color(theme::COLOR_INK))
                 .child(label),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(theme::TEXT_META)
+                .line_height(theme::LEADING_LABEL)
+                .text_color(theme::COLOR_FAINT)
+                .child(key),
         )
 }
 
