@@ -1,5 +1,7 @@
 // https://app.paper.design/file/01M9KXSZTZJCSFPMXKHQN434RN/PaC/aGRD
 
+use std::time::{Duration, Instant};
+
 use gpui::{
     AccessibleAction, AnyElement, App, Bounds, BoxShadow, Corners, CursorStyle, Decorations, Div,
     IntoElement, MouseButton, Pixels, RenderOnce, ResizeEdge, Role, Stateful, Tiling,
@@ -15,6 +17,7 @@ pub(crate) const CONTROLS_HEIGHT: Pixels = px(14.);
 const DOT: Pixels = px(12.);
 const MARGIN: Pixels = theme::SPACING_2_5;
 const CORNER_GRIP: Pixels = theme::SPACING_TICK;
+const FIRST_PRESS_LASTS: Duration = Duration::from_secs(1);
 const CONTROLS: &str = "window-controls";
 
 pub(crate) fn options(bounds: Bounds<Pixels>) -> WindowOptions {
@@ -248,17 +251,23 @@ impl RenderOnce for TitleStrip {
             .right_0()
             .h(self.sheet_top.unwrap_or(theme::SPACING_TITLE_AREA))
             .window_control_area(WindowControlArea::Drag);
-        let strip = if cfg!(target_os = "windows") {
+        if cfg!(target_os = "windows") {
             strip
         } else {
             drags_the_window(strip, window, cx)
-        };
-        strip.child(controls(self.sheet_top.is_some(), window.window_controls()))
+        }
     }
+}
+
+fn double_clicked(click_count: usize, first_press: Option<Instant>, now: Instant) -> bool {
+    click_count == 2
+        && first_press.is_some_and(|first| now.duration_since(first) < FIRST_PRESS_LASTS)
 }
 
 fn drags_the_window(strip: Stateful<Div>, window: &mut Window, cx: &mut App) -> Stateful<Div> {
     let pressed = window.use_keyed_state("title-strip-pressed", cx, |_, _| false);
+    let first_press = window.use_keyed_state("title-strip-first-press", cx, |_, _| None);
+    let record_first_press = first_press.clone();
     let set_pressed = |value: bool| {
         let pressed = pressed.clone();
         move |cx: &mut App| pressed.update(cx, |pressed, _| *pressed = value)
@@ -266,7 +275,12 @@ fn drags_the_window(strip: Stateful<Div>, window: &mut Window, cx: &mut App) -> 
     let (press, release, release_outside) =
         (set_pressed(true), set_pressed(false), set_pressed(false));
     strip
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| press(cx))
+        .on_mouse_down(MouseButton::Left, move |event, _, cx| {
+            press(cx);
+            if event.click_count == 1 {
+                record_first_press.update(cx, |first, _| *first = Some(Instant::now()));
+            }
+        })
         .on_mouse_up(MouseButton::Left, move |_, _, cx| release(cx))
         .on_mouse_up_out(MouseButton::Left, move |_, _, cx| release_outside(cx))
         .on_mouse_move(move |event, window, cx| {
@@ -275,8 +289,9 @@ fn drags_the_window(strip: Stateful<Div>, window: &mut Window, cx: &mut App) -> 
                 window.start_window_move();
             }
         })
-        .on_click(|event, window, _| {
-            if event.click_count() != 2 {
+        .on_click(move |event, window, cx| {
+            let first_press = *first_press.read(cx);
+            if !double_clicked(event.click_count(), first_press, Instant::now()) {
                 return;
             }
             if cfg!(target_os = "macos") {
@@ -292,7 +307,7 @@ fn drags_the_window(strip: Stateful<Div>, window: &mut Window, cx: &mut App) -> 
         })
 }
 
-fn controls(under_scrim: bool, supported: WindowControls) -> impl IntoElement {
+pub(crate) fn controls(under_scrim: bool, supported: WindowControls) -> impl IntoElement {
     div()
         .id(CONTROLS)
         .group(CONTROLS)
@@ -428,5 +443,14 @@ mod tests {
     fn a_window_snapped_to_one_side_resizes_only_from_its_free_edge() {
         assert_eq!(corner_radii(SNAPPED_LEFT), Corners::default());
         assert_eq!(resizable(SNAPPED_LEFT), [ResizeEdge::Right]);
+    }
+
+    #[test]
+    fn a_double_click_counts_only_when_the_strip_took_its_first_press() {
+        let now = Instant::now();
+        assert!(double_clicked(2, Some(now), now));
+        assert!(!double_clicked(1, Some(now), now));
+        assert!(!double_clicked(2, None, now));
+        assert!(!double_clicked(2, Some(now), now + FIRST_PRESS_LASTS));
     }
 }

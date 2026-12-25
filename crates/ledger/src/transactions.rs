@@ -23,6 +23,23 @@ pub struct StoredTransaction {
     pub transaction: Transaction,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct TransactionFilter {
+    pub account: Option<AccountId>,
+}
+
+impl TransactionFilter {
+    pub fn everything() -> Self {
+        TransactionFilter::default()
+    }
+
+    pub fn account(account: AccountId) -> Self {
+        TransactionFilter {
+            account: Some(account),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransactionCursor {
     posted: Date,
@@ -38,12 +55,12 @@ pub struct TransactionPage {
 impl Ledger {
     pub fn list_transactions(
         &self,
-        account: Option<AccountId>,
+        filter: &TransactionFilter,
         after: Option<TransactionCursor>,
         page_size: usize,
     ) -> Result<(Revision, TransactionPage)> {
         let page_size = page_size.clamp(1, MAX_PAGE_SIZE);
-        self.read_with_revision(|conn| page(conn, account, after, page_size))
+        self.read_with_revision(|conn| page(conn, filter, after, page_size))
     }
 
     pub fn has_transactions(&self) -> Result<(Revision, bool)> {
@@ -161,11 +178,11 @@ fn duplicate_fingerprint(error: rusqlite::Error, index: usize, transaction: &Tra
 
 fn page(
     conn: &Connection,
-    account: Option<AccountId>,
+    filter: &TransactionFilter,
     after: Option<TransactionCursor>,
     page_size: usize,
 ) -> Result<TransactionPage> {
-    let (sql, values) = page_query(account, after, page_size);
+    let (sql, values) = page_query(filter, after, page_size);
     let mut statement = conn.prepare_cached(&sql)?;
     let rows = statement.query_map(rusqlite::params_from_iter(values), stored_transaction)?;
     let mut transactions = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -182,31 +199,31 @@ fn page(
 }
 
 fn page_query(
-    account: Option<AccountId>,
+    filter: &TransactionFilter,
     after: Option<TransactionCursor>,
     page_size: usize,
 ) -> (String, Vec<rusqlite::types::Value>) {
     use rusqlite::types::Value;
 
-    let mut filters = Vec::new();
+    let mut conditions = Vec::new();
     let mut values = Vec::new();
-    if let Some(account) = account {
+    if let Some(account) = filter.account {
         values.push(Value::Integer(account.0));
-        filters.push(format!("t.account_id = ?{}", values.len()));
+        conditions.push(format!("t.account_id = ?{}", values.len()));
     }
     if let Some(after) = after {
         values.push(Value::Text(after.posted.to_iso_string()));
         values.push(Value::Integer(after.id));
-        filters.push(format!(
+        conditions.push(format!(
             "(t.posted, t.id) < (?{}, ?{})",
             values.len() - 1,
             values.len()
         ));
     }
-    let filter = if filters.is_empty() {
+    let conditions = if conditions.is_empty() {
         String::new()
     } else {
-        format!("WHERE {}", filters.join(" AND "))
+        format!("WHERE {}", conditions.join(" AND "))
     };
     let limit = i64::try_from(page_size + 1).expect("page size is at most MAX_PAGE_SIZE");
     values.push(Value::Integer(limit));
@@ -215,7 +232,7 @@ fn page_query(
                 t.payee, t.memo, t.fingerprint, t.bank_transaction_id, t.category_id
          FROM transactions AS t
          CROSS JOIN accounts AS a ON a.id = t.account_id
-         {filter}
+         {conditions}
          ORDER BY t.posted DESC, t.id DESC
          LIMIT ?{}",
         values.len()
@@ -288,13 +305,13 @@ mod tests {
 
     fn every_page(
         ledger: &Ledger,
-        account: Option<AccountId>,
+        filter: &TransactionFilter,
         page_size: usize,
     ) -> Vec<StoredTransaction> {
         let mut all = Vec::new();
         let mut after = None;
         loop {
-            let (_, page) = ledger.list_transactions(account, after, page_size).unwrap();
+            let (_, page) = ledger.list_transactions(filter, after, page_size).unwrap();
             assert!(page.transactions.len() <= page_size);
             all.extend(page.transactions);
             match page.next {
@@ -320,7 +337,9 @@ mod tests {
 
             let ids = insert(&ledger, account, std::slice::from_ref(&coffee));
 
-            let (_, page) = ledger.list_transactions(None, None, 10).unwrap();
+            let (_, page) = ledger
+                .list_transactions(&TransactionFilter::everything(), None, 10)
+                .unwrap();
             assert_eq!(
                 page,
                 TransactionPage {
@@ -380,7 +399,7 @@ mod tests {
             ),
             "{result:?}"
         );
-        assert!(every_page(&ledger, None, 10).is_empty());
+        assert!(every_page(&ledger, &TransactionFilter::everything(), 10).is_empty());
     }
 
     #[test]
@@ -412,7 +431,7 @@ mod tests {
             insert(&ledger, account, &[transaction(day(1), -1, "GBP", "a")]);
 
             let (_, page) = ledger
-                .list_transactions(Some(AccountId(42)), None, 10)
+                .list_transactions(&TransactionFilter::account(AccountId(42)), None, 10)
                 .unwrap();
 
             assert_eq!(
@@ -492,8 +511,14 @@ mod tests {
             savings,
             &[transaction(day(1), -450, "GBP", "same")],
         );
-        assert_eq!(every_page(&ledger, Some(everyday), 10).len(), 2);
-        assert_eq!(every_page(&ledger, Some(savings), 10).len(), 1);
+        assert_eq!(
+            every_page(&ledger, &TransactionFilter::account(everyday), 10).len(),
+            2
+        );
+        assert_eq!(
+            every_page(&ledger, &TransactionFilter::account(savings), 10).len(),
+            1
+        );
     }
 
     fn insert_ignoring_failure(
@@ -512,7 +537,7 @@ mod tests {
     }
 
     fn fingerprints(ledger: &Ledger) -> Vec<String> {
-        let mut found: Vec<_> = every_page(ledger, None, 50)
+        let mut found: Vec<_> = every_page(ledger, &TransactionFilter::everything(), 50)
             .into_iter()
             .map(|s| s.transaction.fingerprint.as_str().to_owned())
             .collect();
@@ -740,7 +765,7 @@ mod tests {
         );
 
         let listed = |account| -> Vec<String> {
-            every_page(&ledger, Some(account), 2)
+            every_page(&ledger, &TransactionFilter::account(account), 2)
                 .into_iter()
                 .map(|stored| stored.transaction.payee)
                 .collect()
@@ -769,7 +794,7 @@ mod tests {
             matches!(result, Err(Error::DuplicateFingerprint { index: 1, .. })),
             "{result:?}"
         );
-        assert!(every_page(&ledger, None, 10).is_empty());
+        assert!(every_page(&ledger, &TransactionFilter::everything(), 10).is_empty());
     }
 
     #[test]
@@ -820,7 +845,10 @@ mod tests {
                 "{case}: {result:?}"
             );
         }
-        assert_eq!(every_page(&ledger, None, 10).len(), 1);
+        assert_eq!(
+            every_page(&ledger, &TransactionFilter::everything(), 10).len(),
+            1
+        );
     }
 
     #[test]
@@ -844,7 +872,7 @@ mod tests {
         ids.extend(insert(&ledger, savings, &rows("savings")));
 
         for page_size in [1, 7, 120, 1_000] {
-            let all = every_page(&ledger, None, page_size);
+            let all = every_page(&ledger, &TransactionFilter::everything(), page_size);
             assert_eq!(all.len(), 240, "page size {page_size}");
             let keys: Vec<_> = all.iter().map(|s| (s.transaction.posted, s.id)).collect();
             let mut expected = keys.clone();
@@ -858,20 +886,25 @@ mod tests {
             stored.sort();
             assert_eq!(seen, stored, "page size {page_size}");
 
-            let one = every_page(&ledger, Some(savings), page_size);
+            let one = every_page(&ledger, &TransactionFilter::account(savings), page_size);
             assert_eq!(one.len(), 120);
             assert!(one.iter().all(|s| s.account == savings));
             let filtered: Vec<_> = all.into_iter().filter(|s| s.account == savings).collect();
             assert_eq!(one, filtered, "page size {page_size}");
         }
 
-        assert_eq!(every_page(&ledger, None, 9), every_page(&ledger, None, 9));
+        assert_eq!(
+            every_page(&ledger, &TransactionFilter::everything(), 9),
+            every_page(&ledger, &TransactionFilter::everything(), 9)
+        );
     }
 
     #[test]
     fn an_empty_ledger_has_one_empty_page() {
         let ledger = Ledger::open_in_memory().unwrap();
-        let (_, page) = ledger.list_transactions(None, None, 50).unwrap();
+        let (_, page) = ledger
+            .list_transactions(&TransactionFilter::everything(), None, 50)
+            .unwrap();
         assert_eq!(
             page,
             TransactionPage {
@@ -890,11 +923,15 @@ mod tests {
             .collect();
         insert(&ledger, account, &rows);
 
-        let (_, page) = ledger.list_transactions(None, None, 0).unwrap();
+        let (_, page) = ledger
+            .list_transactions(&TransactionFilter::everything(), None, 0)
+            .unwrap();
         assert_eq!(page.transactions.len(), 1);
         assert!(page.next.is_some());
 
-        let (_, page) = ledger.list_transactions(None, None, usize::MAX).unwrap();
+        let (_, page) = ledger
+            .list_transactions(&TransactionFilter::everything(), None, usize::MAX)
+            .unwrap();
         assert_eq!(page.transactions.len(), MAX_PAGE_SIZE);
         assert!(page.next.is_some());
     }
@@ -904,13 +941,17 @@ mod tests {
         let file = TempLedger::new();
         for ledger in [file.ledger.clone(), Ledger::open_in_memory().unwrap()] {
             let account = create_account(&ledger, "Everyday", "GBP");
-            let (revision, _) = ledger.list_transactions(None, None, 10).unwrap();
+            let (revision, _) = ledger
+                .list_transactions(&TransactionFilter::everything(), None, 10)
+                .unwrap();
             assert_eq!(revision, ledger.revision().unwrap());
 
             insert(&ledger, account, &[transaction(day(1), 1, "GBP", "a")]);
 
             assert_ne!(revision, ledger.revision().unwrap());
-            let (after, page) = ledger.list_transactions(None, None, 10).unwrap();
+            let (after, page) = ledger
+                .list_transactions(&TransactionFilter::everything(), None, 10)
+                .unwrap();
             assert_eq!(after, ledger.revision().unwrap());
             assert_eq!(page.transactions.len(), 1);
         }
@@ -982,9 +1023,12 @@ mod tests {
             posted: day(49),
             id: i64::MAX,
         };
-        for account in [None, Some(accounts[1])] {
+        for filter in [
+            TransactionFilter::everything(),
+            TransactionFilter::account(accounts[1]),
+        ] {
             for after in [None, Some(deep)] {
-                let (sql, values) = page_query(account, after, 100);
+                let (sql, values) = page_query(&filter, after, 100);
                 let plan: Vec<String> = ledger
                     .read(|conn| {
                         let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
@@ -993,26 +1037,26 @@ mod tests {
                         Ok(rows.collect::<rusqlite::Result<_>>()?)
                     })
                     .unwrap();
-                let index = match account {
+                let index = match filter.account {
                     Some(_) => "transactions_account_posted",
                     None => "transactions_posted",
                 };
                 let walk = plan
                     .iter()
                     .find(|step| step.contains(&format!("USING INDEX {index}")))
-                    .unwrap_or_else(|| panic!("{account:?} {after:?} misses {index}: {plan:?}"));
+                    .unwrap_or_else(|| panic!("{filter:?} {after:?} misses {index}: {plan:?}"));
                 assert!(
                     !plan.iter().any(|step| step.contains("TEMP B-TREE")),
-                    "{account:?} {after:?} sorts: {plan:?}"
+                    "{filter:?} {after:?} sorts: {plan:?}"
                 );
                 if after.is_some() {
                     assert!(
                         walk.starts_with("SEARCH") && walk.contains("posted<"),
-                        "{account:?} doesn't seek on posted after a cursor: {plan:?}"
+                        "{filter:?} doesn't seek on posted after a cursor: {plan:?}"
                     );
                 }
 
-                let (_, page) = ledger.list_transactions(account, after, 100).unwrap();
+                let (_, page) = ledger.list_transactions(&filter, after, 100).unwrap();
                 assert_eq!(page.transactions.len(), 100);
             }
         }
@@ -1033,7 +1077,7 @@ mod tests {
             })
             .unwrap();
 
-        let result = ledger.list_transactions(None, None, 10);
+        let result = ledger.list_transactions(&TransactionFilter::everything(), None, 10);
         assert!(
             matches!(
                 result,

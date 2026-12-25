@@ -597,6 +597,8 @@ mod tests {
         Account, AccountKind, AmountColumns, DateOrder, DecimalSeparator, Money, MoneyOut,
     };
 
+    use stacktite_ledger::TransactionFilter;
+
     use super::*;
 
     const THIS_YEAR: u16 = 2026;
@@ -814,7 +816,9 @@ mod tests {
         let before = ledger.revision().unwrap();
         let committed = commit(&ledger, &again).unwrap();
         assert_eq!(committed.added, 0);
-        let (_, page) = ledger.list_transactions(Some(id), None, 100).unwrap();
+        let (_, page) = ledger
+            .list_transactions(&TransactionFilter::account(id), None, 100)
+            .unwrap();
         assert_eq!(page.transactions.len(), 3);
         assert_ne!(ledger.revision().unwrap(), before);
     }
@@ -1108,7 +1112,9 @@ mod tests {
     }
 
     fn stored(ledger: &Ledger, id: AccountId, payee: &str) -> usize {
-        let (_, page) = ledger.list_transactions(Some(id), None, 100).unwrap();
+        let (_, page) = ledger
+            .list_transactions(&TransactionFilter::account(id), None, 100)
+            .unwrap();
         page.transactions
             .iter()
             .filter(|stored| stored.transaction.payee == payee)

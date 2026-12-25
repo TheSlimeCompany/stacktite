@@ -185,7 +185,11 @@ fn the_database_agrees_for_every_history_of_two_transactions() {
         };
         let check = || {
             let (_, page) = ledger
-                .list_transactions(Some(account), None, crate::MAX_PAGE_SIZE)
+                .list_transactions(
+                    &crate::TransactionFilter::account(account),
+                    None,
+                    crate::MAX_PAGE_SIZE,
+                )
                 .unwrap();
             let rows = page.transactions.iter().map(|stored| &stored.transaction);
             check_holds_what_the_files_describe(

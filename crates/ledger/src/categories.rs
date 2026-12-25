@@ -210,7 +210,9 @@ mod tests {
     }
 
     fn category_of(ledger: &Ledger, transaction: TransactionId) -> Option<CategoryId> {
-        let (_, page) = ledger.list_transactions(None, None, 500).unwrap();
+        let (_, page) = ledger
+            .list_transactions(&crate::TransactionFilter::everything(), None, 500)
+            .unwrap();
         page.transactions
             .into_iter()
             .find(|t| t.id == transaction)

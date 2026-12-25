@@ -1,6 +1,9 @@
 use stacktite_core::{Currency, Money, ParseAmountError};
+use stacktite_ledger::Figure;
 
 pub const MINUS: char = '\u{2212}';
+
+const TOO_LARGE: &str = "Too large";
 
 pub fn symbol(currency: Currency) -> Option<&'static str> {
     match currency.code() {
@@ -40,6 +43,28 @@ pub fn format(money: Money) -> String {
         text.push_str(fraction);
     }
     text
+}
+
+pub fn format_figure(figure: Figure) -> String {
+    match figure {
+        Figure::Exact(money) => format(money),
+        Figure::TooLarge(_) => TOO_LARGE.to_owned(),
+    }
+}
+
+pub fn format_figure_unsigned(figure: Figure) -> String {
+    match figure {
+        Figure::Exact(money) => format_unsigned(money),
+        Figure::TooLarge(_) => TOO_LARGE.to_owned(),
+    }
+}
+
+pub fn format_unsigned(money: Money) -> String {
+    let signed = format(money);
+    match signed.strip_prefix(MINUS) {
+        Some(unsigned) => unsigned.to_owned(),
+        None => signed,
+    }
 }
 
 pub(crate) fn group(whole: &str) -> String {
@@ -155,6 +180,18 @@ mod tests {
     fn writes_money_out_with_a_true_minus_before_the_symbol() {
         assert_eq!(format(money(-120_462, "GBP")), "\u{2212}£1,204.62");
         assert_eq!(format(money(-1, "GBP")), "\u{2212}£0.01");
+    }
+
+    #[test]
+    fn an_unsigned_amount_drops_only_the_minus() {
+        assert_eq!(format_unsigned(money(-182_640, "GBP")), "£1,826.40");
+        assert_eq!(format_unsigned(money(-1_234, "KWD")), "KWD 1.234");
+        assert_eq!(format_unsigned(money(500, "JPY")), "¥500");
+        assert_eq!(format_unsigned(money(0, "GBP")), "£0.00");
+        assert_eq!(
+            format_unsigned(money(i64::MIN, "GBP")),
+            "£92,233,720,368,547,758.08"
+        );
     }
 
     #[test]
