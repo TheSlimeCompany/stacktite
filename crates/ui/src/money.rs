@@ -1,6 +1,9 @@
 use stacktite_core::{Currency, Money, ParseAmountError};
+use stacktite_ledger::Figure;
 
 pub const MINUS: char = '\u{2212}';
+
+const TOO_LARGE: &str = "Too large";
 
 pub fn symbol(currency: Currency) -> Option<&'static str> {
     match currency.code() {
@@ -40,6 +43,20 @@ pub fn format(money: Money) -> String {
         text.push_str(fraction);
     }
     text
+}
+
+pub fn format_figure(figure: Figure) -> String {
+    match figure {
+        Figure::Exact(money) => format(money),
+        Figure::TooLarge(_) => TOO_LARGE.to_owned(),
+    }
+}
+
+pub fn format_figure_unsigned(figure: Figure) -> String {
+    match figure {
+        Figure::Exact(money) => format_unsigned(money),
+        Figure::TooLarge(_) => TOO_LARGE.to_owned(),
+    }
 }
 
 pub fn format_unsigned(money: Money) -> String {

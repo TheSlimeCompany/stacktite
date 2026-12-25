@@ -106,7 +106,7 @@ impl Model {
                 id: entry.id,
                 name: entry.account.name().to_owned().into(),
                 detail: detail(&entry.account),
-                balance: money::format(entry.balance).into(),
+                balance: money::format_figure(entry.balance).into(),
             })
             .collect();
         let one_currency = balances.totals.len() == 1;
@@ -126,7 +126,7 @@ impl Model {
                 };
                 TotalRow {
                     label: label.into(),
-                    total: money::format(total.total).into(),
+                    total: money::format_figure(total.total).into(),
                 }
             })
             .collect();
@@ -1040,6 +1040,18 @@ mod tests {
                 total: "£1,500.00".into(),
             }]
         );
+    }
+
+    #[test]
+    fn a_total_too_large_to_hold_says_so_and_the_rows_keep_their_balances() {
+        let ledger = ledger_with(&[
+            ("A", AccountKind::Current, "JPY", Some(i64::MAX)),
+            ("B", AccountKind::Current, "JPY", Some(1)),
+        ]);
+        let model = model(&ledger);
+        assert_eq!(model.totals[0].total, "Too large");
+        assert_eq!(model.rows[0].balance, "¥9,223,372,036,854,775,807");
+        assert_eq!(model.rows[1].balance, "¥1");
     }
 
     #[test]

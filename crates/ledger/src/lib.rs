@@ -6,7 +6,8 @@ mod migrations;
 mod transactions;
 
 pub use accounts::{
-    AccountBalance, AccountBalances, AccountFigures, AccountId, CurrencyTotal, StoredAccount,
+    AccountBalance, AccountBalances, AccountFigures, AccountId, CurrencyTotal, Figure,
+    StoredAccount,
 };
 pub use categories::{CategoryId, StoredCategory};
 pub use import::{
@@ -58,8 +59,6 @@ pub enum Error {
     CategoryInUse { name: String, transactions: usize },
     #[error("there is no transaction with id {0}")]
     UnknownTransaction(TransactionId),
-    #[error("a balance in {0} is too large to hold")]
-    BalanceOverflow(stacktite_core::Currency),
     #[error(
         "transaction {index} of the batch is in {transaction}, \
          but its account is in {account}"

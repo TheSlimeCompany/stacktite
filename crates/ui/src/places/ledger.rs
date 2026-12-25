@@ -128,9 +128,9 @@ impl Figures {
         Figures {
             name: account.name().to_owned().into(),
             detail: accounts::detail(account),
-            balance: money::format(figures.account.balance).into(),
-            money_in: money::format(figures.money_in).into(),
-            money_out: money::format_unsigned(figures.money_out).into(),
+            balance: money::format_figure(figures.account.balance).into(),
+            money_in: money::format_figure(figures.money_in).into(),
+            money_out: money::format_figure_unsigned(figures.money_out).into(),
             last_import: figures
                 .last_import
                 .map_or("Never".into(), |on| date_label(on, this_year).into()),

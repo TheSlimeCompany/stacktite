@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use stacktite_core::{Account, AccountKind, Currency, Date, Money, OpeningBalance};
@@ -20,17 +22,39 @@ pub struct StoredAccount {
     pub account: Account,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Figure {
+    Exact(Money),
+    TooLarge(Currency),
+}
+
+impl Figure {
+    fn from_sum(minor: i128, currency: Currency) -> Self {
+        match i64::try_from(minor) {
+            Ok(minor) => Figure::Exact(Money::from_minor(minor, currency)),
+            Err(_) => Figure::TooLarge(currency),
+        }
+    }
+
+    pub fn currency(self) -> Currency {
+        match self {
+            Figure::Exact(money) => money.currency(),
+            Figure::TooLarge(currency) => currency,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountBalance {
     pub id: AccountId,
     pub account: Account,
-    pub balance: Money,
+    pub balance: Figure,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CurrencyTotal {
     pub accounts: usize,
-    pub total: Money,
+    pub total: Figure,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -42,8 +66,8 @@ pub struct AccountBalances {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccountFigures {
     pub account: AccountBalance,
-    pub money_in: Money,
-    pub money_out: Money,
+    pub money_in: Figure,
+    pub money_out: Figure,
     pub last_import: Option<Date>,
 }
 
@@ -72,113 +96,112 @@ impl Ledger {
         self.read_with_revision(|conn: &Connection| {
             let mut statement = conn.prepare(&format!(
                 "SELECT a.id, a.name, a.kind, a.currency,
-                        a.opening_balance_minor, a.opening_balance_on,
-                        (SELECT SUM(t.amount_minor)
-                         FROM transactions t
-                         WHERE t.account_id = a.id AND {COUNTS_TOWARDS_BALANCE})
+                        a.opening_balance_minor, a.opening_balance_on, {}
                  FROM accounts a
-                 ORDER BY a.name_key, a.id"
+                 LEFT JOIN transactions t ON t.account_id = a.id AND {COUNTS_TOWARDS_BALANCE}
+                 GROUP BY a.id
+                 ORDER BY a.name_key, a.id",
+                exact_sum("t.amount_minor")
             ))?;
             let rows = statement.query_map([], |row| {
-                Ok((stored_account(row)?, row.get::<_, Option<i64>>(6)?))
+                let stored = stored_account(row)?;
+                let minor = balance_minor(&stored.account, read_sum(row, 6)?);
+                Ok((stored, minor))
             })?;
             let mut accounts = Vec::new();
+            let mut totals: BTreeMap<String, (Currency, usize, i128)> = BTreeMap::new();
             for row in rows {
-                let (stored, sum) = row?;
-                accounts.push(with_balance(stored, sum.unwrap_or(0))?);
+                let (stored, minor) = row?;
+                let currency = stored.account.currency();
+                let (_, count, sum) = totals
+                    .entry(currency.code().to_owned())
+                    .or_insert((currency, 0, 0));
+                *count += 1;
+                *sum += minor;
+                accounts.push(with_balance(stored, minor));
             }
-            let totals = totals(&accounts)?;
+            let totals = totals
+                .into_values()
+                .map(|(currency, accounts, sum)| CurrencyTotal {
+                    accounts,
+                    total: Figure::from_sum(sum, currency),
+                })
+                .collect();
             Ok(AccountBalances { accounts, totals })
         })
     }
 
     pub fn account_figures(&self, account: AccountId) -> Result<(Revision, AccountFigures)> {
         self.read_with_revision(|conn: &Connection| {
-            let (stored, balance, money_in, money_out, last_import) = conn
-                .query_row(
-                    &format!(
-                        "SELECT a.id, a.name, a.kind, a.currency,
-                                a.opening_balance_minor, a.opening_balance_on,
-                                SUM(CASE WHEN {COUNTS_TOWARDS_BALANCE} THEN t.amount_minor END),
-                                SUM(max(t.amount_minor, 0)),
-                                SUM(min(t.amount_minor, 0)),
-                                (SELECT date(i.imported_at, 'localtime')
-                                 FROM imports i
-                                 WHERE i.account_id = a.id
-                                 ORDER BY i.id DESC
-                                 LIMIT 1)
-                         FROM accounts a
-                         LEFT JOIN transactions t ON t.account_id = a.id
-                         WHERE a.id = ?1
-                         GROUP BY a.id"
-                    ),
-                    [account.0],
-                    |row| {
-                        let sum = |column| -> rusqlite::Result<i64> {
-                            Ok(row.get::<_, Option<i64>>(column)?.unwrap_or(0))
-                        };
-                        let last_import = row
-                            .get::<_, Option<String>>(9)?
-                            .map(|on| Date::from_iso(&on))
-                            .transpose()
-                            .map_err(|e| {
-                                rusqlite::Error::FromSqlConversionFailure(9, Type::Text, e.into())
-                            })?;
-                        Ok((stored_account(row)?, sum(6)?, sum(7)?, sum(8)?, last_import))
-                    },
-                )
-                .optional()?
-                .ok_or(Error::UnknownAccount(account))?;
-            let currency = stored.account.currency();
-            Ok(AccountFigures {
-                account: with_balance(stored, balance)?,
-                money_in: Money::from_minor(money_in, currency),
-                money_out: Money::from_minor(money_out, currency),
-                last_import,
-            })
+            conn.query_row(
+                &format!(
+                    "SELECT a.id, a.name, a.kind, a.currency,
+                            a.opening_balance_minor, a.opening_balance_on,
+                            {}, {}, {},
+                            (SELECT date(i.imported_at, 'localtime')
+                             FROM imports i
+                             WHERE i.account_id = a.id
+                             ORDER BY i.id DESC
+                             LIMIT 1)
+                     FROM accounts a
+                     LEFT JOIN transactions t ON t.account_id = a.id
+                     WHERE a.id = ?1
+                     GROUP BY a.id",
+                    exact_sum(&format!(
+                        "CASE WHEN {COUNTS_TOWARDS_BALANCE} THEN t.amount_minor END"
+                    )),
+                    exact_sum("max(t.amount_minor, 0)"),
+                    exact_sum("min(t.amount_minor, 0)"),
+                ),
+                [account.0],
+                |row| {
+                    let stored = stored_account(row)?;
+                    let currency = stored.account.currency();
+                    let minor = balance_minor(&stored.account, read_sum(row, 6)?);
+                    let last_import = row
+                        .get::<_, Option<String>>(12)?
+                        .map(|on| Date::from_iso(&on))
+                        .transpose()
+                        .map_err(|e| {
+                            rusqlite::Error::FromSqlConversionFailure(12, Type::Text, e.into())
+                        })?;
+                    Ok(AccountFigures {
+                        account: with_balance(stored, minor),
+                        money_in: Figure::from_sum(read_sum(row, 8)?, currency),
+                        money_out: Figure::from_sum(read_sum(row, 10)?, currency),
+                        last_import,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or(Error::UnknownAccount(account))
         })
     }
 }
 
-fn with_balance(stored: StoredAccount, sum: i64) -> Result<AccountBalance> {
-    let currency = stored.account.currency();
-    let opening = stored
-        .account
-        .opening_balance()
-        .map_or(0, |opening| opening.amount.minor());
-    let minor = opening
-        .checked_add(sum)
-        .ok_or(Error::BalanceOverflow(currency))?;
-    Ok(AccountBalance {
-        id: stored.id,
-        account: stored.account,
-        balance: Money::from_minor(minor, currency),
-    })
+fn exact_sum(minor: &str) -> String {
+    format!("SUM(({minor}) >> 32), SUM(({minor}) & 0xFFFFFFFF)")
 }
 
-fn totals(accounts: &[AccountBalance]) -> Result<Vec<CurrencyTotal>> {
-    let mut totals: Vec<CurrencyTotal> = Vec::new();
-    for account in accounts {
-        let currency = account.balance.currency();
-        match totals
-            .iter_mut()
-            .find(|total| total.total.currency() == currency)
-        {
-            Some(total) => {
-                total.accounts += 1;
-                total.total = total
-                    .total
-                    .checked_add(account.balance)
-                    .map_err(|_| Error::BalanceOverflow(currency))?;
-            }
-            None => totals.push(CurrencyTotal {
-                accounts: 1,
-                total: account.balance,
-            }),
-        }
+fn read_sum(row: &Row<'_>, column: usize) -> rusqlite::Result<i128> {
+    let high: Option<i64> = row.get(column)?;
+    let low: Option<i64> = row.get(column + 1)?;
+    Ok((i128::from(high.unwrap_or(0)) << 32) + i128::from(low.unwrap_or(0)))
+}
+
+fn balance_minor(account: &Account, sum: i128) -> i128 {
+    let opening = account
+        .opening_balance()
+        .map_or(0, |opening| opening.amount.minor());
+    i128::from(opening) + sum
+}
+
+fn with_balance(stored: StoredAccount, minor: i128) -> AccountBalance {
+    AccountBalance {
+        id: stored.id,
+        balance: Figure::from_sum(minor, stored.account.currency()),
+        account: stored.account,
     }
-    totals.sort_by(|a, b| a.total.currency().code().cmp(b.total.currency().code()));
-    Ok(totals)
 }
 
 pub(crate) struct NewAccount<'a> {
@@ -759,6 +782,17 @@ mod tests {
         Account::new(name, AccountKind::Current, c, Some(opening)).unwrap()
     }
 
+    fn exact(figure: Figure) -> Money {
+        match figure {
+            Figure::Exact(money) => money,
+            Figure::TooLarge(currency) => panic!("a figure in {currency} is too large"),
+        }
+    }
+
+    fn minor(figure: Figure) -> i64 {
+        exact(figure).minor()
+    }
+
     fn balances(ledger: &Ledger) -> AccountBalances {
         ledger.list_account_balances().unwrap().1
     }
@@ -787,7 +821,7 @@ mod tests {
         assert_eq!(listed.accounts.len(), 1);
         assert_eq!(listed.accounts[0].id, id);
         assert_eq!(
-            listed.accounts[0].balance,
+            exact(listed.accounts[0].balance),
             Money::from_minor(100_000 - 1_250 + 300, currency("GBP"))
         );
     }
@@ -803,7 +837,7 @@ mod tests {
         let listed = balances(&ledger);
         assert_eq!(listed.accounts[0].account.opening_balance(), None);
         assert_eq!(
-            listed.accounts[0].balance,
+            exact(listed.accounts[0].balance),
             Money::from_minor(1_900, currency("GBP"))
         );
     }
@@ -818,7 +852,7 @@ mod tests {
             .create_account(&account("Wallet", AccountKind::Cash, "GBP"))
             .unwrap();
         let listed = balances(&ledger);
-        let figures: Vec<i64> = listed.accounts.iter().map(|a| a.balance.minor()).collect();
+        let figures: Vec<i64> = listed.accounts.iter().map(|a| minor(a.balance)).collect();
         assert_eq!(figures, [-12_345, 0]);
     }
 
@@ -839,7 +873,8 @@ mod tests {
         let figures: Vec<String> = listed
             .accounts
             .iter()
-            .map(|a| format!("{} {}", a.balance.currency(), a.balance.to_decimal_string()))
+            .map(|a| exact(a.balance))
+            .map(|balance| format!("{} {}", balance.currency(), balance.to_decimal_string()))
             .collect();
         assert_eq!(figures, ["JPY 999", "KWD 0.999"]);
     }
@@ -869,44 +904,90 @@ mod tests {
             [
                 CurrencyTotal {
                     accounts: 1,
-                    total: Money::from_minor(1_000, currency("EUR")),
+                    total: Figure::Exact(Money::from_minor(1_000, currency("EUR"))),
                 },
                 CurrencyTotal {
                     accounts: 2,
-                    total: Money::from_minor(120_000, currency("GBP")),
+                    total: Figure::Exact(Money::from_minor(120_000, currency("GBP"))),
                 },
             ]
         );
     }
 
     #[test]
-    fn a_balance_too_large_to_hold_is_an_error_not_a_wrong_figure() {
+    fn a_balance_too_large_to_hold_is_marked_and_leaves_other_accounts_alone() {
         let ledger = Ledger::open_in_memory().unwrap();
-        account_with(
+        let gbp = currency("GBP");
+        let opening = account_with(
             &ledger,
-            &with_opening("Huge", "GBP", i64::MAX, "2026-01-01"),
+            &with_opening("A opening", "GBP", i64::MAX, "2026-01-01"),
             &[("2026-02-01", 1)],
         );
-        let result = ledger.list_account_balances();
-        assert!(
-            matches!(result, Err(Error::BalanceOverflow(c)) if c == currency("GBP")),
-            "{result:?}"
+        let summed = account_with(
+            &ledger,
+            &account("B summed", AccountKind::Cash, "GBP"),
+            &[("2026-02-01", i64::MIN), ("2026-02-02", -1)],
         );
+        account_with(
+            &ledger,
+            &account("C fine", AccountKind::Cash, "EUR"),
+            &[("2026-02-01", -450)],
+        );
+
+        let listed = balances(&ledger);
+        let shown: Vec<Figure> = listed.accounts.iter().map(|a| a.balance).collect();
+        let fine = Figure::Exact(Money::from_minor(-450, currency("EUR")));
+        assert_eq!(shown, [Figure::TooLarge(gbp), Figure::TooLarge(gbp), fine]);
+        assert_eq!(listed.totals[0].total, fine);
+
+        assert_eq!(
+            figures(&ledger, opening).account.balance,
+            Figure::TooLarge(gbp)
+        );
+        let summed = figures(&ledger, summed);
+        assert_eq!(summed.account.balance, Figure::TooLarge(gbp));
+        assert_eq!(summed.money_in, Figure::Exact(Money::from_minor(0, gbp)));
+        assert_eq!(summed.money_out, Figure::TooLarge(gbp));
     }
 
     #[test]
-    fn a_total_too_large_to_hold_is_an_error_not_a_wrong_figure() {
+    fn a_sum_that_overflows_on_the_way_but_fits_at_the_end_is_exact() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let gbp = currency("GBP");
+        let id = account_with(
+            &ledger,
+            &account("Everyday", AccountKind::Current, "GBP"),
+            &[
+                ("2026-02-01", i64::MAX),
+                ("2026-02-02", 5),
+                ("2026-02-03", -i64::MAX),
+            ],
+        );
+        let five = Figure::Exact(Money::from_minor(5, gbp));
+        assert_eq!(balances(&ledger).accounts[0].balance, five);
+        assert_eq!(figures(&ledger, id).account.balance, five);
+        assert_eq!(figures(&ledger, id).money_in, Figure::TooLarge(gbp));
+    }
+
+    #[test]
+    fn a_total_too_large_to_hold_is_marked_and_its_accounts_keep_their_balances() {
         let ledger = Ledger::open_in_memory().unwrap();
         for name in ["A", "B"] {
             ledger
                 .create_account(&with_opening(name, "GBP", i64::MAX, "2026-01-01"))
                 .unwrap();
         }
-        let result = ledger.list_account_balances();
-        assert!(
-            matches!(result, Err(Error::BalanceOverflow(_))),
-            "{result:?}"
+        let listed = balances(&ledger);
+        assert_eq!(
+            listed.totals,
+            [CurrencyTotal {
+                accounts: 2,
+                total: Figure::TooLarge(currency("GBP")),
+            }]
         );
+        for account in listed.accounts {
+            assert_eq!(minor(account.balance), i64::MAX);
+        }
     }
 
     #[test]
@@ -946,7 +1027,7 @@ mod tests {
         .unwrap();
 
         assert_ne!(app.ledger.revision().unwrap(), before);
-        assert_eq!(balances(&app.ledger).accounts[0].balance.minor(), -450);
+        assert_eq!(minor(balances(&app.ledger).accounts[0].balance), -450);
     }
 
     #[test]
@@ -1001,9 +1082,9 @@ mod tests {
 
         let figures = figures(&ledger, everyday);
         assert_eq!(figures.account.id, everyday);
-        assert_eq!(figures.account.balance.minor(), 9_525);
-        assert_eq!(figures.money_in.minor(), 10_025);
-        assert_eq!(figures.money_out.minor(), -500);
+        assert_eq!(minor(figures.account.balance), 9_525);
+        assert_eq!(minor(figures.money_in), 10_025);
+        assert_eq!(minor(figures.money_out), -500);
         assert_eq!(figures.last_import, None);
     }
 
@@ -1046,8 +1127,8 @@ mod tests {
             &[("2025-12-31", -5), ("2026-02-01", -11)],
         );
         let figures = figures(&ledger, id);
-        assert_eq!(figures.account.balance.minor(), 989);
-        assert_eq!(figures.money_out.minor(), -16);
+        assert_eq!(minor(figures.account.balance), 989);
+        assert_eq!(minor(figures.money_out), -16);
     }
 
     #[test]
