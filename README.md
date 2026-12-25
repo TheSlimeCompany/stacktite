@@ -48,6 +48,8 @@ Everything is stored in one SQLite database, `stacktite.db`, in the platform's d
 - macOS: `~/Library/Application Support/stacktite/`
 - Windows: `%APPDATA%\stacktite\data\`
 
+On Linux and macOS, only you can open the directory when Stacktite creates it. A directory that already exists keeps its permissions, so to close one made by an earlier version, run `chmod 700` on it.
+
 The database runs in WAL mode, so the desktop app and several MCP server processes can open it at the same time without a background daemon. Schema changes are forward-only migrations, and a build refuses to open a database whose schema is newer than it knows.
 
 To back up your data, close Stacktite and copy `stacktite.db`. While it is open, a `stacktite.db-wal` file beside it can hold changes that are not in the main file yet.

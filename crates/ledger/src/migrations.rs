@@ -149,6 +149,8 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         ),
         CHECK ((pending_column IS NULL) = (pending_value IS NULL))
     ) STRICT;",
+    "CREATE INDEX transactions_account_posted_amount
+        ON transactions (account_id, posted, amount_minor);",
 ];
 
 pub(crate) fn user_version(conn: &Connection) -> Result<usize> {
@@ -559,6 +561,7 @@ mod tests {
                 ("transactions_account_bank_transaction_id".to_owned(), false),
                 ("transactions_account_fingerprint".to_owned(), true),
                 ("transactions_account_posted".to_owned(), false),
+                ("transactions_account_posted_amount".to_owned(), false),
                 ("transactions_category".to_owned(), false),
                 ("transactions_import".to_owned(), false),
                 ("transactions_posted".to_owned(), false),

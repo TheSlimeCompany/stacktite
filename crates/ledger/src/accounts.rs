@@ -86,15 +86,7 @@ impl Ledger {
 
     pub fn list_account_balances(&self) -> Result<(Revision, AccountBalances)> {
         self.read_with_revision(|conn: &Connection| {
-            let mut statement = conn.prepare(&format!(
-                "SELECT a.id, a.name, a.kind, a.currency,
-                        a.opening_balance_minor, a.opening_balance_on, {}
-                 FROM accounts a
-                 LEFT JOIN transactions t ON t.account_id = a.id AND {COUNTS_TOWARDS_BALANCE}
-                 GROUP BY a.id
-                 ORDER BY a.name_key, a.id",
-                exact_sum("t.amount_minor")
-            ))?;
+            let mut statement = conn.prepare(&balances_query())?;
             let rows = statement.query_map([], |row| {
                 let stored = stored_account(row)?;
                 let minor = balance_minor(&stored.account, read_sum(row, 6)?);
@@ -125,46 +117,24 @@ impl Ledger {
 
     pub fn account_figures(&self, account: AccountId) -> Result<(Revision, AccountFigures)> {
         self.read_with_revision(|conn: &Connection| {
-            conn.query_row(
-                &format!(
-                    "SELECT a.id, a.name, a.kind, a.currency,
-                            a.opening_balance_minor, a.opening_balance_on,
-                            {}, {}, {},
-                            (SELECT date(i.imported_at, 'localtime')
-                             FROM imports i
-                             WHERE i.account_id = a.id
-                             ORDER BY i.id DESC
-                             LIMIT 1)
-                     FROM accounts a
-                     LEFT JOIN transactions t ON t.account_id = a.id
-                     WHERE a.id = ?1
-                     GROUP BY a.id",
-                    exact_sum(&format!(
-                        "CASE WHEN {COUNTS_TOWARDS_BALANCE} THEN t.amount_minor END"
-                    )),
-                    exact_sum("max(t.amount_minor, 0)"),
-                    exact_sum("min(t.amount_minor, 0)"),
-                ),
-                [account.0],
-                |row| {
-                    let stored = stored_account(row)?;
-                    let currency = stored.account.currency();
-                    let minor = balance_minor(&stored.account, read_sum(row, 6)?);
-                    let last_import = row
-                        .get::<_, Option<String>>(12)?
-                        .map(|on| Date::from_iso(&on))
-                        .transpose()
-                        .map_err(|e| {
-                            rusqlite::Error::FromSqlConversionFailure(12, Type::Text, e.into())
-                        })?;
-                    Ok(AccountFigures {
-                        account: with_balance(stored, minor),
-                        money_in: Figure::from_sum(read_sum(row, 8)?, currency),
-                        money_out: Figure::from_sum(read_sum(row, 10)?, currency),
-                        last_import,
-                    })
-                },
-            )
+            conn.query_row(&figures_query(), [account.0], |row| {
+                let stored = stored_account(row)?;
+                let currency = stored.account.currency();
+                let minor = balance_minor(&stored.account, read_sum(row, 6)?);
+                let last_import = row
+                    .get::<_, Option<String>>(12)?
+                    .map(|on| Date::from_iso(&on))
+                    .transpose()
+                    .map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(12, Type::Text, e.into())
+                    })?;
+                Ok(AccountFigures {
+                    account: with_balance(stored, minor),
+                    money_in: Figure::from_sum(read_sum(row, 8)?, currency),
+                    money_out: Figure::from_sum(read_sum(row, 10)?, currency),
+                    last_import,
+                })
+            })
             .optional()?
             .ok_or(Error::UnknownAccount(account))
         })
@@ -179,6 +149,40 @@ pub(crate) fn all_accounts(conn: &Connection) -> Result<Vec<StoredAccount>> {
     )?;
     let rows = statement.query_map([], stored_account)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn balances_query() -> String {
+    format!(
+        "SELECT a.id, a.name, a.kind, a.currency,
+                a.opening_balance_minor, a.opening_balance_on, {}
+         FROM accounts a
+         LEFT JOIN transactions t ON t.account_id = a.id AND {COUNTS_TOWARDS_BALANCE}
+         GROUP BY a.id
+         ORDER BY a.name_key, a.id",
+        exact_sum("t.amount_minor")
+    )
+}
+
+fn figures_query() -> String {
+    format!(
+        "SELECT a.id, a.name, a.kind, a.currency,
+                a.opening_balance_minor, a.opening_balance_on,
+                {}, {}, {},
+                (SELECT date(i.imported_at, 'localtime')
+                 FROM imports i
+                 WHERE i.account_id = a.id
+                 ORDER BY i.id DESC
+                 LIMIT 1)
+         FROM accounts a
+         LEFT JOIN transactions t ON t.account_id = a.id
+         WHERE a.id = ?1
+         GROUP BY a.id",
+        exact_sum(&format!(
+            "CASE WHEN {COUNTS_TOWARDS_BALANCE} THEN t.amount_minor END"
+        )),
+        exact_sum("max(t.amount_minor, 0)"),
+        exact_sum("min(t.amount_minor, 0)"),
+    )
 }
 
 fn exact_sum(minor: &str) -> String {
@@ -1030,6 +1034,31 @@ mod tests {
 
         assert_ne!(app.ledger.revision().unwrap(), before);
         assert_eq!(minor(balances(&app.ledger).accounts[0].balance), -450);
+    }
+
+    #[test]
+    fn balances_and_figures_add_up_amounts_without_reading_the_transactions_table() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        for (sql, values) in [(balances_query(), vec![]), (figures_query(), vec![1])] {
+            let plan: Vec<String> = ledger
+                .read(|conn| {
+                    let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+                    let rows = statement
+                        .query_map(rusqlite::params_from_iter(&values), |row| row.get(3))?;
+                    Ok(rows.collect::<rusqlite::Result<_>>()?)
+                })
+                .unwrap();
+            let transactions: Vec<&String> = plan
+                .iter()
+                .filter(|step| step.split_whitespace().nth(1) == Some("t"))
+                .collect();
+            assert!(
+                matches!(transactions[..], [step] if step.starts_with(
+                    "SEARCH t USING COVERING INDEX transactions_account_posted_amount "
+                )),
+                "{sql}: {plan:?}"
+            );
+        }
     }
 
     #[test]

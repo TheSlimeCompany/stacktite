@@ -139,7 +139,7 @@ const _: () = {
 impl Ledger {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|source| Error::CreateDir {
+            create_data_dir(dir).map_err(|source| Error::CreateDir {
                 path: dir.to_owned(),
                 source,
             })?;
@@ -162,7 +162,7 @@ impl Ledger {
     fn configure(mut writer: Connection, reads: Reads) -> Result<Self> {
         writer.busy_timeout(BUSY_TIMEOUT)?;
         writer.pragma_update(None, "foreign_keys", "ON")?;
-        writer.pragma_update(None, "synchronous", "NORMAL")?;
+        writer.pragma_update(None, "synchronous", "FULL")?;
         writer.pragma_update(None, "wal_autocheckpoint", 1)?;
         migrations::migrate(&mut writer, migrations::MIGRATIONS)?;
         Ok(Self {
@@ -234,6 +234,31 @@ impl Ledger {
             }
         }
     }
+}
+
+fn create_data_dir(dir: &Path) -> std::io::Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    if let Some(parent) = dir.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match create_private_dir(dir) {
+        Err(_) if dir.is_dir() => Ok(()),
+        result => result,
+    }
+}
+
+#[cfg(unix)]
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    std::fs::DirBuilder::new().mode(0o700).create(dir)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(dir)
 }
 
 fn enable_wal(conn: &Connection) -> Result<()> {
@@ -489,6 +514,91 @@ mod tests {
             ledger.schema_version().unwrap(),
             migrations::MIGRATIONS.len()
         );
+    }
+
+    #[cfg(unix)]
+    fn mode(dir: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+
+        std::fs::metadata(dir).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_data_directory_itself_is_created_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let usual = dir.path().join("usual");
+        std::fs::create_dir(&usual).unwrap();
+        let data = dir.path().join("missing/share/stacktite");
+
+        Ledger::open(&data.join("stacktite.db")).unwrap();
+
+        assert_eq!(mode(&data), 0o700);
+        for above in ["missing", "missing/share"] {
+            assert_eq!(mode(&dir.path().join(above)), mode(&usual), "{above}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_data_directory_that_already_exists_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("stacktite");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::set_permissions(&data, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        Ledger::open(&data.join("stacktite.db")).unwrap();
+
+        assert_eq!(mode(&data), 0o755);
+    }
+
+    #[test]
+    fn creating_one_data_directory_from_several_threads_always_succeeds() {
+        for _ in 0..200 {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("missing/share/stacktite");
+            let barrier = std::sync::Barrier::new(4);
+            thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        create_data_dir(&data).unwrap();
+                    });
+                }
+            });
+            assert!(data.is_dir());
+        }
+    }
+
+    #[test]
+    fn a_file_where_the_data_directory_belongs_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("stacktite");
+        std::fs::write(&data, "").unwrap();
+
+        let result = Ledger::open(&data.join("stacktite.db"));
+
+        assert!(matches!(result, Err(Error::CreateDir { path, .. }) if path == data));
+    }
+
+    #[test]
+    fn a_path_with_no_directory_needs_none_created() {
+        create_data_dir(Path::new("stacktite.db").parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn the_writer_flushes_every_commit_to_disk() {
+        const FULL: i64 = 2;
+        let file = TempLedger::new();
+
+        let synchronous: i64 = file
+            .ledger
+            .write(|tx| Ok(tx.pragma_query_value(None, "synchronous", |row| row.get(0))?))
+            .unwrap();
+
+        assert_eq!(synchronous, FULL);
     }
 
     fn copied_accounts(path: &Path) -> Vec<String> {
