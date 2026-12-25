@@ -12,6 +12,7 @@ pub enum Icon {
     Import,
     Plus,
     Error,
+    Restart,
     SortDown,
     Close,
     ChevronDown,
@@ -23,7 +24,7 @@ pub enum Icon {
 
 impl Icon {
     #[cfg(test)]
-    const ALL: [Icon; 17] = [
+    const ALL: [Icon; 18] = [
         Icon::Mark,
         Icon::Home,
         Icon::Ledger,
@@ -34,6 +35,7 @@ impl Icon {
         Icon::Import,
         Icon::Plus,
         Icon::Error,
+        Icon::Restart,
         Icon::SortDown,
         Icon::Close,
         Icon::ChevronDown,
@@ -55,6 +57,7 @@ impl Icon {
             Icon::Import => include_bytes!("../assets/icons/import.svg"),
             Icon::Plus => include_bytes!("../assets/icons/plus.svg"),
             Icon::Error => include_bytes!("../assets/icons/error.svg"),
+            Icon::Restart => include_bytes!("../assets/icons/restart.svg"),
             Icon::SortDown => include_bytes!("../assets/icons/sort-down.svg"),
             Icon::Close => include_bytes!("../assets/icons/close.svg"),
             Icon::ChevronDown => include_bytes!("../assets/icons/chevron-down.svg"),

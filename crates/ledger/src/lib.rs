@@ -21,7 +21,7 @@ pub use transactions::{
 use std::cell::Cell;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -109,6 +109,7 @@ struct Shared {
     reads: Reads,
     writer: Mutex<Connection>,
     own_commits: AtomicU64,
+    outdated: AtomicBool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,6 +166,7 @@ impl Ledger {
                 reads,
                 writer: Mutex::new(writer),
                 own_commits: AtomicU64::new(0),
+                outdated: AtomicBool::new(false),
             }),
         })
     }
@@ -173,11 +175,19 @@ impl Ledger {
         self.read(migrations::user_version)
     }
 
+    pub fn is_outdated(&self) -> bool {
+        self.shared.outdated.load(Ordering::Acquire)
+    }
+
     pub fn revision(&self) -> Result<Revision> {
         let own_commits = self.shared.own_commits.load(Ordering::Acquire);
         let data_version = match &self.shared.reads {
             Reads::Pool { watch, .. } => {
-                lock(watch).pragma_query_value(None, "data_version", |row| row.get(0))?
+                let watch = lock(watch);
+                let data_version =
+                    watch.pragma_query_value(None, "data_version", |row| row.get(0))?;
+                self.refuse_newer_schema(&watch)?;
+                data_version
             }
             Reads::Writer => 0,
         };
@@ -191,6 +201,7 @@ impl Ledger {
         let _closure = InClosure::enter("write");
         let mut writer = lock(&self.shared.writer);
         let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        self.refuse_newer_schema(&tx)?;
         let value = write(&tx)?;
         tx.commit()?;
         self.shared.own_commits.fetch_add(1, Ordering::Release);
@@ -208,6 +219,10 @@ impl Ledger {
 
     pub(crate) fn read<T>(&self, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         let _closure = InClosure::enter("read");
+        let read = |conn: &Connection| {
+            self.refuse_newer_schema(conn)?;
+            read(conn)
+        };
         match &self.shared.reads {
             Reads::Pool { path, idle, .. } => {
                 let pooled = lock(idle).pop();
@@ -228,6 +243,14 @@ impl Ledger {
                 in_snapshot(&mut conn, read)
             }
         }
+    }
+
+    fn refuse_newer_schema(&self, conn: &Connection) -> Result<()> {
+        let checked = migrations::supported_version(conn, migrations::MIGRATIONS);
+        if matches!(checked, Err(Error::SchemaTooNew { .. })) {
+            self.shared.outdated.store(true, Ordering::Release);
+        }
+        checked.map(drop)
     }
 }
 
@@ -324,6 +347,17 @@ impl Deref for QueryOnly<'_> {
 impl DerefMut for QueryOnly<'_> {
     fn deref_mut(&mut self) -> &mut Connection {
         self.0
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Ledger {
+    pub fn upgrade_as_a_newer_build_would(&self) -> Result<()> {
+        self.write(|tx| {
+            let newer = migrations::MIGRATIONS.len() + 1;
+            let newer = i64::try_from(newer).expect("migration count fits in i64");
+            Ok(tx.pragma_update(None, "user_version", newer)?)
+        })
     }
 }
 
@@ -695,6 +729,118 @@ mod tests {
             ledger.write(|tx| insert(tx, 1)).unwrap();
             assert_ne!(revision, ledger.revision().unwrap());
         }
+    }
+
+    fn upgrade_to_a_newer_build(path: &Path) {
+        let mut conn = Connection::open(path).unwrap();
+        let mut newer = migrations::MIGRATIONS.to_vec();
+        newer.push("CREATE TABLE from_a_newer_build (id INTEGER PRIMARY KEY);");
+        migrations::migrate(&mut conn, &newer).unwrap();
+    }
+
+    fn assert_too_new<T: std::fmt::Debug>(result: Result<T>) {
+        let known = migrations::MIGRATIONS.len();
+        assert!(
+            matches!(
+                result,
+                Err(Error::SchemaTooNew { found, supported })
+                    if found == known + 1 && supported == known
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn a_write_after_a_newer_migration_is_refused_and_stores_nothing() {
+        let app = TempLedger::new();
+        create_scratch(&app.ledger);
+        app.ledger.write(|tx| insert(tx, 1)).unwrap();
+
+        upgrade_to_a_newer_build(&app.path);
+
+        assert_too_new(app.ledger.write(|tx| insert(tx, 2)));
+        let stored: i64 = Connection::open(&app.path)
+            .unwrap()
+            .query_row("SELECT count(*) FROM scratch", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(stored, 1);
+    }
+
+    #[test]
+    fn a_read_after_a_newer_migration_is_refused_on_pooled_and_new_connections() {
+        let app = TempLedger::new();
+        app.ledger.list_accounts().unwrap();
+
+        upgrade_to_a_newer_build(&app.path);
+
+        assert_too_new(app.ledger.read(|_| Ok(())));
+        let Reads::Pool { idle, .. } = &app.ledger.shared.reads else {
+            panic!("a ledger on a file reads through a pool");
+        };
+        lock(idle).clear();
+        assert_too_new(app.ledger.read(|_| Ok(())));
+    }
+
+    #[test]
+    fn a_read_that_passed_the_check_never_sees_a_migration_that_lands_during_it() {
+        let app = TempLedger::new();
+
+        let seen = app.ledger.read(|conn| {
+            upgrade_to_a_newer_build(&app.path);
+            migrations::user_version(conn)
+        });
+
+        assert_eq!(seen.unwrap(), migrations::MIGRATIONS.len());
+        assert_too_new(app.ledger.read(|_| Ok(())));
+    }
+
+    #[test]
+    fn a_ledger_in_memory_refuses_a_newer_schema_too() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        ledger.upgrade_as_a_newer_build_would().unwrap();
+
+        assert_too_new(ledger.read(|_| Ok(())));
+        assert_too_new(ledger.write(|_| Ok(())));
+    }
+
+    #[test]
+    fn the_revision_reports_a_newer_schema_without_a_use_case_running() {
+        let app = TempLedger::new();
+        app.ledger.revision().unwrap();
+        assert!(!app.ledger.is_outdated());
+
+        upgrade_to_a_newer_build(&app.path);
+
+        assert_too_new(app.ledger.revision());
+        assert!(app.ledger.is_outdated());
+    }
+
+    #[test]
+    fn every_clone_knows_it_is_outdated_as_soon_as_one_call_is_refused() {
+        let calls: [fn(&Ledger); 2] = [
+            |ledger| assert_too_new(ledger.read(|_| Ok(()))),
+            |ledger| assert_too_new(ledger.write(|_| Ok(()))),
+        ];
+        for call in calls {
+            let app = TempLedger::new();
+            let clone = app.ledger.clone();
+            upgrade_to_a_newer_build(&app.path);
+            assert!(!clone.is_outdated());
+
+            call(&app.ledger);
+
+            assert!(clone.is_outdated());
+        }
+    }
+
+    #[test]
+    fn a_call_that_fails_for_another_reason_does_not_make_the_ledger_outdated() {
+        let app = TempLedger::new();
+        let failed: Result<()> = app
+            .ledger
+            .write(|_| Err(rusqlite::Error::QueryReturnedNoRows.into()));
+        assert!(failed.is_err());
+        assert!(!app.ledger.is_outdated());
     }
 
     #[test]

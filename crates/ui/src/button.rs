@@ -178,10 +178,10 @@ impl RenderOnce for Button {
                     } else {
                         theme::SPACING_3_5
                     })
-                    .pr(if has_key {
-                        theme::SPACING_2
-                    } else {
-                        theme::SPACING_3_5
+                    .pr(match (has_key, large) {
+                        (true, _) => theme::SPACING_2,
+                        (false, true) => theme::SPACING_4,
+                        (false, false) => theme::SPACING_3_5,
                     })
                     .font_weight(theme::FONT_WEIGHT_MEDIUM)
                     .text_color(theme::COLOR_ON_ACCENT)

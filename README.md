@@ -48,7 +48,7 @@ Everything is stored in one SQLite database, `stacktite.db`, in the platform's d
 - macOS: `~/Library/Application Support/stacktite/`
 - Windows: `%APPDATA%\stacktite\data\`
 
-The database runs in WAL mode, so the desktop app and several MCP server processes can open it at the same time without a background daemon. Schema changes are forward-only migrations, and a build refuses to open a database whose schema is newer than it knows.
+The database runs in WAL mode, so the desktop app and several MCP server processes can open it at the same time without a background daemon. Schema changes are forward-only migrations, and a build refuses to open, read or write a database whose schema is newer than it knows. An app that is open when a newer build upgrades the database stops using it and asks to be restarted.
 
 To back up your data, close Stacktite and copy `stacktite.db`. While it is open, a `stacktite.db-wal` file beside it can hold changes that are not in the main file yet.
 

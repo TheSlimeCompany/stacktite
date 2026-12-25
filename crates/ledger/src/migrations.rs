@@ -156,6 +156,17 @@ pub(crate) fn user_version(conn: &Connection) -> Result<usize> {
     Ok(usize::try_from(version).unwrap_or(0))
 }
 
+pub(crate) fn supported_version(conn: &Connection, migrations: &[&str]) -> Result<usize> {
+    let found = user_version(conn)?;
+    if found > migrations.len() {
+        return Err(Error::SchemaTooNew {
+            found,
+            supported: migrations.len(),
+        });
+    }
+    Ok(found)
+}
+
 pub(crate) fn migrate(conn: &mut Connection, migrations: &[&str]) -> Result<()> {
     migrate_after_unlocked_read(conn, migrations, || {})
 }
@@ -165,13 +176,7 @@ fn migrate_after_unlocked_read(
     migrations: &[&str],
     after_unlocked_read: impl FnOnce(),
 ) -> Result<()> {
-    let current = user_version(conn)?;
-    if current > migrations.len() {
-        return Err(Error::SchemaTooNew {
-            found: current,
-            supported: migrations.len(),
-        });
-    }
+    let current = supported_version(conn, migrations)?;
     if current == migrations.len() {
         return Ok(());
     }
@@ -194,13 +199,7 @@ fn migrate_after_unlocked_read(
 fn apply_pending(conn: &mut Connection, migrations: &[&str]) -> Result<()> {
     loop {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let current = user_version(&tx)?;
-        if current > migrations.len() {
-            return Err(Error::SchemaTooNew {
-                found: current,
-                supported: migrations.len(),
-            });
-        }
+        let current = supported_version(&tx, migrations)?;
         let Some(sql) = migrations.get(current) else {
             return Ok(());
         };
