@@ -13,6 +13,18 @@ fn takes_tab(disabled: bool) -> bool {
     !disabled
 }
 
+pub(crate) fn cycle(current: Option<usize>, len: usize, forward: bool) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    match (current, forward) {
+        (Some(index), true) => (index + 1) % len,
+        (Some(index), false) => (index + len - 1) % len,
+        (None, true) => 0,
+        (None, false) => len - 1,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -25,5 +37,15 @@ mod tests {
     #[test]
     fn a_disabled_control_is_not_a_tab_stop() {
         assert!(!takes_tab(true));
+    }
+
+    #[test]
+    fn tab_wraps_round_the_controls_it_is_given() {
+        assert_eq!(cycle(Some(0), 3, true), 1);
+        assert_eq!(cycle(Some(2), 3, true), 0);
+        assert_eq!(cycle(Some(0), 3, false), 2);
+        assert_eq!(cycle(None, 3, true), 0);
+        assert_eq!(cycle(None, 3, false), 2);
+        assert_eq!(cycle(None, 0, true), 0);
     }
 }

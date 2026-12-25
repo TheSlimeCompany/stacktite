@@ -1189,7 +1189,7 @@ impl ImportSheet {
     fn move_focus(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let order = self.focus_order(cx);
         let current = order.iter().position(|handle| handle.is_focused(window));
-        let next = cycle(current, order.len(), forward);
+        let next = focus::cycle(current, order.len(), forward);
         if let Some(handle) = order.get(next) {
             window.focus(handle, cx);
             if *handle == self.marked_focus {
@@ -1312,18 +1312,6 @@ fn link_text(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Statef
         .text_color(theme::COLOR_ACCENT_TEXT)
         .hover(|style| style.text_color(theme::COLOR_INK))
         .child(label.into())
-}
-
-fn cycle(current: Option<usize>, len: usize, forward: bool) -> usize {
-    if len == 0 {
-        return 0;
-    }
-    match (current, forward) {
-        (Some(index), true) => (index + 1) % len,
-        (Some(index), false) => (index + len - 1) % len,
-        (None, true) => 0,
-        (None, false) => len - 1,
-    }
 }
 
 impl Render for ImportSheet {
@@ -2492,15 +2480,5 @@ mod tests {
         assert_eq!(step(2, 3, false), 1);
         assert_eq!(step(0, 3, false), 0);
         assert_eq!(step(0, 0, true), 0);
-    }
-
-    #[test]
-    fn tab_wraps_round_the_sheets_controls() {
-        assert_eq!(cycle(Some(0), 3, true), 1);
-        assert_eq!(cycle(Some(2), 3, true), 0);
-        assert_eq!(cycle(Some(0), 3, false), 2);
-        assert_eq!(cycle(None, 3, true), 0);
-        assert_eq!(cycle(None, 3, false), 2);
-        assert_eq!(cycle(None, 0, true), 0);
     }
 }

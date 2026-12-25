@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, BoxShadow, ElementId, FocusHandle, Hsla, IntoElement, KeyBinding, RenderOnce,
+    App, BoxShadow, ElementId, FocusHandle, Hsla, IntoElement, KeyBinding, RenderOnce, Rgba,
     SharedString, Window, actions, div, point, prelude::*, px,
 };
 
@@ -25,6 +25,23 @@ pub fn bind_keys(cx: &mut App) {
 pub enum Variant {
     Primary,
     Quiet,
+    Destructive,
+    QuietDestructive,
+}
+
+impl Variant {
+    fn filled(self) -> bool {
+        matches!(self, Variant::Primary | Variant::Destructive)
+    }
+
+    fn text(self) -> Rgba {
+        match self {
+            Variant::Primary => theme::COLOR_ON_ACCENT,
+            Variant::Quiet => theme::COLOR_INK_2,
+            Variant::Destructive => theme::COLOR_ON_BROKEN,
+            Variant::QuietDestructive => theme::COLOR_BROKEN,
+        }
+    }
 }
 
 type Handler = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -38,6 +55,7 @@ pub struct Button {
     icon: Option<Icon>,
     key: Option<SharedString>,
     large: bool,
+    on_surface: bool,
     disabled: bool,
     on_press: Option<Handler>,
 }
@@ -59,6 +77,22 @@ impl Button {
         Self::new(id, Variant::Quiet, label, focus)
     }
 
+    pub fn destructive(
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        focus: &FocusHandle,
+    ) -> Self {
+        Self::new(id, Variant::Destructive, label, focus)
+    }
+
+    pub fn quiet_destructive(
+        id: impl Into<ElementId>,
+        label: impl Into<SharedString>,
+        focus: &FocusHandle,
+    ) -> Self {
+        Self::new(id, Variant::QuietDestructive, label, focus)
+    }
+
     fn new(
         id: impl Into<ElementId>,
         variant: Variant,
@@ -73,6 +107,7 @@ impl Button {
             icon: None,
             key: None,
             large: false,
+            on_surface: false,
             disabled: false,
             on_press: None,
         }
@@ -93,6 +128,11 @@ impl Button {
         self
     }
 
+    pub fn on_surface(mut self) -> Self {
+        self.on_surface = true;
+        self
+    }
+
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
         self
@@ -110,19 +150,27 @@ const KEY_CAP_LG: gpui::Pixels = px(20.);
 
 impl RenderOnce for Button {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
-        let primary = self.variant == Variant::Primary;
+        let filled = self.variant.filled();
+        let on_surface = self.on_surface;
         let (fill, hover, pressed) = match self.variant {
             Variant::Primary => (
                 Some(theme::COLOR_ACCENT),
                 theme::COLOR_ACCENT_HOVER,
                 theme::COLOR_ACCENT_PRESSED,
             ),
+            Variant::Quiet if on_surface => (None, theme::COLOR_SURFACE_HOVER, theme::COLOR_WELL),
             Variant::Quiet => (None, theme::COLOR_SURFACE, theme::COLOR_SURFACE_HOVER),
+            Variant::Destructive => (
+                Some(theme::COLOR_BROKEN),
+                theme::COLOR_BROKEN_HOVER,
+                theme::COLOR_BROKEN_PRESSED,
+            ),
+            Variant::QuietDestructive => (None, theme::COLOR_BROKEN_TINT, theme::COLOR_BROKEN_EDGE),
         };
         let large = self.large;
         let key_cap = if large { KEY_CAP_LG } else { KEY_CAP };
         let key = self.key.map(|key| {
-            if primary {
+            if filled {
                 div()
                     .h(key_cap)
                     .min_w(key_cap)
@@ -170,7 +218,7 @@ impl RenderOnce for Button {
                     .text_size(theme::TEXT_BODY)
                     .line_height(theme::LEADING_BODY)
             })
-            .when(primary, |button| {
+            .when(filled, |button| {
                 button
                     .gap(theme::SPACING_2_5)
                     .pl(if large {
@@ -184,9 +232,8 @@ impl RenderOnce for Button {
                         (false, false) => theme::SPACING_3_5,
                     })
                     .font_weight(theme::FONT_WEIGHT_MEDIUM)
-                    .text_color(theme::COLOR_ON_ACCENT)
             })
-            .when(!primary, |button| {
+            .when(!filled, |button| {
                 button
                     .gap(theme::SPACING_2)
                     .pl(theme::SPACING_3)
@@ -195,10 +242,10 @@ impl RenderOnce for Button {
                     } else {
                         theme::SPACING_3
                     })
-                    .text_color(theme::COLOR_INK_2)
             })
+            .text_color(self.variant.text())
             .when_some(fill, |button, fill| button.bg(fill))
-            .shadow(resting_shadow(self.variant))
+            .shadow(resting_shadow(self.variant, on_surface))
             .children(self.icon.map(|icon| icon.render(ICON, theme::COLOR_MUTED)))
             .child(self.label)
             .children(key);
@@ -212,7 +259,7 @@ impl RenderOnce for Button {
             .cursor_pointer()
             .hover(move |style| style.bg(hover))
             .active(move |style| style.bg(pressed))
-            .focus_visible(move |style| style.shadow(focus_shadow(self.variant)))
+            .focus_visible(move |style| style.shadow(focus_shadow(self.variant, on_surface)))
             .on_click(move |_, window, cx| {
                 if let Some(press) = &on_press {
                     press(window, cx);
@@ -253,11 +300,11 @@ pub fn back(
         .text_size(theme::TEXT_META)
         .line_height(theme::LEADING_LABEL)
         .text_color(theme::COLOR_INK_2)
-        .shadow(resting_shadow(Variant::Quiet))
+        .shadow(resting_shadow(Variant::Quiet, false))
         .cursor_pointer()
         .hover(|style| style.bg(theme::COLOR_SURFACE))
         .active(|style| style.bg(theme::COLOR_SURFACE_HOVER))
-        .focus_visible(|style| style.shadow(focus_shadow(Variant::Quiet)))
+        .focus_visible(|style| style.shadow(focus_shadow(Variant::Quiet, false)))
         .on_click(move |_, window, cx| on_press(window, cx))
         .on_action(move |_: &Press, window, cx| on_key(window, cx))
         .child(Icon::ChevronLeft.render(BACK_ICON, theme::COLOR_MUTED))
@@ -274,23 +321,31 @@ fn ring(colour: impl Into<Hsla>, spread: f32, inset: bool) -> BoxShadow {
     }
 }
 
-fn resting_shadow(variant: Variant) -> Vec<BoxShadow> {
+fn resting_shadow(variant: Variant, on_surface: bool) -> Vec<BoxShadow> {
     match variant {
         Variant::Primary => vec![BoxShadow {
             offset: point(px(0.), px(1.)),
             ..ring(theme::COLOR_ON_ACCENT_KEY, 0., true)
         }],
+        Variant::Quiet if on_surface => vec![ring(theme::COLOR_HAIRLINE_STRONG, 1., true)],
         Variant::Quiet => vec![ring(theme::COLOR_HAIRLINE, 1., true)],
+        Variant::Destructive => Vec::new(),
+        Variant::QuietDestructive => vec![ring(theme::COLOR_BROKEN_EDGE, 1., true)],
     }
 }
 
-fn focus_shadow(variant: Variant) -> Vec<BoxShadow> {
+fn focus_shadow(variant: Variant, on_surface: bool) -> Vec<BoxShadow> {
+    let behind = if on_surface {
+        theme::COLOR_SURFACE
+    } else {
+        theme::COLOR_GROUND
+    };
     let mut shadows = vec![
         ring(theme::COLOR_ACCENT_TEXT, 4., false),
-        ring(theme::COLOR_GROUND, 2., false),
+        ring(behind, 2., false),
     ];
-    if variant == Variant::Quiet {
-        shadows.push(ring(theme::COLOR_HAIRLINE, 1., true));
+    if !variant.filled() {
+        shadows.extend(resting_shadow(variant, on_surface));
     }
     shadows
 }
@@ -308,35 +363,59 @@ mod tests {
 
     #[test]
     fn focus_is_a_two_pixel_accent_text_ring_outside_a_two_pixel_gap() {
-        for variant in [Variant::Primary, Variant::Quiet] {
-            let shadows = rings(&focus_shadow(variant));
-            assert_eq!(
-                &shadows[..2],
-                [
-                    (theme::COLOR_ACCENT_TEXT.into(), 4., false),
-                    (theme::COLOR_GROUND.into(), 2., false),
-                ]
-            );
+        for variant in [
+            Variant::Primary,
+            Variant::Quiet,
+            Variant::Destructive,
+            Variant::QuietDestructive,
+        ] {
+            for (on_surface, behind) in [(false, theme::COLOR_GROUND), (true, theme::COLOR_SURFACE)]
+            {
+                let shadows = rings(&focus_shadow(variant, on_surface));
+                assert_eq!(
+                    &shadows[..2],
+                    [
+                        (theme::COLOR_ACCENT_TEXT.into(), 4., false),
+                        (behind.into(), 2., false),
+                    ]
+                );
+            }
         }
+    }
+
+    #[test]
+    fn a_quiet_destructive_button_keeps_its_broken_edge_when_focused() {
+        let edge = (theme::COLOR_BROKEN_EDGE.into(), 1., true);
+        assert_eq!(
+            rings(&resting_shadow(Variant::QuietDestructive, true)),
+            [edge]
+        );
+        assert!(rings(&focus_shadow(Variant::QuietDestructive, true)).contains(&edge));
+    }
+
+    #[test]
+    fn only_the_filled_destructive_button_has_dark_text() {
+        assert_eq!(Variant::Destructive.text(), theme::COLOR_ON_BROKEN);
+        assert_eq!(Variant::QuietDestructive.text(), theme::COLOR_BROKEN);
     }
 
     #[test]
     fn a_quiet_button_keeps_its_hairline_when_focused() {
         assert_eq!(
-            rings(&resting_shadow(Variant::Quiet)),
+            rings(&resting_shadow(Variant::Quiet, false)),
             [(theme::COLOR_HAIRLINE.into(), 1., true)]
         );
-        assert!(rings(&focus_shadow(Variant::Quiet)).contains(&(
+        assert!(rings(&focus_shadow(Variant::Quiet, false)).contains(&(
             theme::COLOR_HAIRLINE.into(),
             1.,
             true
         )));
-        assert_eq!(focus_shadow(Variant::Primary).len(), 2);
+        assert_eq!(focus_shadow(Variant::Primary, false).len(), 2);
     }
 
     #[test]
     fn a_primary_button_has_a_one_pixel_top_highlight_at_rest() {
-        let [highlight] = resting_shadow(Variant::Primary).try_into().unwrap();
+        let [highlight] = resting_shadow(Variant::Primary, false).try_into().unwrap();
         assert!(highlight.inset);
         assert_eq!(highlight.offset, point(px(0.), px(1.)));
         assert_eq!(highlight.color, theme::COLOR_ON_ACCENT_KEY.into());

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use rusqlite::{Connection, OptionalExtension, params};
 use stacktite_core::{Account, CsvMapping, Currency, Statement, StatementLine, Transaction};
 
-use crate::accounts::{NewAccount, StoredAccount, all_accounts};
+use crate::accounts::{AccountRow, StoredAccount, all_accounts};
 use crate::csv_mappings;
 use crate::transactions::{account_currency, insert_transactions};
 use crate::{AccountId, Error, Ledger, Result, Revision, TransactionId};
@@ -288,7 +288,7 @@ impl Ledger {
             Destination::NewAccount {
                 details: Some(account),
                 ..
-            } => CommitInto::NewAccount(NewAccount::new(account)),
+            } => CommitInto::NewAccount(AccountRow::new(account)),
             Destination::NewAccount { details: None, .. } => {
                 return Err(Error::NewAccountNotGiven);
             }
@@ -328,7 +328,7 @@ fn last_imported_account(conn: &Connection) -> Result<Option<AccountId>> {
 
 enum CommitInto<'a> {
     Account(AccountId),
-    NewAccount(NewAccount<'a>),
+    NewAccount(AccountRow<'a>),
 }
 
 struct Prepared<'a> {
