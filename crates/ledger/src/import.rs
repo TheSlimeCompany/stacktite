@@ -1,7 +1,9 @@
+use std::collections::HashMap;
+
 use rusqlite::{Connection, OptionalExtension, params};
 use stacktite_core::{Account, CsvMapping, Currency, Statement, StatementLine, Transaction};
 
-use crate::accounts::NewAccount;
+use crate::accounts::{NewAccount, StoredAccount, all_accounts};
 use crate::csv_mappings;
 use crate::transactions::{account_currency, insert_transactions};
 use crate::{AccountId, Error, Ledger, Result, Revision, TransactionId};
@@ -16,6 +18,13 @@ impl std::fmt::Display for ImportId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportStart {
+    pub accounts: Vec<StoredAccount>,
+    pub last_imported: Option<AccountId>,
+    pub csv_mappings: HashMap<AccountId, CsvMapping>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -212,6 +221,16 @@ const SAVE_BANK_TRANSACTION_ID: &str = "UPDATE transactions SET bank_transaction
      WHERE id = ?1 AND bank_transaction_id IS NULL";
 
 impl Ledger {
+    pub fn import_start(&self) -> Result<(Revision, ImportStart)> {
+        self.read_with_revision(|conn| {
+            Ok(ImportStart {
+                accounts: all_accounts(conn)?,
+                last_imported: last_imported_account(conn)?,
+                csv_mappings: csv_mappings::all(conn)?,
+            })
+        })
+    }
+
     pub fn preview_import(
         &self,
         target: ImportTarget,
@@ -287,19 +306,17 @@ impl Ledger {
             )
         })
     }
+}
 
-    pub fn last_imported_account(&self) -> Result<Option<AccountId>> {
-        self.read(|conn| {
-            Ok(conn
-                .query_row(
-                    "SELECT account_id FROM imports ORDER BY id DESC LIMIT 1",
-                    [],
-                    |row| row.get(0),
-                )
-                .optional()?
-                .map(AccountId))
-        })
-    }
+fn last_imported_account(conn: &Connection) -> Result<Option<AccountId>> {
+    Ok(conn
+        .query_row(
+            "SELECT account_id FROM imports ORDER BY id DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?
+        .map(AccountId))
 }
 
 enum CommitInto<'a> {
@@ -494,11 +511,11 @@ mod histories;
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
     use std::time::{Duration, Instant};
 
     use stacktite_core::{
-        Account, AccountKind, Currency, Date, Fingerprint, Money, StatementAccount, StatementLine,
+        Account, AccountKind, AmountColumns, CsvDelimiter, Currency, Date, DateOrder,
+        DecimalSeparator, Fingerprint, Money, MoneyOut, StatementAccount, StatementLine,
     };
 
     use super::*;
@@ -595,6 +612,10 @@ mod tests {
         ledger
             .read(|conn| Ok(conn.query_row("SELECT count(*) FROM imports", [], |row| row.get(0))?))
             .unwrap()
+    }
+
+    fn last_imported(ledger: &Ledger) -> Option<AccountId> {
+        ledger.import_start().unwrap().1.last_imported
     }
 
     fn kinds(matches: &[LineMatch]) -> Vec<&'static str> {
@@ -1666,7 +1687,7 @@ mod tests {
         assert_eq!(accounts[0].account.name(), "Everyday");
         assert_eq!(stored(&ledger, id).len(), 3);
         assert_eq!(import_rows(&ledger), 1);
-        assert_eq!(ledger.last_imported_account().unwrap(), Some(id));
+        assert_eq!(last_imported(&ledger), Some(id));
         assert_ne!(revision, before);
 
         let again = import(&ledger, id, lines);
@@ -1689,7 +1710,7 @@ mod tests {
         assert_eq!(ledger.revision().unwrap(), before);
         assert!(ledger.list_accounts().unwrap().1.is_empty());
         assert_eq!(import_rows(&ledger), 0);
-        assert_eq!(ledger.last_imported_account().unwrap(), None);
+        assert_eq!(last_imported(&ledger), None);
     }
 
     #[test]
@@ -1807,26 +1828,66 @@ mod tests {
         let preview = preview_new(&ledger, account("Everyday", "JPY"), Vec::new()).unwrap();
         let outcome = ledger.commit_import(&preview).unwrap();
         assert!(outcome.lines.is_empty());
-        assert_eq!(
-            ledger.last_imported_account().unwrap(),
-            Some(outcome.account)
-        );
+        assert_eq!(last_imported(&ledger), Some(outcome.account));
     }
 
     #[test]
     fn the_last_imported_account_is_the_one_the_newest_import_went_into() {
         let ledger = Ledger::open_in_memory().unwrap();
-        assert_eq!(ledger.last_imported_account().unwrap(), None);
+        assert_eq!(last_imported(&ledger), None);
         let first = create_account(&ledger, "First", "GBP");
         let second = create_account(&ledger, "Second", "GBP");
-        assert_eq!(ledger.last_imported_account().unwrap(), None);
+        assert_eq!(last_imported(&ledger), None);
 
         import(&ledger, second, vec![line(1, -450, "Costa", None)]);
         import(&ledger, first, vec![line(2, -450, "Costa", None)]);
-        assert_eq!(ledger.last_imported_account().unwrap(), Some(first));
+        assert_eq!(last_imported(&ledger), Some(first));
 
         import(&ledger, second, vec![line(1, -450, "Costa", None)]);
-        assert_eq!(ledger.last_imported_account().unwrap(), Some(second));
+        assert_eq!(last_imported(&ledger), Some(second));
+    }
+
+    #[test]
+    fn an_import_starts_from_one_read_of_the_accounts_the_last_import_and_the_mappings() {
+        let file = TempLedger::new();
+        for ledger in [file.ledger.clone(), Ledger::open_in_memory().unwrap()] {
+            let (revision, start) = ledger.import_start().unwrap();
+            assert_eq!(start, ImportStart::default());
+            assert_eq!(revision, ledger.revision().unwrap());
+
+            let savings = create_account(&ledger, "Savings", "GBP");
+            let everyday = create_account(&ledger, "Everyday", "GBP");
+            let mapping = CsvMapping {
+                delimiter: CsvDelimiter::Comma,
+                header_rows: 1,
+                date_column: 0,
+                date_order: DateOrder::DayMonthYear,
+                amount: AmountColumns::Signed(2),
+                money_out: MoneyOut::Negative,
+                decimal_separator: DecimalSeparator::Point,
+                payee_column: 1,
+                memo_column: None,
+                pending: None,
+                transaction_id_column: None,
+            };
+            let preview = ledger
+                .preview_import(
+                    ImportTarget::Account(savings),
+                    statement(vec![line(1, -450, "Costa", None)]),
+                    ImportSource::csv("dec.csv", mapping.clone()),
+                )
+                .unwrap();
+            ledger.commit_import(&preview).unwrap();
+
+            let (after, start) = ledger.import_start().unwrap();
+            assert_ne!(after, revision);
+            assert_eq!(after, ledger.revision().unwrap());
+            assert_eq!(start.accounts, ledger.list_accounts().unwrap().1);
+            let ids: Vec<_> = start.accounts.iter().map(|stored| stored.id).collect();
+            assert_eq!(ids, [everyday, savings]);
+            assert_eq!(start.last_imported, Some(savings));
+            assert_eq!(start.csv_mappings, HashMap::from([(savings, mapping)]));
+        }
     }
 
     #[test]

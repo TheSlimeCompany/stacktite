@@ -11,7 +11,8 @@ pub use accounts::{
 };
 pub use categories::{CategoryId, StoredCategory};
 pub use import::{
-    ImportId, ImportOutcome, ImportPreview, ImportSource, ImportTarget, LineMatch, LineOutcome,
+    ImportId, ImportOutcome, ImportPreview, ImportSource, ImportStart, ImportTarget, LineMatch,
+    LineOutcome,
 };
 pub use transactions::{
     MAX_PAGE_SIZE, StoredTransaction, TransactionCursor, TransactionFilter, TransactionId,
@@ -52,9 +53,13 @@ pub enum Error {
     UnknownCategory(CategoryId),
     #[error(
         "the category {name:?} is used by {transactions} {}, so it can't be deleted \
-         until {} moved to another category",
+         until {}",
         if *.transactions == 1 { "transaction" } else { "transactions" },
-        if *.transactions == 1 { "it is" } else { "they are" }
+        if *.transactions == 1 {
+            "it is moved to another category or its category is cleared"
+        } else {
+            "they are moved to another category or their category is cleared"
+        }
     )]
     CategoryInUse { name: String, transactions: usize },
     #[error("there is no transaction with id {0}")]

@@ -420,7 +420,7 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "the category \"Groceries\" is used by 3 transactions, so it can't be deleted \
-             until they are moved to another category"
+             until they are moved to another category or their category is cleared"
         );
         assert_eq!(listed(&ledger).len(), 10);
 
@@ -430,7 +430,7 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "the category \"Groceries\" is used by 1 transaction, so it can't be deleted \
-             until it is moved to another category"
+             until it is moved to another category or its category is cleared"
         );
         ledger.set_transaction_category(ids[2], None).unwrap();
         ledger.delete_category(groceries).unwrap();

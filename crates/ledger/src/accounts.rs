@@ -81,15 +81,7 @@ impl Ledger {
     }
 
     pub fn list_accounts(&self) -> Result<(Revision, Vec<StoredAccount>)> {
-        self.read_with_revision(|conn: &Connection| {
-            let mut statement = conn.prepare(
-                "SELECT id, name, kind, currency, opening_balance_minor, opening_balance_on
-                 FROM accounts
-                 ORDER BY name_key, id",
-            )?;
-            let rows = statement.query_map([], stored_account)?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
-        })
+        self.read_with_revision(all_accounts)
     }
 
     pub fn list_account_balances(&self) -> Result<(Revision, AccountBalances)> {
@@ -177,6 +169,16 @@ impl Ledger {
             .ok_or(Error::UnknownAccount(account))
         })
     }
+}
+
+pub(crate) fn all_accounts(conn: &Connection) -> Result<Vec<StoredAccount>> {
+    let mut statement = conn.prepare(
+        "SELECT id, name, kind, currency, opening_balance_minor, opening_balance_on
+         FROM accounts
+         ORDER BY name_key, id",
+    )?;
+    let rows = statement.query_map([], stored_account)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 fn exact_sum(minor: &str) -> String {

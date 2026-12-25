@@ -593,6 +593,8 @@ fn plural_count(n: usize, one: &str, many: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use stacktite_core::{
         Account, AccountKind, AmountColumns, DateOrder, DecimalSeparator, Money, MoneyOut,
     };
@@ -645,6 +647,10 @@ mod tests {
             id,
             currency: gbp(),
         }
+    }
+
+    fn saved(ledger: &Ledger) -> HashMap<AccountId, CsvMapping> {
+        ledger.import_start().unwrap().1.csv_mappings
     }
 
     fn figures(summary: &Summary) -> Vec<(String, &'static str)> {
@@ -841,7 +847,7 @@ mod tests {
         assert_eq!(accounts.len(), 1);
         assert_eq!(accounts[0].id, committed.account);
         assert_eq!(
-            ledger.last_imported_account().unwrap(),
+            ledger.import_start().unwrap().1.last_imported,
             Some(committed.account)
         );
     }
@@ -878,12 +884,9 @@ mod tests {
             THIS_YEAR,
         )
         .unwrap();
-        assert!(
-            ledger.csv_mappings().unwrap().is_empty(),
-            "previewing saves nothing"
-        );
+        assert!(saved(&ledger).is_empty(), "previewing saves nothing");
         commit(&ledger, &prepared).unwrap();
-        assert_eq!(ledger.csv_mappings().unwrap().get(&id), Some(&mapping()));
+        assert_eq!(saved(&ledger).get(&id), Some(&mapping()));
 
         let mut prepared = prepare(
             &ledger,
@@ -897,10 +900,7 @@ mod tests {
         let new = Account::new("Joint", AccountKind::Current, gbp(), None).unwrap();
         prepared.preview.set_new_account(new).unwrap();
         let committed = commit(&ledger, &prepared).unwrap();
-        assert_eq!(
-            ledger.csv_mappings().unwrap().get(&committed.account),
-            Some(&mapping())
-        );
+        assert_eq!(saved(&ledger).get(&committed.account), Some(&mapping()));
     }
 
     #[test]
