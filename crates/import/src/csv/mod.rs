@@ -1,5 +1,6 @@
 mod amount;
 mod date;
+mod guess;
 
 use std::collections::HashMap;
 
@@ -9,6 +10,7 @@ use stacktite_core::{
 };
 
 pub use amount::AmountError;
+pub use guess::{GuessedPart, MappingGuess, guess};
 
 use crate::build_statement;
 use crate::text::{DecodeError, TextEncoding, decode};
