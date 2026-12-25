@@ -1,5 +1,7 @@
 # Imported lines are matched by the bank's transaction id and a readable content fingerprint
 
+**Status:** accepted, and replaced in part on 2026-12-24. [ADR-0005](0005-each-stored-transaction-answers-for-one-line.md) replaces the "Matching" section and the consequences that describe it. The fingerprint format and the rule that parser output is part of it still hold.
+
 Every statement line gets a fingerprint, computed in `stacktite-import`. The fingerprint is built only from what the line says:
 
 ```
