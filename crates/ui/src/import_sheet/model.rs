@@ -41,6 +41,48 @@ pub struct Prepared {
     pub summary: Summary,
 }
 
+impl Prepared {
+    pub fn set_left_out(&mut self, marked: usize, left_out: bool) {
+        if self.mark(marked, left_out) {
+            self.summary.recount();
+        }
+    }
+
+    pub fn set_all_left_out(&mut self, left_out: bool) {
+        for marked in 0..self.summary.marked.len() {
+            self.mark(marked, left_out);
+        }
+        self.summary.recount();
+    }
+
+    pub fn toggle_left_out(&mut self, marked: usize) {
+        if let Some((_, mark)) = self.summary.marked_row(marked) {
+            self.set_left_out(marked, mark == Mark::Kept);
+        }
+    }
+
+    pub fn keep_choices_from(&mut self, earlier: &Prepared) {
+        for marked in 0..self.summary.marked.len() {
+            if let Some((line, _)) = self.summary.marked_row(marked) {
+                self.mark(marked, earlier.preview.is_left_out(line));
+            }
+        }
+        self.summary.recount();
+    }
+
+    fn mark(&mut self, marked: usize, left_out: bool) -> bool {
+        let Some((line, _)) = self.summary.marked_row(marked) else {
+            return false;
+        };
+        if self.preview.set_left_out(line, left_out).is_err() {
+            return false;
+        }
+        self.summary
+            .set_mark(marked, if left_out { Mark::LeftOut } else { Mark::Kept });
+        true
+    }
+}
+
 pub fn detect_delimiter(bytes: &[u8]) -> Result<CsvDelimiter, String> {
     csv::preview(bytes, None, 0)
         .map(|preview| preview.delimiter)
@@ -107,6 +149,12 @@ pub struct Count {
     pub tone: Tone,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    Kept,
+    LeftOut,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Row {
     ProblemsHead(String),
@@ -120,10 +168,11 @@ pub enum Row {
         skipped: usize,
     },
     New {
+        line: usize,
         date: String,
         payee: String,
         amount: String,
-        possible_duplicate: bool,
+        possible_duplicate: Option<Mark>,
     },
     SkippedHead(String),
     Skipped {
@@ -140,6 +189,17 @@ pub struct Summary {
     pub rows: Vec<Row>,
     pub skipped_rows: Vec<Row>,
     pub to_add: usize,
+    pub left_out: usize,
+    pub marked: Vec<usize>,
+    lines: Lines,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Lines {
+    new: usize,
+    already: usize,
+    pending: usize,
+    unreadable: usize,
 }
 
 impl Summary {
@@ -153,55 +213,8 @@ impl Summary {
         let statement = preview.statement();
         let lines = statement.lines();
         let matches = preview.matches();
-        let new = preview.new_count();
-        let duplicates = preview.possible_duplicate_count();
         let already = preview.already_imported_count();
         let unreadable = unreadable_rows.len();
-        let to_add = new + duplicates;
-
-        let mut counts = vec![
-            Count {
-                figure: figure(to_add),
-                label: plural(to_add, "new row to add", "new rows to add"),
-                tone: Tone::Add,
-            },
-            Count {
-                figure: figure(already),
-                label: "already here, skipped",
-                tone: Tone::Plain,
-            },
-        ];
-        if duplicates > 0 {
-            counts.push(Count {
-                figure: figure(duplicates),
-                label: plural(
-                    duplicates,
-                    "of them may be a duplicate",
-                    "of them may be duplicates",
-                ),
-                tone: Tone::Plain,
-            });
-        }
-        if pending > 0 {
-            counts.push(Count {
-                figure: figure(pending),
-                label: "pending, skipped",
-                tone: Tone::Plain,
-            });
-        }
-        counts.push(Count {
-            figure: figure(unreadable),
-            label: plural(
-                unreadable,
-                "line it couldn\u{2019}t read",
-                "lines it couldn\u{2019}t read",
-            ),
-            tone: if unreadable > 0 {
-                Tone::Broken
-            } else {
-                Tone::Plain
-            },
-        });
 
         let mut rows = Vec::new();
         if unreadable > 0 {
@@ -215,14 +228,8 @@ impl Summary {
                     .map(|row| problem_row(row, delimiter)),
             );
         }
-        let head = match (to_add, lines.len()) {
-            (0, 0) if unreadable == 0 => "The file holds no transactions".to_owned(),
-            (0, 0) => "No other rows".to_owned(),
-            (0, _) => "No new rows: everything in the file is already here".to_owned(),
-            (n, _) => format!("{}, newest first", plural_count(n, "new row", "new rows")),
-        };
         rows.push(Row::NewHead {
-            text: head,
+            text: String::new(),
             skipped: already,
         });
         let mut newest_first: Vec<usize> = statement.indices_oldest_first().rev().collect();
@@ -232,10 +239,19 @@ impl Summary {
             (!matches!(found, LineMatch::AlreadyImported(_))).then(|| {
                 let (date, payee, amount) = cells(&lines[index], this_year);
                 Row::New {
+                    line: index,
                     date,
                     payee,
                     amount,
-                    possible_duplicate: matches!(found, LineMatch::PossibleDuplicate(_)),
+                    possible_duplicate: matches!(found, LineMatch::PossibleDuplicate(_)).then(
+                        || {
+                            if preview.is_left_out(index) {
+                                Mark::LeftOut
+                            } else {
+                                Mark::Kept
+                            }
+                        },
+                    ),
                 }
             })
         }));
@@ -261,21 +277,171 @@ impl Summary {
             );
         }
 
-        Summary {
+        let marked = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                matches!(
+                    row,
+                    Row::New {
+                        possible_duplicate: Some(_),
+                        ..
+                    }
+                )
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let mut summary = Summary {
             subtitle: subtitle(lines, unreadable + pending),
-            counts,
+            counts: Vec::new(),
             rows,
             skipped_rows,
-            to_add,
+            to_add: 0,
+            left_out: 0,
+            marked,
+            lines: Lines {
+                new: lines.len() - already,
+                already,
+                pending,
+                unreadable,
+            },
+        };
+        summary.recount();
+        summary
+    }
+
+    fn recount(&mut self) {
+        self.left_out = (0..self.marked.len())
+            .filter(|&marked| matches!(self.marked_row(marked), Some((_, Mark::LeftOut))))
+            .count();
+        self.to_add = self.lines.new - self.left_out;
+        self.counts = self.lines.counts(self.left_out);
+        let head = self.lines.new_head(self.left_out);
+        for row in &mut self.rows {
+            if let Row::NewHead { text, .. } = row {
+                *text = head;
+                break;
+            }
         }
     }
 
+    pub fn marked_row(&self, marked: usize) -> Option<(usize, Mark)> {
+        match self.rows.get(*self.marked.get(marked)?)? {
+            Row::New {
+                line,
+                possible_duplicate: Some(mark),
+                ..
+            } => Some((*line, *mark)),
+            _ => None,
+        }
+    }
+
+    pub fn marked_at_line(&self, line: usize) -> Option<usize> {
+        (0..self.marked.len())
+            .find(|&marked| self.marked_row(marked).is_some_and(|(at, _)| at == line))
+    }
+
+    fn set_mark(&mut self, marked: usize, mark: Mark) {
+        if let Some(&index) = self.marked.get(marked)
+            && let Some(Row::New {
+                possible_duplicate, ..
+            }) = self.rows.get_mut(index)
+        {
+            *possible_duplicate = Some(mark);
+        }
+    }
+
+    pub fn marked_note(&self) -> Option<String> {
+        match self.marked.len() {
+            0 => None,
+            1 => Some("1 row may be a duplicate of one already here".to_owned()),
+            n => Some(format!(
+                "{} rows may be duplicates of ones already here",
+                figure(n)
+            )),
+        }
+    }
+
+    pub fn can_leave_out_all(&self) -> bool {
+        self.marked.len() > 1 && self.left_out < self.marked.len()
+    }
+
+    pub fn can_put_all_back(&self) -> bool {
+        self.marked.len() > 1 && self.left_out > 0
+    }
+
     pub fn nothing_new(&self) -> bool {
-        self.to_add == 0
+        self.lines.new == 0
+    }
+
+    pub fn all_left_out(&self) -> bool {
+        self.lines.new > 0 && self.to_add == 0
     }
 
     pub fn add_label(&self) -> String {
         format!("Add {}", plural_count(self.to_add, "row", "rows"))
+    }
+}
+
+impl Lines {
+    fn counts(self, left_out: usize) -> Vec<Count> {
+        let to_add = self.new - left_out;
+        let mut counts = vec![
+            Count {
+                figure: figure(to_add),
+                label: plural(to_add, "new row to add", "new rows to add"),
+                tone: Tone::Add,
+            },
+            Count {
+                figure: figure(self.already),
+                label: "already here, skipped",
+                tone: Tone::Plain,
+            },
+        ];
+        if left_out > 0 {
+            counts.push(Count {
+                figure: figure(left_out),
+                label: "left out",
+                tone: Tone::Plain,
+            });
+        }
+        if self.pending > 0 {
+            counts.push(Count {
+                figure: figure(self.pending),
+                label: "pending, skipped",
+                tone: Tone::Plain,
+            });
+        }
+        counts.push(Count {
+            figure: figure(self.unreadable),
+            label: plural(
+                self.unreadable,
+                "line it couldn\u{2019}t read",
+                "lines it couldn\u{2019}t read",
+            ),
+            tone: if self.unreadable > 0 {
+                Tone::Broken
+            } else {
+                Tone::Plain
+            },
+        });
+        counts
+    }
+
+    fn new_head(self, left_out: usize) -> String {
+        match (self.new, self.already) {
+            (0, 0) if self.unreadable == 0 => "The file holds no transactions".to_owned(),
+            (0, 0) => "No other rows".to_owned(),
+            (0, _) => "No new rows: everything in the file is already here".to_owned(),
+            (new, _) => {
+                let mut text = plural_count(new, "new row", "new rows");
+                if left_out > 0 {
+                    let _ = write!(text, ", {} left out", figure(left_out));
+                }
+                text.push_str(", newest first");
+                text
+            }
+        }
     }
 }
 
@@ -553,10 +719,11 @@ mod tests {
         assert_eq!(
             summary.rows[3],
             Row::New {
+                line: 1,
                 date: "30 Nov".into(),
                 payee: "HILLSIDE PHARMACY".into(),
                 amount: "\u{2212}\u{a3}14.20".into(),
-                possible_duplicate: false,
+                possible_duplicate: None,
             }
         );
         assert_eq!(summary.add_label(), "Add 3 rows");
@@ -874,6 +1041,282 @@ mod tests {
             .sum();
         assert_eq!(total, 3);
         assert!(prepared.summary.subtitle.ends_with("3 rows in the file"));
+    }
+
+    fn mapping_with_ids() -> CsvMapping {
+        CsvMapping {
+            transaction_id_column: Some(3),
+            ..mapping()
+        }
+    }
+
+    const HELD: &[u8] = b"Date,Payee,Amount,Id\n\
+        28/11/2026,TOWN HALL CAR PARK,-4.50,A1\n\
+        29/11/2026,GREENWAY SUPERMARKET,-61.40,A2\n\
+        30/11/2026,HILLSIDE PHARMACY,-14.20,A3\n";
+
+    const REISSUED: &[u8] = b"Date,Payee,Amount,Id\n\
+        28/11/2026,TOWN HALL CAR PARK,-4.50,B1\n\
+        01/12/2026,CORNER SHOP,-2.00,B4\n\
+        29/11/2026,GREENWAY SUPERMARKET,-61.40,B2\n\
+        30/11/2026,HILLSIDE PHARMACY,-14.20,A3\n\
+        junk\n";
+
+    fn prepare_with_ids(ledger: &Ledger, id: AccountId, file: &[u8]) -> Prepared {
+        prepare(
+            ledger,
+            file,
+            &mapping_with_ids(),
+            existing(id),
+            "dec.csv",
+            THIS_YEAR,
+        )
+        .unwrap()
+    }
+
+    fn holding(file: &[u8]) -> (Ledger, AccountId) {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let id = account(&ledger, "Everyday", "GBP");
+        commit(&ledger, &prepare_with_ids(&ledger, id, file)).unwrap();
+        (ledger, id)
+    }
+
+    fn marks(summary: &Summary) -> Vec<(&str, Mark)> {
+        summary
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::New {
+                    payee,
+                    possible_duplicate: Some(mark),
+                    ..
+                } => Some((payee.as_str(), *mark)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn head(summary: &Summary) -> &str {
+        summary
+            .rows
+            .iter()
+            .find_map(|row| match row {
+                Row::NewHead { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    fn stored(ledger: &Ledger, id: AccountId, payee: &str) -> usize {
+        let (_, page) = ledger.list_transactions(Some(id), None, 100).unwrap();
+        page.transactions
+            .iter()
+            .filter(|stored| stored.transaction.payee == payee)
+            .count()
+    }
+
+    fn total(summary: &Summary) -> usize {
+        summary
+            .counts
+            .iter()
+            .map(|count| count.figure.parse::<usize>().unwrap())
+            .sum()
+    }
+
+    #[test]
+    fn marked_rows_start_as_kept_and_are_stored_when_kept() {
+        let (ledger, id) = holding(HELD);
+        let prepared = prepare_with_ids(&ledger, id, REISSUED);
+
+        assert_eq!(
+            marks(&prepared.summary),
+            [
+                ("GREENWAY SUPERMARKET", Mark::Kept),
+                ("TOWN HALL CAR PARK", Mark::Kept)
+            ]
+        );
+        assert_eq!(prepared.summary.add_label(), "Add 3 rows");
+        assert_eq!(commit(&ledger, &prepared).unwrap().added, 3);
+        assert_eq!(stored(&ledger, id, "GREENWAY SUPERMARKET"), 2);
+        assert_eq!(stored(&ledger, id, "TOWN HALL CAR PARK"), 2);
+    }
+
+    #[test]
+    fn a_row_left_out_is_not_stored_and_the_other_marked_row_is() {
+        let (ledger, id) = holding(HELD);
+        let mut prepared = prepare_with_ids(&ledger, id, REISSUED);
+
+        prepared.set_left_out(0, true);
+
+        assert_eq!(
+            marks(&prepared.summary),
+            [
+                ("GREENWAY SUPERMARKET", Mark::LeftOut),
+                ("TOWN HALL CAR PARK", Mark::Kept)
+            ]
+        );
+        assert_eq!(commit(&ledger, &prepared).unwrap().added, 2);
+        assert_eq!(stored(&ledger, id, "GREENWAY SUPERMARKET"), 1);
+        assert_eq!(stored(&ledger, id, "TOWN HALL CAR PARK"), 2);
+        assert_eq!(stored(&ledger, id, "CORNER SHOP"), 1);
+    }
+
+    #[test]
+    fn a_row_put_back_is_stored() {
+        let (ledger, id) = holding(HELD);
+        let mut prepared = prepare_with_ids(&ledger, id, REISSUED);
+        let before = prepared.summary.clone();
+
+        prepared.toggle_left_out(1);
+        assert_eq!(prepared.summary.left_out, 1);
+        prepared.toggle_left_out(1);
+
+        assert_eq!(prepared.summary, before);
+        assert_eq!(commit(&ledger, &prepared).unwrap().added, 3);
+        assert_eq!(stored(&ledger, id, "TOWN HALL CAR PARK"), 2);
+    }
+
+    #[test]
+    fn the_counts_follow_the_rows_left_out_and_still_add_up() {
+        let (ledger, id) = holding(HELD);
+        let mut prepared = prepare_with_ids(&ledger, id, REISSUED);
+        assert!(prepared.summary.subtitle.ends_with("5 rows in the file"));
+        assert_eq!(total(&prepared.summary), 5);
+        assert_eq!(head(&prepared.summary), "3 new rows, newest first");
+
+        prepared.set_left_out(0, true);
+
+        assert_eq!(
+            figures(&prepared.summary),
+            [
+                ("2".to_owned(), "new rows to add"),
+                ("1".to_owned(), "already here, skipped"),
+                ("1".to_owned(), "left out"),
+                ("1".to_owned(), "line it couldn\u{2019}t read"),
+            ]
+        );
+        assert_eq!(total(&prepared.summary), 5);
+        assert_eq!(prepared.summary.add_label(), "Add 2 rows");
+        assert_eq!(
+            head(&prepared.summary),
+            "3 new rows, 1 left out, newest first"
+        );
+    }
+
+    #[test]
+    fn all_marked_rows_can_be_left_out_and_put_back_at_once() {
+        let (ledger, id) = holding(HELD);
+        let mut prepared = prepare_with_ids(&ledger, id, REISSUED);
+        let offers = |prepared: &Prepared| {
+            (
+                prepared.summary.can_leave_out_all(),
+                prepared.summary.can_put_all_back(),
+            )
+        };
+        assert_eq!(offers(&prepared), (true, false));
+
+        prepared.set_left_out(1, true);
+        assert_eq!(offers(&prepared), (true, true));
+
+        prepared.set_all_left_out(true);
+        assert_eq!(offers(&prepared), (false, true));
+        assert_eq!(prepared.summary.left_out, 2);
+        assert_eq!(prepared.summary.to_add, 1);
+        assert!(!prepared.summary.all_left_out());
+
+        prepared.set_all_left_out(false);
+        assert_eq!(offers(&prepared), (true, false));
+        assert_eq!(prepared.summary.to_add, 3);
+    }
+
+    #[test]
+    fn one_marked_row_offers_no_action_for_all() {
+        let (ledger, id) = holding(HELD);
+        let one = b"Date,Payee,Amount,Id\n28/11/2026,TOWN HALL CAR PARK,-4.50,B1\n";
+        let mut prepared = prepare_with_ids(&ledger, id, one);
+        assert_eq!(
+            prepared.summary.marked_note().unwrap(),
+            "1 row may be a duplicate of one already here"
+        );
+        assert!(!prepared.summary.can_leave_out_all());
+        prepared.set_left_out(0, true);
+        assert!(!prepared.summary.can_put_all_back());
+
+        let unmarked = prepare_with_ids(&ledger, id, HELD);
+        assert_eq!(unmarked.summary.marked_note(), None);
+    }
+
+    #[test]
+    fn leaving_out_every_new_row_is_not_the_same_as_nothing_new() {
+        let (ledger, id) = holding(HELD);
+        let all = b"Date,Payee,Amount,Id\n\
+            28/11/2026,TOWN HALL CAR PARK,-4.50,B1\n\
+            29/11/2026,GREENWAY SUPERMARKET,-61.40,B2\n";
+        let mut prepared = prepare_with_ids(&ledger, id, all);
+
+        prepared.set_all_left_out(true);
+
+        assert!(prepared.summary.all_left_out());
+        assert!(!prepared.summary.nothing_new());
+        assert_eq!(prepared.summary.add_label(), "Add 0 rows");
+        assert_eq!(
+            head(&prepared.summary),
+            "2 new rows, 2 left out, newest first"
+        );
+
+        let known = prepare_with_ids(&ledger, id, HELD);
+        assert!(known.summary.nothing_new());
+        assert!(!known.summary.all_left_out());
+    }
+
+    #[test]
+    fn choices_stay_with_their_rows_when_the_preview_is_read_again() {
+        let (ledger, id) = holding(HELD);
+        let mut earlier = prepare_with_ids(&ledger, id, REISSUED);
+        earlier.set_left_out(1, true);
+        let line = earlier.summary.marked_row(1).unwrap().0;
+
+        let meanwhile = b"Date,Payee,Amount,Id\n\
+            29/11/2026,GREENWAY SUPERMARKET,-61.40,B2\n\
+            01/12/2026,CORNER SHOP,-2.00,C4\n";
+        commit(&ledger, &prepare_with_ids(&ledger, id, meanwhile)).unwrap();
+        assert!(matches!(
+            commit(&ledger, &earlier),
+            Err(LedgerError::ImportPreviewOutdated)
+        ));
+
+        let mut again = prepare_with_ids(&ledger, id, REISSUED);
+        again.keep_choices_from(&earlier);
+
+        assert_eq!(
+            marks(&again.summary),
+            [
+                ("CORNER SHOP", Mark::Kept),
+                ("TOWN HALL CAR PARK", Mark::LeftOut)
+            ]
+        );
+        assert_eq!(again.summary.marked_at_line(line), Some(1));
+        assert_eq!(again.summary.to_add, 1);
+        assert_eq!(total(&again.summary), 5);
+        commit(&ledger, &again).unwrap();
+        assert_eq!(stored(&ledger, id, "TOWN HALL CAR PARK"), 1);
+        assert_eq!(stored(&ledger, id, "CORNER SHOP"), 2);
+    }
+
+    #[test]
+    fn a_choice_is_dropped_when_its_row_is_no_longer_marked() {
+        let (ledger, id) = holding(HELD);
+        let mut earlier = prepare_with_ids(&ledger, id, REISSUED);
+        earlier.set_left_out(0, true);
+        let meanwhile = b"Date,Payee,Amount,Id\n\
+            29/11/2026,GREENWAY SUPERMARKET,-61.40,B2\n";
+        commit(&ledger, &prepare_with_ids(&ledger, id, meanwhile)).unwrap();
+
+        let mut again = prepare_with_ids(&ledger, id, REISSUED);
+        again.keep_choices_from(&earlier);
+
+        assert_eq!(marks(&again.summary), [("TOWN HALL CAR PARK", Mark::Kept)]);
+        assert_eq!(again.summary.left_out, 0);
     }
 
     #[test]

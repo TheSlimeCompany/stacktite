@@ -7,15 +7,15 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, BoxShadow, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    HighlightStyle, IntoElement, KeyBinding, PathPromptOptions, Pixels, SharedString, StyledText,
-    Subscription, Task, UniformListScrollHandle, Window, actions, div, point, prelude::*, px, rgba,
-    uniform_list,
+    AnyElement, App, BoxShadow, Context, Div, ElementId, Entity, EventEmitter, FocusHandle,
+    Focusable, HighlightStyle, IntoElement, KeyBinding, PathPromptOptions, Pixels, ScrollStrategy,
+    SharedString, Stateful, StyledText, Subscription, Task, UniformListScrollHandle, Window,
+    actions, div, point, prelude::*, px, rgba, uniform_list,
 };
 use stacktite_core::{AccountKind, CsvDelimiter, CsvMapping, Currency};
 use stacktite_ledger::{AccountId, Error as LedgerError, StoredAccount};
 
-use crate::button::Button;
+use crate::button::{self, Button};
 use crate::focus;
 use crate::icon::Icon;
 use crate::input::{TextInput, TextInputEvent};
@@ -29,9 +29,10 @@ use crate::window_frame;
 use crate::{FocusNext, FocusPrevious};
 
 use columns::{Draft, Origin, Role, SampleLine};
-use model::{Committed, Prepared, Row, Target, Tone};
+use model::{Committed, Mark, Prepared, Row, Target, Tone};
 
 pub const KEY_CONTEXT: &str = "ImportSheet";
+const MARKED_CONTEXT: &str = "PossibleDuplicates";
 
 pub(crate) const ABOVE_SHEET: Pixels = px(40.);
 const LEAD_COLUMN: Pixels = theme::CONTAINER_COLUMN_DATE;
@@ -51,8 +52,12 @@ const DATE_ORDER_MENU: Pixels = px(156.);
 const DECIMAL_MENU: Pixels = px(140.);
 const MONEY_OUT_MENU: Pixels = px(148.);
 const SAMPLE_DATE: Pixels = px(88.);
+const FOCUS_BAR: Pixels = px(2.);
 
-actions!(import_sheet, [Cancel, Proceed,]);
+actions!(
+    import_sheet,
+    [Cancel, Proceed, PreviousMarked, NextMarked, ToggleLeftOut,]
+);
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys(key_bindings());
@@ -60,6 +65,7 @@ pub fn bind_keys(cx: &mut App) {
 
 fn key_bindings() -> Vec<KeyBinding> {
     let context = Some(KEY_CONTEXT);
+    let marked = Some(MARKED_CONTEXT);
     let proceed = if cfg!(target_os = "macos") {
         "cmd-enter"
     } else {
@@ -68,6 +74,12 @@ fn key_bindings() -> Vec<KeyBinding> {
     vec![
         KeyBinding::new("escape", Cancel, context),
         KeyBinding::new(proceed, Proceed, context),
+        KeyBinding::new("up", PreviousMarked, marked),
+        KeyBinding::new("k", PreviousMarked, marked),
+        KeyBinding::new("down", NextMarked, marked),
+        KeyBinding::new("j", NextMarked, marked),
+        KeyBinding::new("space", ToggleLeftOut, marked),
+        KeyBinding::new("enter", ToggleLeftOut, marked),
     ]
 }
 
@@ -162,6 +174,7 @@ pub struct ImportSheet {
     prepare_failure: Option<SharedString>,
     preparations: u64,
     show_skipped: bool,
+    marked_at: usize,
     committing: bool,
     commit_failure: Option<SharedString>,
     freshness: Freshness,
@@ -173,6 +186,9 @@ pub struct ImportSheet {
     back_focus: FocusHandle,
     cancel_focus: FocusHandle,
     add_focus: FocusHandle,
+    leave_out_all_focus: FocusHandle,
+    put_all_back_focus: FocusHandle,
+    marked_focus: FocusHandle,
     scroll: UniformListScrollHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -364,6 +380,7 @@ impl ImportSheet {
             prepare_failure: None,
             preparations: 0,
             show_skipped: false,
+            marked_at: 0,
             committing: false,
             commit_failure: None,
             freshness: Freshness::default(),
@@ -375,6 +392,9 @@ impl ImportSheet {
             back_focus: cx.focus_handle(),
             cancel_focus: cx.focus_handle(),
             add_focus: cx.focus_handle(),
+            leave_out_all_focus: cx.focus_handle(),
+            put_all_back_focus: cx.focus_handle(),
+            marked_focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
             _subscriptions: subscriptions,
         };
@@ -727,6 +747,7 @@ impl ImportSheet {
         if fresh || self.prepared.as_ref().map(|p| p.target) != target {
             self.prepared = None;
             self.show_skipped = false;
+            self.marked_at = 0;
         }
         self.prepare_failure = None;
         self.preparations += 1;
@@ -754,7 +775,7 @@ impl ImportSheet {
                 }
                 sheet.preparing = false;
                 match result {
-                    Ok(prepared) => sheet.prepared = Some(Box::new(prepared)),
+                    Ok(prepared) => sheet.show_prepared(prepared),
                     Err(message) => {
                         sheet.prepared = None;
                         sheet.prepare_failure = Some(message.into());
@@ -767,6 +788,74 @@ impl ImportSheet {
         })
         .detach();
         cx.notify();
+    }
+
+    fn show_prepared(&mut self, mut prepared: Prepared) {
+        if let Some(earlier) = &self.prepared {
+            prepared.keep_choices_from(earlier);
+            self.marked_at = earlier
+                .summary
+                .marked_row(self.marked_at)
+                .and_then(|(line, _)| prepared.summary.marked_at_line(line))
+                .unwrap_or(0);
+        }
+        self.prepared = Some(Box::new(prepared));
+    }
+
+    fn change_left_out(
+        &mut self,
+        change: impl FnOnce(&mut Prepared),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.committing {
+            return;
+        }
+        let Some(prepared) = &mut self.prepared else {
+            return;
+        };
+        change(prepared);
+        self.commit_failure = None;
+        self.settle_focus(window, cx);
+        cx.notify();
+    }
+
+    fn toggle_left_out(&mut self, marked: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.marked_at = marked;
+        self.change_left_out(|prepared| prepared.toggle_left_out(marked), window, cx);
+    }
+
+    fn set_all_left_out(&mut self, left_out: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let (pressed, other) = if left_out {
+            (&self.leave_out_all_focus, &self.put_all_back_focus)
+        } else {
+            (&self.put_all_back_focus, &self.leave_out_all_focus)
+        };
+        if !self.committing && pressed.is_focused(window) {
+            window.focus(&other.clone(), cx);
+        }
+        self.change_left_out(|prepared| prepared.set_all_left_out(left_out), window, cx);
+    }
+
+    fn move_marked(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let count = self.marked_count();
+        self.marked_at = step(self.marked_at, count, forward);
+        self.scroll_to_marked();
+        cx.notify();
+    }
+
+    fn marked_count(&self) -> usize {
+        self.prepared
+            .as_ref()
+            .map_or(0, |prepared| prepared.summary.marked.len())
+    }
+
+    fn scroll_to_marked(&self) {
+        if let Some(prepared) = &self.prepared
+            && let Some(&row) = prepared.summary.marked.get(self.marked_at)
+        {
+            self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+        }
     }
 
     fn on_select_event(
@@ -942,7 +1031,7 @@ impl ImportSheet {
             && self
                 .prepared
                 .as_ref()
-                .is_some_and(|prepared| !prepared.summary.nothing_new())
+                .is_some_and(|prepared| prepared.summary.to_add > 0)
     }
 
     fn add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1070,6 +1159,17 @@ impl ImportSheet {
             }
         }
         if !broken && self.step == Step::Preview && !self.committing {
+            if let Some(prepared) = &self.prepared {
+                if prepared.summary.can_leave_out_all() {
+                    order.push(self.leave_out_all_focus.clone());
+                }
+                if prepared.summary.can_put_all_back() {
+                    order.push(self.put_all_back_focus.clone());
+                }
+                if !prepared.summary.marked.is_empty() {
+                    order.push(self.marked_focus.clone());
+                }
+            }
             order.push(self.back_focus.clone());
         }
         if !self.committing {
@@ -1100,6 +1200,9 @@ impl ImportSheet {
         let next = cycle(current, order.len(), forward);
         if let Some(handle) = order.get(next) {
             window.focus(handle, cx);
+            if *handle == self.marked_focus {
+                self.scroll_to_marked();
+            }
         }
     }
 
@@ -1113,11 +1216,19 @@ impl ImportSheet {
         }
     }
 
-    fn rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn rows(
+        &mut self,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
         let Some(prepared) = &self.prepared else {
             return Vec::new();
         };
         let summary = &prepared.summary;
+        let focused = (self.marked_focus.is_focused(window) && window.last_input_was_keyboard())
+            .then(|| summary.marked.get(self.marked_at).copied())
+            .flatten();
         let shown = |index: usize| {
             summary.rows.get(index).or_else(|| {
                 self.show_skipped
@@ -1139,17 +1250,43 @@ impl ImportSheet {
                             } else {
                                 format!("Show the {} skipped", skipped)
                             };
-                            div()
-                                .id("toggle-skipped")
-                                .cursor_pointer()
-                                .text_color(theme::COLOR_ACCENT_TEXT)
-                                .hover(|style| style.text_color(theme::COLOR_INK))
-                                .on_click(toggle)
-                                .child(label)
+                            link_text("toggle-skipped", label).on_click(toggle)
                         });
                         group_head(text.clone()).children(link).into_any_element()
                     }
-                    row => list_row(row, last_problem).into_any_element(),
+                    row => {
+                        let link = match (row, summary.marked.binary_search(&index)) {
+                            (
+                                Row::New {
+                                    possible_duplicate: Some(mark),
+                                    ..
+                                },
+                                Ok(marked),
+                            ) => {
+                                let toggle = cx.listener(move |sheet, _, window, cx| {
+                                    sheet.toggle_left_out(marked, window, cx)
+                                });
+                                Some(
+                                    link_text(("toggle-left-out", marked), mark_action(*mark))
+                                        .on_click(toggle),
+                                )
+                            }
+                            _ => None,
+                        };
+                        list_row(row, last_problem, link)
+                            .when(focused == Some(index), |row| {
+                                row.relative().bg(theme::COLOR_SURFACE_HOVER).child(
+                                    div()
+                                        .absolute()
+                                        .left_0()
+                                        .top_0()
+                                        .w(FOCUS_BAR)
+                                        .h(theme::SPACING_ROW)
+                                        .bg(theme::COLOR_ACCENT),
+                                )
+                            })
+                            .into_any_element()
+                    }
                 })
             })
             .collect()
@@ -1158,6 +1295,31 @@ impl ImportSheet {
 
 fn index_of<T: PartialEq>(all: &[T], value: T) -> usize {
     all.iter().position(|each| *each == value).unwrap_or(0)
+}
+
+fn step(at: usize, len: usize, forward: bool) -> usize {
+    if forward {
+        (at + 1).min(len.saturating_sub(1))
+    } else {
+        at.saturating_sub(1)
+    }
+}
+
+fn mark_action(mark: Mark) -> &'static str {
+    match mark {
+        Mark::Kept => "Leave out",
+        Mark::LeftOut => "Put back",
+    }
+}
+
+fn link_text(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_none()
+        .cursor_pointer()
+        .text_color(theme::COLOR_ACCENT_TEXT)
+        .hover(|style| style.text_color(theme::COLOR_INK))
+        .child(label.into())
 }
 
 fn cycle(current: Option<usize>, len: usize, forward: bool) -> usize {
@@ -1247,6 +1409,7 @@ impl Render for ImportSheet {
                 .flex()
                 .flex_col()
                 .child(self.render_summary(window, cx))
+                .children(self.render_marked_bar(cx))
                 .child(self.render_rows(cx))
                 .into_any_element(),
         };
@@ -1369,6 +1532,64 @@ impl ImportSheet {
                 summary.child(self.render_new_account(cx))
             })
             .children(counts)
+    }
+
+    fn render_marked_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let summary = &self.prepared.as_ref()?.summary;
+        let note = summary.marked_note()?;
+        let all = |id: &'static str, label: &'static str, focus: &FocusHandle, left_out| {
+            let click = cx.listener(move |sheet, _, window, cx| {
+                sheet.set_all_left_out(left_out, window, cx);
+            });
+            let press = cx.listener(move |sheet, _: &button::Press, window, cx| {
+                sheet.set_all_left_out(left_out, window, cx);
+            });
+            link_text(id, label)
+                .key_context(button::KEY_CONTEXT)
+                .track_focus(focus::control(focus, self.committing))
+                .px(theme::SPACING_1)
+                .mx(-theme::SPACING_1)
+                .rounded(theme::RADIUS_SM)
+                .focus_visible(|style| style.shadow(vec![focus_ring()]))
+                .on_click(click)
+                .on_action(press)
+        };
+        let leave_out = summary.can_leave_out_all().then(|| {
+            all(
+                "leave-out-all",
+                "Leave out all",
+                &self.leave_out_all_focus,
+                true,
+            )
+        });
+        let put_back = summary.can_put_all_back().then(|| {
+            all(
+                "put-all-back",
+                "Put all back",
+                &self.put_all_back_focus,
+                false,
+            )
+        });
+        Some(
+            div()
+                .h(theme::SPACING_ROW)
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(theme::SPACING_4)
+                .px(theme::SPACING_8)
+                .border_b_1()
+                .border_color(theme::COLOR_HAIRLINE)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(theme::COLOR_INK_2)
+                        .child(note),
+                )
+                .children(leave_out)
+                .children(put_back),
+        )
     }
 
     fn render_new_account(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1690,15 +1911,37 @@ impl ImportSheet {
             } else {
                 0
             };
-        uniform_list(
+        let list = uniform_list(
             "import-rows",
             count,
-            cx.processor(|sheet, range, _window, cx| sheet.rows(range, cx)),
+            cx.processor(|sheet, range, window, cx| sheet.rows(range, window, cx)),
         )
         .track_scroll(&self.scroll)
         .flex_1()
-        .min_h_0()
-        .into_any_element()
+        .min_h_0();
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .when(!summary.marked.is_empty(), |rows| {
+                rows.key_context(MARKED_CONTEXT)
+                    .track_focus(focus::control(&self.marked_focus, self.committing))
+                    .on_action(
+                        cx.listener(|sheet, _: &PreviousMarked, _, cx| {
+                            sheet.move_marked(false, cx)
+                        }),
+                    )
+                    .on_action(
+                        cx.listener(|sheet, _: &NextMarked, _, cx| sheet.move_marked(true, cx)),
+                    )
+                    .on_action(cx.listener(|sheet, _: &ToggleLeftOut, window, cx| {
+                        sheet.toggle_left_out(sheet.marked_at, window, cx);
+                        sheet.scroll_to_marked();
+                    }))
+            })
+            .child(list)
+            .into_any_element()
     }
 
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1706,11 +1949,19 @@ impl ImportSheet {
             .prepared
             .as_ref()
             .is_some_and(|prepared| prepared.summary.nothing_new());
+        let all_left_out = self
+            .prepared
+            .as_ref()
+            .is_some_and(|prepared| prepared.summary.all_left_out());
         let broken = matches!(self.file, File::Broken(_));
         let (note, note_colour): (SharedString, _) = match &self.commit_failure {
             Some(failure) => (failure.clone(), theme::COLOR_BROKEN),
             None if broken => ("Nothing was added.".into(), theme::COLOR_MUTED),
             None if nothing_new => ("Nothing new in this file".into(), theme::COLOR_MUTED),
+            None if all_left_out => (
+                "Every new row has been left out.".into(),
+                theme::COLOR_MUTED,
+            ),
             None if self.choice == Choice::New => (
                 "Creates the account and adds its rows. Nothing is added until you press Add."
                     .into(),
@@ -2054,7 +2305,7 @@ fn group_head(text: String) -> gpui::Div {
         )
 }
 
-fn list_row(row: &Row, last_problem: bool) -> gpui::Div {
+fn list_row(row: &Row, last_problem: bool, link: Option<Stateful<Div>>) -> Div {
     let line = || {
         div()
             .w_full()
@@ -2141,21 +2392,38 @@ fn list_row(row: &Row, last_problem: bool) -> gpui::Div {
             payee,
             amount: money,
             possible_duplicate,
-        } => line()
-            .border_color(theme::COLOR_HAIRLINE_SOFT)
-            .text_size(theme::TEXT_LABEL)
-            .child(lead(date.clone()))
-            .child(truncated(payee.clone()).text_color(theme::COLOR_INK))
-            .when(*possible_duplicate, |row| {
-                row.child(
+            ..
+        } => {
+            let left_out = *possible_duplicate == Some(Mark::LeftOut);
+            let ink = if left_out {
+                theme::COLOR_FAINT
+            } else {
+                theme::COLOR_INK
+            };
+            line()
+                .border_color(theme::COLOR_HAIRLINE_SOFT)
+                .text_size(theme::TEXT_LABEL)
+                .child(
+                    lead(date.clone()).when(left_out, |date| date.text_color(theme::COLOR_FAINT)),
+                )
+                .child(truncated(payee.clone()).text_color(ink))
+                .children(possible_duplicate.map(|mark| {
+                    let (text, colour) = match mark {
+                        Mark::Kept => ("May be a duplicate", theme::COLOR_ATTENTION),
+                        Mark::LeftOut => ("Left out", theme::COLOR_FAINT),
+                    };
                     div()
                         .w(theme::CONTAINER_COLUMN_CATEGORY)
                         .flex_none()
-                        .text_color(theme::COLOR_ATTENTION)
-                        .child("May be a duplicate"),
-                )
-            })
-            .child(amount(money.clone(), theme::COLOR_INK)),
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .whitespace_nowrap()
+                        .child(div().text_color(colour).child(text))
+                        .children(link)
+                }))
+                .child(amount(money.clone(), ink))
+        }
         Row::SkippedHead(text) => group_head(text.clone()),
         Row::Skipped {
             date,
@@ -2213,7 +2481,16 @@ mod tests {
 
     #[test]
     fn every_key_binding_parses() {
-        assert_eq!(key_bindings().len(), 2);
+        assert_eq!(key_bindings().len(), 8);
+    }
+
+    #[test]
+    fn arrows_move_one_marked_row_and_stop_at_the_ends() {
+        assert_eq!(step(0, 3, true), 1);
+        assert_eq!(step(2, 3, true), 2);
+        assert_eq!(step(2, 3, false), 1);
+        assert_eq!(step(0, 3, false), 0);
+        assert_eq!(step(0, 0, true), 0);
     }
 
     #[test]
