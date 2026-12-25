@@ -7,6 +7,7 @@ pub mod icon;
 pub mod import_sheet;
 pub mod input;
 pub mod money;
+mod outdated;
 pub mod places;
 pub mod segmented;
 pub mod select;
@@ -16,8 +17,8 @@ pub mod watch;
 mod window_frame;
 
 use gpui::{
-    AnyElement, App, Bounds, Context, Entity, FocusHandle, KeyBinding, SharedString, Subscription,
-    Window, actions, div, prelude::*, px, size,
+    AnyElement, App, Bounds, Context, Div, Entity, FocusHandle, KeyBinding, SharedString,
+    Subscription, Window, actions, div, prelude::*, px, size,
 };
 use stacktite_ledger::Ledger;
 
@@ -93,8 +94,10 @@ struct Shell {
     not_built: Entity<NotBuiltView>,
     focus: FocusHandle,
     nav_focus: [FocusHandle; 4],
+    quit_focus: FocusHandle,
     current: Place,
     _refocus: Subscription,
+    _outdated: Subscription,
     _account_opened: Subscription,
 }
 
@@ -106,6 +109,11 @@ impl Shell {
             window.focus(&shell.focus, cx)
         });
         let watch = cx.new(|cx| LedgerWatch::new(ledger, cx));
+        let outdated = cx.observe(&watch, |_: &mut Shell, watch, cx| {
+            if watch.read(cx).is_outdated() {
+                cx.notify();
+            }
+        });
         let accounts = cx.new(|cx| AccountsView::new(watch.clone(), cx));
         let account_opened = cx.subscribe_in(
             &accounts,
@@ -127,8 +135,10 @@ impl Shell {
             focus_before_import: None,
             focus,
             nav_focus: std::array::from_fn(|_| cx.focus_handle()),
+            quit_focus: cx.focus_handle(),
             current: Place::FIRST,
             _refocus: refocus,
+            _outdated: outdated,
             _account_opened: account_opened,
         }
     }
@@ -145,6 +155,9 @@ impl Shell {
             let chosen = chosen.await;
             this.update_in(cx, |shell, window, cx| {
                 shell.choosing_file = false;
+                if shell.watch.read(cx).is_outdated() {
+                    return;
+                }
                 match chosen {
                     Ok(Some(path)) => shell.open_sheet(path, window, cx),
                     Ok(None) => {}
@@ -229,15 +242,40 @@ impl Shell {
                 .update(cx, |view, cx| view.focus_account(drill.account, window, cx));
         }
     }
+
+    fn ground(&self) -> Div {
+        div()
+            .track_focus(&self.focus)
+            .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
+            .on_action(|_: &FocusPrevious, window, cx| window.focus_prev(cx))
+            .size_full()
+            .relative()
+            .flex()
+            .bg(theme::COLOR_GROUND)
+            .text_color(theme::COLOR_INK)
+            .font_family(theme::FONT_SANS)
+            .font_weight(theme::FONT_WEIGHT_REGULAR)
+            .font_features(theme::font_features())
+            .text_size(theme::TEXT_BODY)
+            .line_height(theme::LEADING_BODY)
+    }
 }
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.watch.read(cx).is_outdated() {
+            let content = self
+                .ground()
+                .child(TitleStrip::new())
+                .child(outdated::message(&self.quit_focus))
+                .child(window_frame::controls(false, window.window_controls()));
+            return window_frame::frame(content, window);
+        }
         let sheet_top = self.import.as_ref().map(|_| import_sheet::ABOVE_SHEET);
         let title_strip = || TitleStrip::new().above_sheet(sheet_top);
         let ledger = self.drilled.as_ref().unwrap_or(&self.ledger);
-        let content = div()
-            .track_focus(&self.focus)
+        let content = self
+            .ground()
             .on_action(
                 cx.listener(|this, _: &OpenHome, window, cx| this.open(Place::Home, window, cx)),
             )
@@ -256,18 +294,6 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|this, _: &GoBack, window, cx| this.go_back(window, cx)))
             .on_action(cx.listener(|this, _: &ImportFile, window, cx| this.import_file(window, cx)))
-            .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
-            .on_action(|_: &FocusPrevious, window, cx| window.focus_prev(cx))
-            .size_full()
-            .relative()
-            .flex()
-            .bg(theme::COLOR_GROUND)
-            .text_color(theme::COLOR_INK)
-            .font_family(theme::FONT_SANS)
-            .font_weight(theme::FONT_WEIGHT_REGULAR)
-            .font_features(theme::font_features())
-            .text_size(theme::TEXT_BODY)
-            .line_height(theme::LEADING_BODY)
             .when(sheet_top.is_none(), |content| content.child(title_strip()))
             .child(
                 Sidebar::new(
@@ -330,4 +356,154 @@ fn content(
         .flex_col()
         .child(view)
         .into_any_element()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::path::PathBuf;
+
+    use gpui::{Action, AnyWindowHandle, AsyncApp, Keystroke, WindowOptions};
+
+    use super::*;
+
+    struct Open {
+        ledger: Ledger,
+        shell: Entity<Shell>,
+        window: AnyWindowHandle,
+    }
+
+    impl Open {
+        fn draw(&self, cx: &mut AsyncApp) {
+            self.window
+                .update(cx, |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+        }
+
+        fn press(&self, key: &'static str, cx: &mut AsyncApp) {
+            let keystroke = Keystroke::parse(key).unwrap();
+            self.window
+                .update(cx, |_, window, cx| window.dispatch_keystroke(keystroke, cx))
+                .unwrap();
+            self.draw(cx);
+        }
+
+        fn takes(&self, action: &dyn Action, cx: &mut AsyncApp) -> bool {
+            self.window
+                .update(cx, |_, window, cx| window.is_action_available(action, cx))
+                .unwrap()
+        }
+
+        fn takes_any_shortcut(&self, cx: &mut AsyncApp) -> bool {
+            let shortcuts: [&dyn Action; 6] = [
+                &OpenHome,
+                &OpenLedger,
+                &OpenTrends,
+                &OpenAccounts,
+                &GoBack,
+                &ImportFile,
+            ];
+            shortcuts.iter().any(|action| self.takes(*action, cx))
+        }
+
+        fn open_sheet(&self, cx: &mut AsyncApp) {
+            self.window
+                .update(cx, |_, window, cx| {
+                    self.shell.update(cx, |shell, cx| {
+                        shell.open_sheet(PathBuf::from("no-such-file.csv"), window, cx)
+                    })
+                })
+                .unwrap();
+            self.draw(cx);
+        }
+
+        fn upgrade_and_refuse_one_read(&self) {
+            self.ledger.upgrade_as_a_newer_build_would().unwrap();
+            self.ledger.list_accounts().unwrap_err();
+        }
+    }
+
+    fn in_a_window(test: impl AsyncFnOnce(Open, &mut AsyncApp) + 'static) {
+        gpui_platform::headless().run(|cx| {
+            bind_all_keys(cx);
+            cx.spawn(async move |cx| {
+                let ledger = Ledger::open_in_memory().unwrap();
+                let shown = ledger.clone();
+                let opening = cx.update(|cx| {
+                    cx.open_window(WindowOptions::default(), |window, cx| {
+                        cx.new(|cx| Shell::new(shown, window, cx))
+                    })
+                });
+                let window = opening.await.unwrap();
+                let open = Open {
+                    ledger,
+                    shell: window.entity(cx).unwrap(),
+                    window: window.into(),
+                };
+                open.draw(cx);
+                test(open, cx).await;
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    }
+
+    #[test]
+    fn a_refused_call_replaces_the_place_shown_and_its_shortcuts() {
+        in_a_window(async |open, cx| {
+            for (key, place) in ["ctrl-1", "ctrl-2", "ctrl-3", "ctrl-4"]
+                .into_iter()
+                .zip(Place::ALL)
+            {
+                open.press(key, cx);
+                assert_eq!(open.shell.read_with(cx, |shell, _| shell.current), place);
+            }
+            assert!(open.takes_any_shortcut(cx));
+
+            open.upgrade_and_refuse_one_read();
+            open.draw(cx);
+
+            assert!(!open.takes_any_shortcut(cx));
+            open.press("ctrl-1", cx);
+            let current = open.shell.read_with(cx, |shell, _| shell.current);
+            assert_eq!(current, Place::Accounts);
+        });
+    }
+
+    #[test]
+    fn an_open_import_sheet_is_covered_and_takes_no_keys() {
+        in_a_window(async |open, cx| {
+            open.open_sheet(cx);
+            assert!(open.takes(&import_sheet::Cancel, cx));
+
+            open.upgrade_and_refuse_one_read();
+            open.draw(cx);
+
+            assert!(!open.takes(&import_sheet::Cancel, cx));
+            open.press("escape", cx);
+            assert!(open.shell.read_with(cx, |shell, _| shell.import.is_some()));
+        });
+    }
+
+    #[test]
+    fn the_quit_button_waits_for_tab_and_is_the_only_stop() {
+        in_a_window(async |open, cx| {
+            open.open_sheet(cx);
+            open.upgrade_and_refuse_one_read();
+            open.draw(cx);
+
+            let quit = open
+                .shell
+                .read_with(cx, |shell, _| shell.quit_focus.clone());
+            let on_quit = |cx: &mut AsyncApp| {
+                open.window
+                    .update(cx, |_, window, _| quit.is_focused(window))
+                    .unwrap()
+            };
+            assert!(!on_quit(cx));
+            for _ in 0..2 {
+                open.press("tab", cx);
+                assert!(on_quit(cx));
+            }
+        });
+    }
 }

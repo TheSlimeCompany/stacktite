@@ -11,7 +11,7 @@ pub struct LedgerWatch {
     revision: Option<Revision>,
     checking: bool,
     check_again: bool,
-    _poll: Task<()>,
+    poll: Option<Task<()>>,
 }
 
 impl LedgerWatch {
@@ -29,7 +29,7 @@ impl LedgerWatch {
             revision: None,
             checking: false,
             check_again: false,
-            _poll: poll,
+            poll: Some(poll),
         }
     }
 
@@ -39,6 +39,10 @@ impl LedgerWatch {
 
     pub fn revision(&self) -> Option<Revision> {
         self.revision
+    }
+
+    pub fn is_outdated(&self) -> bool {
+        self.ledger.is_outdated()
     }
 
     pub fn write<T: Send + 'static>(
@@ -71,6 +75,12 @@ impl LedgerWatch {
                 {
                     watch.revision = Some(revision);
                     cx.notify();
+                }
+                if watch.is_outdated() {
+                    if watch.poll.take().is_some() {
+                        cx.notify();
+                    }
+                    return;
                 }
                 if mem::take(&mut watch.check_again) {
                     watch.check(cx);
@@ -235,5 +245,34 @@ mod tests {
         assert!(freshness.changed(ledger.commit()));
         assert!(!freshness.loaded(None));
         assert!(freshness.changed(ledger.now()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_outdated_ledger_is_reported_and_ends_the_checks() {
+        gpui_platform::headless().run(|cx| {
+            let ledger = Ledger::open_in_memory().unwrap();
+            let watch = cx.new(|cx| LedgerWatch::new(ledger.clone(), cx));
+            let reported = std::rc::Rc::new(std::cell::Cell::new(false));
+            let report = reported.clone();
+            cx.observe(&watch, move |watch, cx| {
+                report.set(watch.read(cx).is_outdated())
+            })
+            .detach();
+            cx.spawn(async move |cx| {
+                cx.background_executor().timer(CHECK_EVERY * 3 / 2).await;
+                assert!(watch.read_with(cx, |watch, _| watch.poll.is_some()));
+                assert!(!reported.get());
+
+                ledger.upgrade_as_a_newer_build_would().unwrap();
+                ledger.list_accounts().unwrap_err();
+                cx.background_executor().timer(CHECK_EVERY * 3 / 2).await;
+
+                assert!(reported.get());
+                assert!(watch.read_with(cx, |watch, _| watch.poll.is_none()));
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
     }
 }
