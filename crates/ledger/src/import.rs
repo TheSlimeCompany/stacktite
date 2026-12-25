@@ -9,7 +9,10 @@ use crate::transactions::{account_currency, insert_transactions};
 use crate::{AccountId, Error, Ledger, Result, Revision, TransactionId};
 use matching::{Candidates, Content, Line, Stored};
 
+pub use undo::{AccountImports, ImportTime, StoredImport, UndoEffect};
+
 mod matching;
+mod undo;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ImportId(pub(crate) i64);
@@ -223,7 +226,8 @@ const BY_FINGERPRINT: &str = "SELECT id, bank_transaction_id IS NOT NULL FROM tr
 const WITH_STEM: &str = "SELECT id, bank_transaction_id IS NOT NULL, fingerprint FROM transactions
      WHERE account_id = ?1 AND fingerprint > ?2 AND fingerprint < ?3";
 
-const SAVE_BANK_TRANSACTION_ID: &str = "UPDATE transactions SET bank_transaction_id = ?2
+const SAVE_BANK_TRANSACTION_ID: &str = "UPDATE transactions
+     SET bank_transaction_id = ?2, bank_id_saved_by = ?3
      WHERE id = ?1 AND bank_transaction_id IS NULL";
 
 impl Ledger {
@@ -385,10 +389,9 @@ fn commit_lines(
         })
         .collect();
     let mut renumbered = matching::renumber(&lines, &kept, &candidates)?;
-    save_bank_ids(tx, &matches.bank_ids_to_save)?;
-
     let added = kept.iter().filter(|&&kept| kept).count();
     let import = record_import(tx, account, &source.file_name, added, found.len() - added)?;
+    save_bank_ids(tx, import, &matches.bank_ids_to_save)?;
     if let Some(mapping) = &source.csv_mapping {
         csv_mappings::save(tx, account, mapping)?;
     }
@@ -490,10 +493,14 @@ fn load_candidates<'a>(
     )
 }
 
-fn save_bank_ids(conn: &Connection, bank_ids: &[(TransactionId, &str)]) -> Result<()> {
+fn save_bank_ids(
+    conn: &Connection,
+    import: ImportId,
+    bank_ids: &[(TransactionId, &str)],
+) -> Result<()> {
     let mut save = conn.prepare_cached(SAVE_BANK_TRANSACTION_ID)?;
     for (id, bank_id) in bank_ids {
-        save.execute(params![id.0, bank_id])?;
+        save.execute(params![id.0, bank_id, import.0])?;
     }
     Ok(())
 }
@@ -533,7 +540,7 @@ mod tests {
         Currency::new(code).unwrap()
     }
 
-    fn create_account(ledger: &Ledger, name: &str, code: &str) -> AccountId {
+    pub(super) fn create_account(ledger: &Ledger, name: &str, code: &str) -> AccountId {
         let account = Account::new(name, AccountKind::Current, currency(code), None).unwrap();
         ledger.create_account(&account).unwrap()
     }
@@ -542,7 +549,7 @@ mod tests {
         Date::new(2026, 12, n).unwrap()
     }
 
-    fn line(n: u8, minor: i64, payee: &str, bank_id: Option<&str>) -> StatementLine {
+    pub(super) fn line(n: u8, minor: i64, payee: &str, bank_id: Option<&str>) -> StatementLine {
         StatementLine {
             posted: day(n),
             amount: Money::from_minor(minor, currency("GBP")),
@@ -559,7 +566,7 @@ mod tests {
         }
     }
 
-    fn statement(lines: Vec<StatementLine>) -> Statement {
+    pub(super) fn statement(lines: Vec<StatementLine>) -> Statement {
         let mut seen: HashMap<String, u64> = HashMap::new();
         let prints = lines
             .iter()
@@ -579,7 +586,11 @@ mod tests {
         Statement::new(StatementAccount::default(), lines, prints).unwrap()
     }
 
-    fn import(ledger: &Ledger, account: AccountId, lines: Vec<StatementLine>) -> ImportOutcome {
+    pub(super) fn import(
+        ledger: &Ledger,
+        account: AccountId,
+        lines: Vec<StatementLine>,
+    ) -> ImportOutcome {
         let preview = ledger
             .preview_import(
                 ImportTarget::Account(account),
@@ -590,7 +601,7 @@ mod tests {
         ledger.commit_import(&preview).unwrap()
     }
 
-    fn stored(ledger: &Ledger, account: AccountId) -> Vec<StoredTransaction> {
+    pub(super) fn stored(ledger: &Ledger, account: AccountId) -> Vec<StoredTransaction> {
         let (_, page) = ledger
             .list_transactions(
                 &crate::TransactionFilter::account(account),
@@ -602,7 +613,7 @@ mod tests {
         page.transactions
     }
 
-    fn prints(ledger: &Ledger, account: AccountId) -> Vec<(String, Option<String>)> {
+    pub(super) fn prints(ledger: &Ledger, account: AccountId) -> Vec<(String, Option<String>)> {
         let mut found: Vec<_> = stored(ledger, account)
             .into_iter()
             .map(|s| {
@@ -616,17 +627,17 @@ mod tests {
         found
     }
 
-    fn import_rows(ledger: &Ledger) -> i64 {
+    pub(super) fn import_rows(ledger: &Ledger) -> i64 {
         ledger
             .read(|conn| Ok(conn.query_row("SELECT count(*) FROM imports", [], |row| row.get(0))?))
             .unwrap()
     }
 
-    fn last_imported(ledger: &Ledger) -> Option<AccountId> {
+    pub(super) fn last_imported(ledger: &Ledger) -> Option<AccountId> {
         ledger.import_start().unwrap().1.last_imported
     }
 
-    fn kinds(matches: &[LineMatch]) -> Vec<&'static str> {
+    pub(super) fn kinds(matches: &[LineMatch]) -> Vec<&'static str> {
         matches
             .iter()
             .map(|m| match m {
@@ -651,7 +662,7 @@ mod tests {
             .collect()
     }
 
-    fn some(id: &str) -> Option<String> {
+    pub(super) fn some(id: &str) -> Option<String> {
         Some(id.to_owned())
     }
 

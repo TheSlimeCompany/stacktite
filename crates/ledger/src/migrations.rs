@@ -151,6 +151,10 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     ) STRICT;",
     "CREATE INDEX transactions_account_posted_amount
         ON transactions (account_id, posted, amount_minor);",
+    "ALTER TABLE transactions ADD COLUMN bank_id_saved_by INTEGER REFERENCES imports (id)
+        CHECK (bank_id_saved_by IS NULL OR bank_transaction_id IS NOT NULL);
+    CREATE INDEX transactions_bank_id_saved_by ON transactions (bank_id_saved_by)
+        WHERE bank_id_saved_by IS NOT NULL;",
 ];
 
 pub(crate) fn user_version(conn: &Connection) -> Result<usize> {
@@ -561,6 +565,7 @@ mod tests {
                 ("transactions_account_fingerprint".to_owned(), true),
                 ("transactions_account_posted".to_owned(), false),
                 ("transactions_account_posted_amount".to_owned(), false),
+                ("transactions_bank_id_saved_by".to_owned(), false),
                 ("transactions_category".to_owned(), false),
                 ("transactions_import".to_owned(), false),
                 ("transactions_posted".to_owned(), false),
@@ -607,7 +612,7 @@ mod tests {
             .unwrap()
             .map(|row| row.unwrap())
             .collect();
-        assert_eq!(parents, ["accounts", "categories", "imports"]);
+        assert_eq!(parents, ["accounts", "categories", "imports", "imports"]);
 
         assert!(insert_transaction(&conn, 404, "2026-01-01", "orphan").is_err());
         let leftovers: i64 = conn
@@ -835,6 +840,24 @@ mod tests {
             .unwrap();
         assert_eq!(unlinked, 3);
         assert!(foreign_keys_on(&conn));
+    }
+
+    #[test]
+    fn the_database_refuses_a_saved_bank_id_with_no_id_or_no_import() {
+        let conn = current_ledger();
+        insert_account(&conn, 1, "a").unwrap();
+        insert_transaction(&conn, 1, "2026-01-01", "x").unwrap();
+        conn.execute_batch(
+            "INSERT INTO imports (id, account_id, imported_at, file_name, added, skipped)
+                VALUES (1, 1, '2026-12-15T13:50:08Z', 'march.csv', 0, 1)",
+        )
+        .unwrap();
+        let set = |values: &str| conn.execute(&format!("UPDATE transactions SET {values}"), []);
+        assert!(set("bank_id_saved_by = 1").is_err());
+        assert!(set("bank_transaction_id = 'P', bank_id_saved_by = 9").is_err());
+        set("bank_transaction_id = 'P', bank_id_saved_by = 1").unwrap();
+        assert!(set("bank_transaction_id = NULL").is_err());
+        assert!(conn.execute("DELETE FROM imports", []).is_err());
     }
 
     #[test]

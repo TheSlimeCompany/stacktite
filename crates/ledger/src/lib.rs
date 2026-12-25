@@ -14,8 +14,8 @@ pub use accounts::{
 pub use backup::ExistingFile;
 pub use categories::{CategoryId, StoredCategory};
 pub use import::{
-    ImportId, ImportOutcome, ImportPreview, ImportSource, ImportStart, ImportTarget, LineMatch,
-    LineOutcome,
+    AccountImports, ImportId, ImportOutcome, ImportPreview, ImportSource, ImportStart,
+    ImportTarget, ImportTime, LineMatch, LineOutcome, StoredImport, UndoEffect,
 };
 pub use storage::Storage;
 pub use transactions::{
@@ -124,6 +124,10 @@ pub enum Error {
     },
     #[error("the copy was stopped before it finished")]
     BackupStopped,
+    #[error("there is no import with id {0}")]
+    UnknownImport(ImportId),
+    #[error("what undoing the import takes back changed after it was counted; check again")]
+    UndoEffectChanged,
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
 }
@@ -523,6 +527,8 @@ mod tests {
                 source: std::io::Error::other("denied"),
             },
             Error::BackupStopped,
+            Error::UnknownImport(ImportId(5)),
+            Error::UndoEffectChanged,
             Error::Sqlite(rusqlite::Error::QueryReturnedNoRows),
         ];
 
@@ -532,6 +538,7 @@ mod tests {
                 "AccountId(",
                 "CategoryId(",
                 "Currency(",
+                "ImportId(",
                 "TransactionId(",
                 "Some(",
                 "None",

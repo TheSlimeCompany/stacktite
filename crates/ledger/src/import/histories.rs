@@ -83,31 +83,53 @@ fn statement(file: &File) -> Statement {
     Statement::new(StatementAccount::default(), lines, prints).unwrap()
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ModelRow {
+    id: TransactionId,
+    occurrence: u64,
+    bank_id: Option<String>,
+    added_by: usize,
+    bank_id_saved_by: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default)]
 struct ModelLedger {
-    rows: Vec<(u64, Option<String>)>,
+    rows: Vec<ModelRow>,
+    transactions: i64,
+    imports: usize,
 }
 
 impl ModelLedger {
+    fn of(history: &[File]) -> Self {
+        let mut ledger = ModelLedger::default();
+        for file in history {
+            ledger.import(file);
+        }
+        ledger
+    }
+
     fn import(&mut self, file: &File) -> usize {
+        let import = self.imports;
+        self.imports += 1;
         let statement = statement(file);
         let lines = Line::all(&statement);
         let candidates = Candidates::load(
             &lines,
             |bank_id| {
-                let at = self
+                let holder = self
                     .rows
                     .iter()
-                    .position(|(_, id)| id.as_deref() == Some(bank_id));
-                Ok(at.map(row_id))
+                    .find(|row| row.bank_id.as_deref() == Some(bank_id));
+                Ok(holder.map(|row| row.id))
             },
             |_| {
-                let stored = self.rows.iter().enumerate();
-                Ok(stored
-                    .map(|(at, (occurrence, id))| Stored {
-                        id: row_id(at),
-                        occurrence: *occurrence,
-                        has_bank_id: id.is_some(),
+                Ok(self
+                    .rows
+                    .iter()
+                    .map(|row| Stored {
+                        id: row.id,
+                        occurrence: row.occurrence,
+                        has_bank_id: row.bank_id.is_some(),
                     })
                     .collect())
             },
@@ -121,26 +143,61 @@ impl ModelLedger {
             .collect();
         let renumbered = matching::renumber(&lines, &kept, &candidates).unwrap();
 
-        for (TransactionId(row), bank_id) in matches.bank_ids_to_save {
-            let stored = &mut self.rows[usize::try_from(row).unwrap()].1;
-            assert_eq!(*stored, None, "a stored id was replaced");
-            *stored = Some(bank_id.to_owned());
+        for (id, bank_id) in matches.bank_ids_to_save {
+            let row = self.rows.iter_mut().find(|row| row.id == id).unwrap();
+            assert_eq!(row.bank_id, None, "a stored id was replaced");
+            row.bank_id = Some(bank_id.to_owned());
+            row.bank_id_saved_by = Some(import);
         }
         let before = self.rows.len();
         for index in (0..lines.len()).filter(|&index| kept[index]) {
             let print = renumbered
                 .get(&index)
                 .unwrap_or(&statement.fingerprints()[index]);
-            let (_, occurrence) = print.as_str().rsplit_once('|').unwrap();
-            self.rows
-                .push((occurrence.parse().unwrap(), file[index].map(str::to_owned)));
+            self.transactions += 1;
+            self.rows.push(ModelRow {
+                id: TransactionId(self.transactions),
+                occurrence: occurrence(print),
+                bank_id: file[index].map(str::to_owned),
+                added_by: import,
+                bank_id_saved_by: None,
+            });
         }
         self.rows.len() - before
     }
+
+    fn undo(&mut self, import: usize) {
+        self.rows.retain(|row| row.added_by != import);
+        for row in &mut self.rows {
+            if row.bank_id_saved_by == Some(import) {
+                row.bank_id = None;
+                row.bank_id_saved_by = None;
+            }
+        }
+    }
+
+    fn held(&self) -> Vec<(u64, Option<String>)> {
+        let mut held: Vec<_> = self
+            .rows
+            .iter()
+            .map(|row| (row.occurrence, row.bank_id.clone()))
+            .collect();
+        held.sort_unstable();
+        held
+    }
+
+    fn check(&self, history: &[File]) {
+        check_holds_what_the_files_describe(
+            history,
+            self.rows.iter().map(|row| row.occurrence),
+            self.rows.iter().map(|row| row.bank_id.clone()),
+        );
+    }
 }
 
-fn row_id(at: usize) -> TransactionId {
-    TransactionId(i64::try_from(at).unwrap())
+fn occurrence(print: &Fingerprint) -> u64 {
+    let (_, occurrence) = print.as_str().rsplit_once('|').unwrap();
+    occurrence.parse().unwrap()
 }
 
 fn check_holds_what_the_files_describe(
@@ -165,22 +222,12 @@ fn check_holds_what_the_files_describe(
 
 fn check_in_the_model(histories: Vec<Vec<File>>) {
     for history in histories {
-        let mut ledger = ModelLedger::default();
-        for file in &history {
-            ledger.import(file);
-        }
-        let check = |ledger: &ModelLedger| {
-            check_holds_what_the_files_describe(
-                &history,
-                ledger.rows.iter().map(|(occurrence, _)| *occurrence),
-                ledger.rows.iter().map(|(_, id)| id.clone()),
-            );
-        };
-        check(&ledger);
+        let mut ledger = ModelLedger::of(&history);
+        ledger.check(&history);
         for file in &history {
             assert_eq!(ledger.import(file), 0, "{history:?} then {file:?}");
         }
-        check(&ledger);
+        ledger.check(&history);
     }
 }
 
@@ -198,6 +245,77 @@ fn files_that_repeat_an_id_leave_what_they_describe() {
     check_in_the_model(histories(&files, 3));
 }
 
+fn check_undo_in_the_model(histories: &[Vec<File>]) {
+    for history in histories {
+        let imported = ModelLedger::of(history);
+        for undone in 0..history.len() {
+            let mut ledger = imported.clone();
+            ledger.undo(undone);
+            for row in &ledger.rows {
+                let was = imported.rows.iter().find(|was| was.id == row.id).unwrap();
+                assert_ne!(was.added_by, undone);
+                let given_back = was.bank_id_saved_by == Some(undone);
+                assert_eq!(row.bank_id.is_none(), was.bank_id.is_none() || given_back);
+            }
+
+            let mut others = history.clone();
+            others.remove(undone);
+            for files in [history, &others] {
+                let mut ledger = ledger.clone();
+                for file in files {
+                    ledger.import(file);
+                }
+                if !files.is_empty() {
+                    ledger.check(files);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn after_an_undo_the_files_imported_again_leave_what_they_describe() {
+    check_undo_in_the_model(&histories(&files(3), 3));
+    check_undo_in_the_model(&histories(&with_repeats(files(2)), 3));
+}
+
+#[test]
+fn undoing_the_newest_import_gives_back_the_ledger_before_it_and_importing_it_again_the_one_after()
+{
+    for history in histories(&files(3), 3) {
+        let (newest, earlier) = history.split_last().unwrap();
+        let before = ModelLedger::of(earlier);
+        let after = ModelLedger::of(&history);
+
+        let mut ledger = after.clone();
+        ledger.undo(earlier.len());
+        assert_eq!(ledger.rows, before.rows, "{history:?}");
+
+        ledger.import(newest);
+        assert_eq!(ledger.held(), after.held(), "{history:?}");
+    }
+}
+
+#[test]
+fn undoing_every_import_in_any_order_leaves_nothing() {
+    for history in histories(&files(2), 3) {
+        for first in 0..history.len() {
+            for forward in [true, false] {
+                let mut order: Vec<usize> = (0..history.len()).collect();
+                order.rotate_left(first);
+                if !forward {
+                    order.reverse();
+                }
+                let mut ledger = ModelLedger::of(&history);
+                for import in order {
+                    ledger.undo(import);
+                }
+                assert_eq!(ledger.rows, [], "{history:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn the_database_agrees_for_every_history_of_two_transactions() {
     let histories = histories(&files(2), 3);
@@ -210,43 +328,83 @@ fn the_database_agrees_for_files_that_repeat_an_id() {
     check_in_the_database(&histories(&with_repeats(files(2)), 2));
 }
 
-fn check_in_the_database(histories: &[Vec<File>]) {
-    let currency = Currency::new("GBP").unwrap();
+#[test]
+fn the_database_agrees_after_an_undo_and_after_importing_the_files_again() {
+    let mut histories = histories(&files(2), 3);
+    histories.extend(self::histories(&with_repeats(files(2)), 2));
     let ledger = Ledger::open_in_memory().unwrap();
     for (n, history) in histories.iter().enumerate() {
-        let name = format!("Account {n}");
-        let account = Account::new(&name, AccountKind::Current, currency, None).unwrap();
-        let account = ledger.create_account(&account).unwrap();
-        let import = |file: &File| {
-            let preview = ledger
-                .preview_import(ImportTarget::Account(account), statement(file), "dec.csv")
-                .unwrap();
-            ledger.commit_import(&preview).unwrap().added()
-        };
+        let account = create_account(&ledger, n);
+        let undone = n % history.len();
+        let mut model = ModelLedger::of(history);
+        let imports: Vec<ImportId> = history
+            .iter()
+            .map(|file| import(&ledger, account, file).import)
+            .collect();
+        assert_eq!(held(&ledger, account), model.held(), "{history:?}");
+
+        let (_, listed) = ledger.list_imports(account).unwrap();
+        let shown = listed
+            .imports
+            .iter()
+            .find(|shown| shown.id == imports[undone])
+            .unwrap();
+        ledger.undo_import(shown.id, &shown.undo).unwrap();
+        model.undo(undone);
+        assert_eq!(held(&ledger, account), model.held(), "{history:?}");
+
+        for file in history {
+            import(&ledger, account, file);
+            model.import(file);
+            assert_eq!(held(&ledger, account), model.held(), "{history:?}");
+        }
+    }
+}
+
+fn create_account(ledger: &Ledger, n: usize) -> AccountId {
+    let currency = Currency::new("GBP").unwrap();
+    let name = format!("Account {n}");
+    let account = Account::new(&name, AccountKind::Current, currency, None).unwrap();
+    ledger.create_account(&account).unwrap()
+}
+
+fn import(ledger: &Ledger, account: AccountId, file: &File) -> ImportOutcome {
+    let preview = ledger
+        .preview_import(ImportTarget::Account(account), statement(file), "dec.csv")
+        .unwrap();
+    ledger.commit_import(&preview).unwrap()
+}
+
+fn held(ledger: &Ledger, account: AccountId) -> Vec<(u64, Option<String>)> {
+    let filter = crate::TransactionFilter::account(account);
+    let (_, page) = ledger
+        .list_transactions(&filter, None, crate::MAX_PAGE_SIZE)
+        .unwrap();
+    let mut held: Vec<_> = page
+        .transactions
+        .into_iter()
+        .map(|stored| stored.transaction)
+        .map(|row| (occurrence(&row.fingerprint), row.bank_transaction_id))
+        .collect();
+    held.sort_unstable();
+    held
+}
+
+fn check_in_the_database(histories: &[Vec<File>]) {
+    let ledger = Ledger::open_in_memory().unwrap();
+    for (n, history) in histories.iter().enumerate() {
+        let account = create_account(&ledger, n);
         let check = || {
-            let (_, page) = ledger
-                .list_transactions(
-                    &crate::TransactionFilter::account(account),
-                    None,
-                    crate::MAX_PAGE_SIZE,
-                )
-                .unwrap();
-            let rows = page.transactions.iter().map(|stored| &stored.transaction);
-            check_holds_what_the_files_describe(
-                history,
-                rows.clone().map(|row| {
-                    let (_, occurrence) = row.fingerprint.as_str().rsplit_once('|').unwrap();
-                    occurrence.parse().unwrap()
-                }),
-                rows.map(|row| row.bank_transaction_id.clone()),
-            );
+            let (prints, ids): (Vec<_>, Vec<_>) = held(&ledger, account).into_iter().unzip();
+            check_holds_what_the_files_describe(history, prints, ids);
         };
         for file in history {
-            import(file);
+            import(&ledger, account, file);
         }
         check();
         for file in history {
-            assert_eq!(import(file), 0, "{history:?} then {file:?}");
+            let added = import(&ledger, account, file).added();
+            assert_eq!(added, 0, "{history:?} then {file:?}");
         }
         check();
     }
