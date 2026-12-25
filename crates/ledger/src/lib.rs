@@ -11,8 +11,8 @@ pub use accounts::{
 };
 pub use categories::{CategoryId, StoredCategory};
 pub use import::{
-    ImportId, ImportOutcome, ImportPreview, ImportSource, ImportStart, ImportTarget, LineMatch,
-    LineOutcome,
+    AccountImports, ImportId, ImportOutcome, ImportPreview, ImportSource, ImportStart,
+    ImportTarget, ImportTime, LineMatch, LineOutcome, StoredImport, UndoEffect,
 };
 pub use transactions::{
     MAX_PAGE_SIZE, StoredTransaction, TransactionCursor, TransactionFilter, TransactionId,
@@ -104,6 +104,10 @@ pub enum Error {
     NewAccountNotGiven,
     #[error("fingerprint {fingerprint:?} does not end in an occurrence index")]
     MalformedFingerprint { fingerprint: String },
+    #[error("there is no import with id {0}")]
+    UnknownImport(ImportId),
+    #[error("what undoing the import takes back changed after it was counted; check again")]
+    UndoEffectChanged,
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
 }
@@ -484,6 +488,8 @@ mod tests {
             Error::MalformedFingerprint {
                 fingerprint: "print".to_owned(),
             },
+            Error::UnknownImport(ImportId(5)),
+            Error::UndoEffectChanged,
             Error::Sqlite(rusqlite::Error::QueryReturnedNoRows),
         ];
 
@@ -493,6 +499,7 @@ mod tests {
                 "AccountId(",
                 "CategoryId(",
                 "Currency(",
+                "ImportId(",
                 "TransactionId(",
                 "Some(",
                 "None",

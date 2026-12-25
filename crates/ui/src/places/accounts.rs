@@ -1,5 +1,6 @@
 pub mod edit;
 pub mod form;
+pub mod imports;
 
 use std::collections::HashMap;
 
@@ -44,6 +45,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", OpenFocusedAccount, list),
         KeyBinding::new("space", OpenFocusedAccount, list),
     ]);
+    imports::bind_keys(cx);
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

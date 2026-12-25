@@ -13,6 +13,7 @@ use stacktite_ledger::{
 };
 
 use super::accounts::edit::{EditAccount, EditAccountEvent};
+use super::accounts::imports::{ImportsDialog, ImportsEvent};
 use super::accounts::{self, AccountOpened, centred, error_line};
 use super::{GoBack, Place, title_area};
 use crate::button::{self, Button};
@@ -259,9 +260,10 @@ pub struct LedgerView {
     scroll: UniformListScrollHandle,
     import_focus: FocusHandle,
     back_focus: FocusHandle,
+    imports_focus: FocusHandle,
     edit_focus: FocusHandle,
     accounts_focus: FocusHandle,
-    dialog: Option<Entity<EditAccount>>,
+    dialog: Option<AnyView>,
     _watch: Subscription,
 }
 
@@ -281,7 +283,7 @@ impl LedgerView {
     }
 
     pub fn dialog(&self) -> Option<AnyView> {
-        self.dialog.clone().map(AnyView::from)
+        self.dialog.clone()
     }
 
     fn showing(drill: Option<Drill>, watch: Entity<LedgerWatch>, cx: &mut Context<Self>) -> Self {
@@ -302,6 +304,7 @@ impl LedgerView {
             scroll: UniformListScrollHandle::new(),
             import_focus: cx.focus_handle(),
             back_focus: cx.focus_handle(),
+            imports_focus: cx.focus_handle(),
             edit_focus: cx.focus_handle(),
             accounts_focus: cx.focus_handle(),
             dialog: None,
@@ -419,17 +422,41 @@ impl LedgerView {
             match event {
                 EditAccountEvent::Closed => window.focus(&view.edit_focus, cx),
                 EditAccountEvent::Deleted => cx.emit(AccountDeleted(id)),
-                EditAccountEvent::Gone => {
-                    view.load = Load::AccountGone;
-                    view.generation += 1;
-                    window.focus(&view.back_focus, cx);
-                }
+                EditAccountEvent::Gone => view.account_gone(window, cx),
             }
             cx.notify();
         })
         .detach();
-        self.dialog = Some(dialog);
+        self.dialog = Some(dialog.into());
         cx.notify();
+    }
+
+    pub(crate) fn show_imports(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(account) = self.drill.as_ref().map(|drill| drill.account) else {
+            return;
+        };
+        if self.dialog.is_some() || self.figures().is_none() {
+            return;
+        }
+        let watch = self.watch.clone();
+        let dialog = cx.new(|cx| ImportsDialog::new(account, watch, window, cx));
+        cx.subscribe_in(&dialog, window, |view, _dialog, event, window, cx| {
+            view.dialog = None;
+            match event {
+                ImportsEvent::Closed => window.focus(&view.imports_focus, cx),
+                ImportsEvent::Gone => view.account_gone(window, cx),
+            }
+            cx.notify();
+        })
+        .detach();
+        self.dialog = Some(dialog.into());
+        cx.notify();
+    }
+
+    fn account_gone(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load = Load::AccountGone;
+        self.generation += 1;
+        window.focus(&self.back_focus, cx);
     }
 
     fn rows(&mut self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -539,10 +566,19 @@ impl LedgerView {
 
     fn render_actions(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let edit = cx.listener(|view, _: &(), window, cx| view.edit_account(window, cx));
-        div().flex_none().flex().gap(theme::SPACING_2).child(
-            Button::quiet("edit-account", "Edit account", &self.edit_focus)
-                .on_press(move |window, cx| edit(&(), window, cx)),
-        )
+        let imports = cx.listener(|view, _: &(), window, cx| view.show_imports(window, cx));
+        div()
+            .flex_none()
+            .flex()
+            .gap(theme::SPACING_2)
+            .child(
+                Button::quiet("account-imports", "Imports", &self.imports_focus)
+                    .on_press(move |window, cx| imports(&(), window, cx)),
+            )
+            .child(
+                Button::quiet("edit-account", "Edit account", &self.edit_focus)
+                    .on_press(move |window, cx| edit(&(), window, cx)),
+            )
     }
 
     fn render_title(&self) -> impl IntoElement {
@@ -1114,5 +1150,84 @@ mod tests {
         let register = read(&ledger_with(3), PAGE_SIZE, 2026).unwrap();
         assert_eq!(register.figures, None);
         assert_eq!(register.account, None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_undo_updates_the_account_behind_the_imports_dialog_and_closing_it_returns_to_its_button()
+    {
+        use gpui::{AnyWindowHandle, AsyncApp, WindowHandle, WindowOptions};
+
+        async fn until(
+            window: &WindowHandle<LedgerView>,
+            cx: &mut AsyncApp,
+            reached: impl Fn(&LedgerView) -> bool,
+        ) {
+            for _ in 0..300 {
+                AnyWindowHandle::from(*window)
+                    .update(cx, |_, window, cx| window.draw(cx).clear(cx))
+                    .unwrap();
+                if window.update(cx, |view, _, _| reached(view)).unwrap() {
+                    return;
+                }
+                let wait = std::time::Duration::from_millis(10);
+                cx.background_executor().timer(wait).await;
+            }
+            panic!("the view never got there");
+        }
+
+        gpui_platform::headless().run(|cx| {
+            cx.spawn(async move |cx| {
+                let ledger = ledger_with(3);
+                let (_, accounts) = ledger.list_accounts().unwrap();
+                let account = accounts[0].id;
+                let more = [(date(2026, 12, 24), -500, "Bakery"); 4];
+                import(&ledger, account, "GBP", &more);
+                let drill = Drill {
+                    account,
+                    name: "Everyday".into(),
+                    from: Place::Accounts,
+                };
+                let watch = cx.new(|cx| LedgerWatch::new(ledger.clone(), cx));
+                let shown = watch.clone();
+                let opening = cx.update(|cx| {
+                    cx.open_window(WindowOptions::default(), |_, cx| {
+                        cx.new(|cx| LedgerView::drilled(shown, drill, cx))
+                    })
+                });
+                let window = opening.await.unwrap();
+                let rows = |view: &LedgerView| match &view.load {
+                    Load::Loaded(register) => register.rows.len(),
+                    _ => 0,
+                };
+                until(&window, cx, |view| rows(view) == 4).await;
+                window
+                    .update(cx, |view, window, cx| view.show_imports(window, cx))
+                    .unwrap();
+                let dialog = window
+                    .update(cx, |view, _, _| view.dialog().unwrap())
+                    .unwrap();
+                let dialog = dialog.downcast::<ImportsDialog>().unwrap();
+
+                let newest = ledger.list_imports(account).unwrap().1.imports.remove(0);
+                let undo = watch.update(cx, |watch, cx| {
+                    watch.write(
+                        move |ledger| ledger.undo_import(newest.id, &newest.undo),
+                        cx,
+                    )
+                });
+                undo.await.unwrap();
+                until(&window, cx, |view| rows(view) == 3).await;
+
+                dialog.update(cx, |_, cx| cx.emit(ImportsEvent::Closed));
+                until(&window, cx, |view| view.dialog.is_none()).await;
+                let focused = window
+                    .update(cx, |view, window, _| view.imports_focus.is_focused(window))
+                    .unwrap();
+                assert!(focused);
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
     }
 }
