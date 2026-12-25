@@ -157,7 +157,7 @@ impl Ledger {
     fn configure(mut writer: Connection, reads: Reads) -> Result<Self> {
         writer.busy_timeout(BUSY_TIMEOUT)?;
         writer.pragma_update(None, "foreign_keys", "ON")?;
-        writer.pragma_update(None, "synchronous", "NORMAL")?;
+        writer.pragma_update(None, "synchronous", "FULL")?;
         writer.pragma_update(None, "wal_autocheckpoint", 1)?;
         migrations::migrate(&mut writer, migrations::MIGRATIONS)?;
         Ok(Self {
@@ -484,6 +484,19 @@ mod tests {
             ledger.schema_version().unwrap(),
             migrations::MIGRATIONS.len()
         );
+    }
+
+    #[test]
+    fn the_writer_flushes_every_commit_to_disk() {
+        const FULL: i64 = 2;
+        let file = TempLedger::new();
+
+        let synchronous: i64 = file
+            .ledger
+            .write(|tx| Ok(tx.pragma_query_value(None, "synchronous", |row| row.get(0))?))
+            .unwrap();
+
+        assert_eq!(synchronous, FULL);
     }
 
     fn copied_accounts(path: &Path) -> Vec<String> {
