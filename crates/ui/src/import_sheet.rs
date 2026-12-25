@@ -2421,11 +2421,20 @@ fn list_row(row: &Row, last_problem: bool, link: Option<Stateful<Div>>) -> Div {
             date,
             payee,
             amount: money,
+            repeats,
         } => line()
             .border_color(theme::COLOR_HAIRLINE_SOFT)
             .text_size(theme::TEXT_LABEL)
             .child(lead(date.clone()))
             .child(truncated(payee.clone()).text_color(theme::COLOR_MUTED))
+            .children(repeats.clone().map(|text| {
+                div()
+                    .min_w(theme::CONTAINER_COLUMN_CATEGORY)
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_color(theme::COLOR_FAINT)
+                    .child(text)
+            }))
             .child(amount(money.clone(), theme::COLOR_MUTED)),
         Row::NewHead { text, .. } => group_head(text.clone()),
     }

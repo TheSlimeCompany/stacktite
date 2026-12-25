@@ -17,6 +17,8 @@ We therefore match the statement as a whole. Two lines have the **same content**
 
 Within a step, lines are taken in file order, and each takes the matching transaction with the lowest occurrence index.
 
+**Note, 2026-12-25 (SLI-279):** step 1 says two lines with one id are the same transaction, but the steps speak only of stored transactions, and an id can also repeat inside a file whose transaction isn't stored. The rule holds there too. The first line with an id answers for every later line of the file that has it. The first line goes through the steps, and a later one gets no match of its own: it is already imported if the first line is, and otherwise it repeats the first line and is skipped, even when the user leaves the first line out. There is one exception. If steps 1 to 3 leave the first line unmatched, a later line may still match a stored transaction without an id by its own content, as in step 2; the id is then saved on that transaction, and every line with the id is already imported. This happens after step 3, so a repeat never takes a stored transaction from another line.
+
 The occurrence index no longer decides a match. It only keeps `(account, fingerprint)` unique: a line that is stored keeps its own index if that is free in the account, and otherwise takes the lowest free one.
 
 ## Considered options

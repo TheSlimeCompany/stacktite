@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use stacktite_core::{
     Account, AccountKind, Currency, Date, Fingerprint, Money, Statement, StatementAccount,
     StatementLine,
@@ -25,18 +27,36 @@ fn files(most_transactions: usize) -> Vec<File> {
     files
 }
 
-fn histories(most_transactions: usize, most_files: usize) -> Vec<Vec<File>> {
-    let files = files(most_transactions);
+fn with_repeats(files: Vec<File>) -> Vec<File> {
+    let mut all = files.clone();
+    for file in files {
+        for (at, id) in file.iter().enumerate().filter(|(_, id)| id.is_some()) {
+            for repeat in at + 1..=file.len() {
+                let mut repeated = file.clone();
+                repeated.insert(repeat, *id);
+                all.push(repeated);
+            }
+        }
+    }
+    all
+}
+
+fn transactions(file: &File) -> usize {
+    let ids: HashSet<&str> = file.iter().copied().flatten().collect();
+    ids.len() + file.iter().filter(|id| id.is_none()).count()
+}
+
+fn histories(files: &[File], most_files: usize) -> Vec<Vec<File>> {
     let mut all: Vec<Vec<File>> = Vec::new();
     let mut longest = vec![Vec::new()];
     for _ in 0..most_files {
         longest = longest
             .iter()
             .flat_map(|history: &Vec<File>| {
-                let held = history.last().map_or(0, Vec::len);
+                let held = history.last().map_or(0, transactions);
                 files
                     .iter()
-                    .filter(move |file| file.len() >= held)
+                    .filter(move |file| transactions(file) >= held)
                     .map(|file| [history.as_slice(), std::slice::from_ref(file)].concat())
             })
             .collect();
@@ -97,7 +117,7 @@ impl ModelLedger {
         let kept: Vec<bool> = matches
             .lines
             .iter()
-            .map(|found| !matches!(found, LineMatch::AlreadyImported(_)))
+            .map(|found| matches!(found, LineMatch::New | LineMatch::PossibleDuplicate(_)))
             .collect();
         let renumbered = matching::renumber(&lines, &kept, &candidates).unwrap();
 
@@ -128,7 +148,7 @@ fn check_holds_what_the_files_describe(
     prints: impl IntoIterator<Item = u64>,
     ids: impl IntoIterator<Item = Option<String>>,
 ) {
-    let transactions = history.iter().map(Vec::len).max().unwrap();
+    let transactions = history.iter().map(transactions).max().unwrap();
     let mut prints: Vec<u64> = prints.into_iter().collect();
     assert_eq!(prints.len(), transactions, "{history:?}");
     prints.sort_unstable();
@@ -143,10 +163,7 @@ fn check_holds_what_the_files_describe(
     assert_eq!(stored, given, "{history:?}");
 }
 
-#[test]
-fn every_short_history_of_whole_days_leaves_what_the_files_describe() {
-    let histories = histories(3, 3);
-    assert_eq!(histories.len(), 9_206);
+fn check_in_the_model(histories: Vec<Vec<File>>) {
     for history in histories {
         let mut ledger = ModelLedger::default();
         for file in &history {
@@ -168,10 +185,33 @@ fn every_short_history_of_whole_days_leaves_what_the_files_describe() {
 }
 
 #[test]
+fn every_short_history_of_whole_days_leaves_what_the_files_describe() {
+    let histories = histories(&files(3), 3);
+    assert_eq!(histories.len(), 9_206);
+    check_in_the_model(histories);
+}
+
+#[test]
+fn files_that_repeat_an_id_leave_what_they_describe() {
+    let files = with_repeats(files(2));
+    assert_eq!(files.len(), 23);
+    check_in_the_model(histories(&files, 3));
+}
+
+#[test]
 fn the_database_agrees_for_every_history_of_two_transactions() {
-    let currency = Currency::new("GBP").unwrap();
-    let histories = histories(2, 3);
+    let histories = histories(&files(2), 3);
     assert_eq!(histories.len(), 774);
+    check_in_the_database(&histories);
+}
+
+#[test]
+fn the_database_agrees_for_files_that_repeat_an_id() {
+    check_in_the_database(&histories(&with_repeats(files(2)), 2));
+}
+
+fn check_in_the_database(histories: &[Vec<File>]) {
+    let currency = Currency::new("GBP").unwrap();
     let ledger = Ledger::open_in_memory().unwrap();
     for (n, history) in histories.iter().enumerate() {
         let name = format!("Account {n}");

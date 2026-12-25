@@ -179,6 +179,7 @@ pub enum Row {
         date: String,
         payee: String,
         amount: String,
+        repeats: Option<String>,
     },
 }
 
@@ -198,6 +199,7 @@ pub struct Summary {
 struct Lines {
     new: usize,
     already: usize,
+    repeated: usize,
     pending: usize,
     unreadable: usize,
 }
@@ -214,6 +216,7 @@ impl Summary {
         let lines = statement.lines();
         let matches = preview.matches();
         let already = preview.already_imported_count();
+        let repeated = preview.repeated_count();
         let unreadable = unreadable_rows.len();
 
         let mut rows = Vec::new();
@@ -230,51 +233,44 @@ impl Summary {
         }
         rows.push(Row::NewHead {
             text: String::new(),
-            skipped: already,
+            skipped: already + repeated,
         });
         let mut newest_first: Vec<usize> = statement.indices_oldest_first().rev().collect();
         newest_first.sort_by_key(|&index| std::cmp::Reverse(lines[index].posted));
-        rows.extend(newest_first.iter().filter_map(|&index| {
-            let found = matches[index];
-            (!matches!(found, LineMatch::AlreadyImported(_))).then(|| {
-                let (date, payee, amount) = cells(&lines[index], this_year);
-                Row::New {
-                    line: index,
-                    date,
-                    payee,
-                    amount,
-                    possible_duplicate: matches!(found, LineMatch::PossibleDuplicate(_)).then(
-                        || {
-                            if preview.is_left_out(index) {
-                                Mark::LeftOut
-                            } else {
-                                Mark::Kept
-                            }
-                        },
-                    ),
-                }
-            })
-        }));
-
         let mut skipped_rows = Vec::new();
-        if already > 0 {
-            skipped_rows.push(Row::SkippedHead(format!(
-                "{} already here, newest first",
-                plural_count(already, "row", "rows")
-            )));
-            skipped_rows.extend(
-                newest_first
-                    .iter()
-                    .filter(|&&index| matches!(matches[index], LineMatch::AlreadyImported(_)))
-                    .map(|&index| {
-                        let (date, payee, amount) = cells(&lines[index], this_year);
-                        Row::Skipped {
-                            date,
-                            payee,
-                            amount,
-                        }
-                    }),
-            );
+        if already + repeated > 0 {
+            skipped_rows.push(Row::SkippedHead(skipped_head(already, repeated)));
+        }
+        for index in newest_first {
+            let (date, payee, amount) = cells(&lines[index], this_year);
+            let possible_duplicate = match matches[index] {
+                LineMatch::New => None,
+                LineMatch::PossibleDuplicate(_) if preview.is_left_out(index) => {
+                    Some(Mark::LeftOut)
+                }
+                LineMatch::PossibleDuplicate(_) => Some(Mark::Kept),
+                LineMatch::AlreadyImported(_) | LineMatch::RepeatsLine(_) => {
+                    let repeats = if let LineMatch::RepeatsLine(first) = matches[index] {
+                        Some(repeats_label(&lines[first], this_year))
+                    } else {
+                        None
+                    };
+                    skipped_rows.push(Row::Skipped {
+                        date,
+                        payee,
+                        amount,
+                        repeats,
+                    });
+                    continue;
+                }
+            };
+            rows.push(Row::New {
+                line: index,
+                date,
+                payee,
+                amount,
+                possible_duplicate,
+            });
         }
 
         let marked = rows
@@ -300,8 +296,9 @@ impl Summary {
             left_out: 0,
             marked,
             lines: Lines {
-                new: lines.len() - already,
+                new: lines.len() - already - repeated,
                 already,
+                repeated,
                 pending,
                 unreadable,
             },
@@ -398,6 +395,13 @@ impl Lines {
                 tone: Tone::Plain,
             },
         ];
+        if self.repeated > 0 {
+            counts.push(Count {
+                figure: figure(self.repeated),
+                label: "repeated, skipped",
+                tone: Tone::Plain,
+            });
+        }
         if left_out > 0 {
             counts.push(Count {
                 figure: figure(left_out),
@@ -443,6 +447,27 @@ impl Lines {
             }
         }
     }
+}
+
+fn skipped_head(already: usize, repeated: usize) -> String {
+    let rows = |n| plural_count(n, "row", "rows");
+    match (already, repeated) {
+        (_, 0) => format!("{} already here, newest first", rows(already)),
+        (0, _) => format!("{} repeated in the file, newest first", rows(repeated)),
+        _ => format!(
+            "{} already here, {} repeated in the file, newest first",
+            rows(already),
+            figure(repeated)
+        ),
+    }
+}
+
+fn repeats_label(first: &StatementLine, this_year: u16) -> String {
+    format!(
+        "Repeats {}, {}",
+        date_label(first.posted, this_year),
+        money::format(first.amount)
+    )
 }
 
 fn cells(line: &StatementLine, this_year: u16) -> (String, String, String) {
@@ -597,6 +622,7 @@ mod tests {
 
     use stacktite_core::{
         Account, AccountKind, AmountColumns, DateOrder, DecimalSeparator, Money, MoneyOut,
+        StatementAccount,
     };
 
     use stacktite_ledger::TransactionFilter;
@@ -1323,6 +1349,110 @@ mod tests {
 
         assert_eq!(marks(&again.summary), [("TOWN HALL CAR PARK", Mark::Kept)]);
         assert_eq!(again.summary.left_out, 0);
+    }
+
+    fn bank_line(day: u8, minor: i64, payee: &str, id: Option<&str>) -> StatementLine {
+        StatementLine {
+            posted: Date::new(2026, 11, day).unwrap(),
+            amount: Money::from_minor(minor, gbp()),
+            payee: payee.to_owned(),
+            memo: None,
+            bank_transaction_id: id.map(str::to_owned),
+        }
+    }
+
+    fn prepare_lines(ledger: &Ledger, id: AccountId, lines: Vec<StatementLine>) -> Prepared {
+        let statement =
+            stacktite_import::build_statement(StatementAccount::default(), lines).unwrap();
+        let target = existing(id);
+        let preview = ledger
+            .preview_import(target.import_target(), statement, "nov.ofx")
+            .unwrap();
+        let summary = Summary::new(&preview, &[], 0, CsvDelimiter::Comma, THIS_YEAR);
+        Prepared {
+            target,
+            preview,
+            unreadable_rows: Vec::new(),
+            summary,
+        }
+    }
+
+    #[test]
+    fn a_row_that_repeats_another_is_shown_among_the_skipped_and_counted_apart() {
+        let (ledger, id) = holding(HELD);
+        let lines = vec![
+            bank_line(30, -1_420, "HILLSIDE PHARMACY", Some("A3")),
+            bank_line(28, -200, "CORNER SHOP", Some("C1")),
+            bank_line(29, -250, "CORNER SHOP LTD", Some("C1")),
+        ];
+
+        let prepared = prepare_lines(&ledger, id, lines.clone());
+
+        let summary = &prepared.summary;
+        assert_eq!(
+            figures(summary),
+            [
+                ("1".to_owned(), "new row to add"),
+                ("1".to_owned(), "already here, skipped"),
+                ("1".to_owned(), "repeated, skipped"),
+                ("0".to_owned(), "lines it couldn\u{2019}t read"),
+            ]
+        );
+        assert_eq!(total(summary), 3);
+        assert_eq!(summary.add_label(), "Add 1 row");
+        assert_eq!(payees(&summary.rows), ["CORNER SHOP"]);
+        assert!(summary.rows.contains(&Row::NewHead {
+            text: "1 new row, newest first".into(),
+            skipped: 2,
+        }));
+        assert_eq!(
+            summary.skipped_rows,
+            [
+                Row::SkippedHead("1 row already here, 1 repeated in the file, newest first".into()),
+                Row::Skipped {
+                    date: "30 Nov".into(),
+                    payee: "HILLSIDE PHARMACY".into(),
+                    amount: "\u{2212}\u{a3}14.20".into(),
+                    repeats: None,
+                },
+                Row::Skipped {
+                    date: "29 Nov".into(),
+                    payee: "CORNER SHOP LTD".into(),
+                    amount: "\u{2212}\u{a3}2.50".into(),
+                    repeats: Some("Repeats 28 Nov, \u{2212}\u{a3}2.00".into()),
+                },
+            ]
+        );
+        assert_eq!(commit(&ledger, &prepared).unwrap().added, 1);
+
+        let again = prepare_lines(&ledger, id, lines);
+        assert!(again.summary.nothing_new());
+        assert_eq!(
+            again.summary.skipped_rows[0],
+            Row::SkippedHead("3 rows already here, newest first".into())
+        );
+    }
+
+    #[test]
+    fn leaving_out_a_row_that_another_repeats_stores_neither() {
+        let (ledger, id) = holding(HELD);
+        let pharmacy = bank_line(30, -1_420, "HILLSIDE PHARMACY", Some("B3"));
+        let mut prepared = prepare_lines(&ledger, id, vec![pharmacy.clone(), pharmacy]);
+        assert_eq!(
+            marks(&prepared.summary),
+            [("HILLSIDE PHARMACY", Mark::Kept)]
+        );
+        assert_eq!(
+            prepared.summary.skipped_rows[0],
+            Row::SkippedHead("1 row repeated in the file, newest first".into())
+        );
+
+        prepared.set_left_out(0, true);
+
+        assert!(prepared.summary.all_left_out());
+        assert_eq!(total(&prepared.summary), 2);
+        assert_eq!(commit(&ledger, &prepared).unwrap().added, 0);
+        assert_eq!(stored(&ledger, id, "HILLSIDE PHARMACY"), 1);
     }
 
     #[test]
