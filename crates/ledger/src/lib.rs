@@ -107,9 +107,9 @@ pub struct Ledger {
 }
 
 struct Shared {
+    reads: Reads,
     writer: Mutex<Connection>,
     own_commits: AtomicU64,
-    reads: Reads,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,12 +159,13 @@ impl Ledger {
         writer.busy_timeout(BUSY_TIMEOUT)?;
         writer.pragma_update(None, "foreign_keys", "ON")?;
         writer.pragma_update(None, "synchronous", "NORMAL")?;
+        writer.pragma_update(None, "wal_autocheckpoint", 1)?;
         migrations::migrate(&mut writer, migrations::MIGRATIONS)?;
         Ok(Self {
             shared: Arc::new(Shared {
+                reads,
                 writer: Mutex::new(writer),
                 own_commits: AtomicU64::new(0),
-                reads,
             }),
         })
     }
@@ -484,6 +485,69 @@ mod tests {
             ledger.schema_version().unwrap(),
             migrations::MIGRATIONS.len()
         );
+    }
+
+    fn copied_accounts(path: &Path) -> Vec<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let copy = dir.path().join("copy.db");
+        std::fs::copy(path, &copy).unwrap();
+        let conn = Connection::open(&copy).unwrap();
+        let mut statement = conn
+            .prepare("SELECT name FROM accounts ORDER BY id")
+            .unwrap();
+        let names = statement.query_map([], |row| row.get(0)).unwrap();
+        names.collect::<rusqlite::Result<_>>().unwrap()
+    }
+
+    fn create_account(ledger: &Ledger, name: &str) {
+        let currency = stacktite_core::Currency::new("GBP").unwrap();
+        let kind = stacktite_core::AccountKind::Cash;
+        let account = stacktite_core::Account::new(name, kind, currency, None).unwrap();
+        ledger.create_account(&account).unwrap();
+    }
+
+    #[test]
+    fn a_copy_of_the_one_file_holds_every_commit_while_the_ledger_is_open() {
+        let app = TempLedger::new();
+        let mcp = Ledger::open(&app.path).unwrap();
+        assert!(copied_accounts(&app.path).is_empty());
+
+        create_account(&app.ledger, "Everyday");
+        assert_eq!(copied_accounts(&app.path), ["Everyday"]);
+
+        create_account(&mcp, "Savings");
+        app.ledger.list_accounts().unwrap();
+        create_account(&app.ledger, "Wallet");
+        assert_eq!(
+            copied_accounts(&app.path),
+            ["Everyday", "Savings", "Wallet"]
+        );
+    }
+
+    #[test]
+    fn closing_the_ledger_folds_the_wal_into_the_one_file() {
+        let TempLedger { ledger, path, _dir } = TempLedger::new();
+        let wal = PathBuf::from(format!("{}-wal", path.display()));
+        let mut reader = open_reader(&path).unwrap();
+        let snapshot = reader.transaction().unwrap();
+        snapshot
+            .query_row("SELECT count(*) FROM accounts", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap();
+        create_account(&ledger, "Everyday");
+        assert!(
+            copied_accounts(&path).is_empty(),
+            "the open snapshot should hold the commit in the WAL"
+        );
+        drop(snapshot);
+        drop(reader);
+        ledger.list_accounts().unwrap();
+
+        drop(ledger);
+
+        assert!(!wal.exists());
+        assert_eq!(copied_accounts(&path), ["Everyday"]);
     }
 
     #[test]
