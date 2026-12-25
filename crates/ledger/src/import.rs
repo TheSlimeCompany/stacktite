@@ -1,14 +1,13 @@
-use std::collections::{HashMap, HashSet};
-
 use rusqlite::{Connection, OptionalExtension, params};
-use stacktite_core::{
-    Account, CsvMapping, Currency, Fingerprint, Statement, StatementLine, Transaction,
-};
+use stacktite_core::{Account, CsvMapping, Currency, Statement, StatementLine, Transaction};
 
 use crate::accounts::NewAccount;
 use crate::csv_mappings;
 use crate::transactions::{account_currency, insert_transactions};
 use crate::{AccountId, Error, Ledger, Result, Revision, TransactionId};
+use matching::{Candidates, Content, Line, Stored};
+
+mod matching;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ImportId(pub(crate) i64);
@@ -206,8 +205,11 @@ const BY_BANK_TRANSACTION_ID: &str = "SELECT id FROM transactions
 const BY_FINGERPRINT: &str = "SELECT id, bank_transaction_id IS NOT NULL FROM transactions
      WHERE account_id = ?1 AND fingerprint = ?2";
 
-const WITH_STEM: &str = "SELECT fingerprint FROM transactions
+const WITH_STEM: &str = "SELECT id, bank_transaction_id IS NOT NULL, fingerprint FROM transactions
      WHERE account_id = ?1 AND fingerprint > ?2 AND fingerprint < ?3";
+
+const SAVE_BANK_TRANSACTION_ID: &str = "UPDATE transactions SET bank_transaction_id = ?2
+     WHERE id = ?1 AND bank_transaction_id IS NULL";
 
 impl Ledger {
     pub fn preview_import(
@@ -218,10 +220,12 @@ impl Ledger {
     ) -> Result<ImportPreview> {
         let (revision, destination, matches) = match target {
             ImportTarget::Account(account) => {
-                let (revision, matches) = self.read_with_revision(|conn| {
+                let lines = Line::all(&statement);
+                let (revision, candidates) = self.read_with_revision(|conn| {
                     check_currency(conn, account, &statement)?;
-                    match_lines(conn, account, &statement)
+                    load_candidates(conn, account, &lines)
                 })?;
+                let matches = matching::match_lines(&lines, &candidates).lines;
                 (revision, Destination::Account(account), matches)
             }
             ImportTarget::NewAccount(currency) => {
@@ -276,7 +280,6 @@ impl Ledger {
             commit_lines(
                 tx,
                 account,
-                statement,
                 &preview.matches,
                 &preview.left_out,
                 prepared,
@@ -305,17 +308,12 @@ enum CommitInto<'a> {
 }
 
 struct Prepared<'a> {
-    stems: Vec<Option<(&'a str, u64)>>,
+    lines: Vec<Line<'a>>,
     oldest_first: Vec<(usize, Transaction)>,
 }
 
 impl<'a> Prepared<'a> {
     fn new(statement: &'a Statement) -> Self {
-        let stems = statement
-            .fingerprints()
-            .iter()
-            .map(split_occurrence)
-            .collect();
         let oldest_first = statement
             .indices_oldest_first()
             .map(|index| {
@@ -325,7 +323,7 @@ impl<'a> Prepared<'a> {
             })
             .collect();
         Prepared {
-            stems,
+            lines: Line::all(statement),
             oldest_first,
         }
     }
@@ -334,17 +332,18 @@ impl<'a> Prepared<'a> {
 fn commit_lines(
     tx: &rusqlite::Transaction<'_>,
     account: AccountId,
-    statement: &Statement,
     expected: &[LineMatch],
     left_out: &[bool],
     prepared: Prepared<'_>,
     source: &ImportSource,
 ) -> Result<ImportOutcome> {
     let Prepared {
-        stems,
+        lines,
         oldest_first,
     } = prepared;
-    let found = match_lines(tx, account, statement)?;
+    let candidates = load_candidates(tx, account, &lines)?;
+    let matches = matching::match_lines(&lines, &candidates);
+    let found = matches.lines;
     let changed = found
         .iter()
         .zip(expected)
@@ -361,8 +360,8 @@ fn commit_lines(
             LineMatch::AlreadyImported(_) => false,
         })
         .collect();
-    let mut renumbered =
-        renumber_possible_duplicates(tx, account, &found, &kept, statement.fingerprints(), &stems)?;
+    let mut renumbered = matching::renumber(&lines, &kept, &candidates)?;
+    save_bank_ids(tx, &matches.bank_ids_to_save)?;
 
     let added = kept.iter().filter(|&&kept| kept).count();
     let import = record_import(tx, account, &source.file_name, added, found.len() - added)?;
@@ -413,109 +412,65 @@ fn check_currency(conn: &Connection, account: AccountId, statement: &Statement) 
     }
 }
 
-fn match_lines(
+fn load_candidates<'a>(
     conn: &Connection,
     account: AccountId,
-    statement: &Statement,
-) -> Result<Vec<LineMatch>> {
+    lines: &[Line<'a>],
+) -> Result<Candidates<'a>> {
     let mut by_bank_transaction_id = conn.prepare_cached(BY_BANK_TRANSACTION_ID)?;
     let mut by_fingerprint = conn.prepare_cached(BY_FINGERPRINT)?;
-    statement
-        .entries()
-        .map(|(line, print)| {
-            if let Some(bank_id) = &line.bank_transaction_id
-                && let Some(id) = by_bank_transaction_id
-                    .query_row(params![account.0, bank_id], |row| row.get(0))
-                    .optional()?
-            {
-                return Ok(LineMatch::AlreadyImported(TransactionId(id)));
-            }
-            let stored: Option<(i64, bool)> = by_fingerprint
-                .query_row(params![account.0, print.as_str()], |row| {
-                    Ok((row.get(0)?, row.get(1)?))
-                })
-                .optional()?;
-            Ok(match stored {
-                None => LineMatch::New,
-                Some((id, true)) if line.bank_transaction_id.is_some() => {
-                    LineMatch::PossibleDuplicate(TransactionId(id))
-                }
-                Some((id, _)) => LineMatch::AlreadyImported(TransactionId(id)),
-            })
-        })
-        .collect()
-}
-
-fn renumber_possible_duplicates(
-    conn: &Connection,
-    account: AccountId,
-    found: &[LineMatch],
-    kept: &[bool],
-    prints: &[Fingerprint],
-    stems: &[Option<(&str, u64)>],
-) -> Result<HashMap<usize, Fingerprint>> {
-    let mut to_renumber = Vec::new();
-    for (index, found) in found.iter().enumerate() {
-        if kept[index] && matches!(found, LineMatch::PossibleDuplicate(_)) {
-            let (stem, _) = stems[index].ok_or_else(|| Error::MalformedFingerprint {
-                fingerprint: prints[index].as_str().to_owned(),
-            })?;
-            to_renumber.push((index, stem));
-        }
-    }
-    if to_renumber.is_empty() {
-        return Ok(HashMap::new());
-    }
-
-    let mut taken: HashMap<&str, HashSet<u64>> = HashMap::new();
     let mut with_stem = conn.prepare_cached(WITH_STEM)?;
-    for &(_, stem) in &to_renumber {
-        if taken.contains_key(stem) {
-            continue;
-        }
-        let prefix = format!("{stem}|");
-        let mut held = HashSet::new();
-        let mut rows = with_stem.query(params![account.0, prefix, format!("{stem}}}")])?;
-        while let Some(row) = rows.next()? {
-            let text: String = row.get(0)?;
-            if let Some(occurrence) = text.strip_prefix(&prefix).and_then(parse_occurrence) {
-                held.insert(occurrence);
+    Candidates::load(
+        lines,
+        |bank_id| {
+            Ok(by_bank_transaction_id
+                .query_row(params![account.0, bank_id], |row| row.get(0))
+                .optional()?
+                .map(TransactionId))
+        },
+        |content| {
+            let mut stored = Vec::new();
+            match content {
+                Content::Numbered(stem) => {
+                    let prefix = format!("{stem}|");
+                    let mut rows =
+                        with_stem.query(params![account.0, prefix, format!("{stem}}}")])?;
+                    while let Some(row) = rows.next()? {
+                        let text: String = row.get(2)?;
+                        if let Some(occurrence) = text
+                            .strip_prefix(&prefix)
+                            .and_then(matching::parse_occurrence)
+                        {
+                            stored.push(Stored {
+                                id: TransactionId(row.get(0)?),
+                                occurrence,
+                                has_bank_id: row.get(1)?,
+                            });
+                        }
+                    }
+                }
+                Content::Unnumbered(text) => {
+                    let mut rows = by_fingerprint.query(params![account.0, text])?;
+                    while let Some(row) = rows.next()? {
+                        stored.push(Stored {
+                            id: TransactionId(row.get(0)?),
+                            occurrence: 0,
+                            has_bank_id: row.get(1)?,
+                        });
+                    }
+                }
             }
-        }
-        taken.insert(stem, held);
-    }
-    for (index, found) in found.iter().enumerate() {
-        if let (LineMatch::New, Some((stem, occurrence))) = (found, stems[index])
-            && let Some(held) = taken.get_mut(stem)
-        {
-            held.insert(occurrence);
-        }
-    }
-
-    let mut renumbered = HashMap::with_capacity(to_renumber.len());
-    for (index, stem) in to_renumber {
-        let held = taken
-            .get_mut(stem)
-            .expect("every stem to renumber was loaded");
-        let free = (0..)
-            .find(|n| !held.contains(n))
-            .expect("u64 has a free index");
-        held.insert(free);
-        renumbered.insert(index, Fingerprint::from_text(format!("{stem}|{free}")));
-    }
-    Ok(renumbered)
+            Ok(stored)
+        },
+    )
 }
 
-fn split_occurrence(print: &Fingerprint) -> Option<(&str, u64)> {
-    let (stem, occurrence) = print.as_str().rsplit_once('|')?;
-    Some((stem, parse_occurrence(occurrence)?))
-}
-
-fn parse_occurrence(text: &str) -> Option<u64> {
-    if text.is_empty() || !text.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
+fn save_bank_ids(conn: &Connection, bank_ids: &[(TransactionId, &str)]) -> Result<()> {
+    let mut save = conn.prepare_cached(SAVE_BANK_TRANSACTION_ID)?;
+    for (id, bank_id) in bank_ids {
+        save.execute(params![id.0, bank_id])?;
     }
-    text.parse().ok()
+    Ok(())
 }
 
 fn record_import(
@@ -535,11 +490,15 @@ fn record_import(
 }
 
 #[cfg(test)]
+mod histories;
+
+#[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::time::{Duration, Instant};
 
     use stacktite_core::{
-        Account, AccountKind, Currency, Date, Money, StatementAccount, StatementLine,
+        Account, AccountKind, Currency, Date, Fingerprint, Money, StatementAccount, StatementLine,
     };
 
     use super::*;
@@ -666,7 +625,14 @@ mod tests {
         let file = TempLedger::new();
         for ledger in [file.ledger.clone(), Ledger::open_in_memory().unwrap()] {
             let account = create_account(&ledger, "Everyday", "GBP");
-            import(&ledger, account, vec![line(1, -450, "Costa", Some("A"))]);
+            import(
+                &ledger,
+                account,
+                vec![
+                    line(1, -450, "Costa", Some("A")),
+                    line(3, -900, "Cinema", None),
+                ],
+            );
             let before = ledger.revision().unwrap();
             let transactions = stored(&ledger, account);
 
@@ -676,12 +642,13 @@ mod tests {
                     statement(vec![
                         line(1, -450, "Costa", Some("B")),
                         line(2, -300, "Bakery", None),
+                        line(3, -900, "Cinema", Some("C")),
                     ]),
                     "statement.csv",
                 )
                 .unwrap();
 
-            assert_eq!(kinds(preview.matches()), ["possible", "new"]);
+            assert_eq!(kinds(preview.matches()), ["possible", "new", "already"]);
             assert_eq!(preview.revision(), before);
             assert_eq!(ledger.revision().unwrap(), before);
             assert_eq!(stored(&ledger, account), transactions);
@@ -1154,10 +1121,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             preview.matches(),
-            [
-                LineMatch::PossibleDuplicate(x_id),
-                LineMatch::AlreadyImported(x_id)
-            ]
+            [LineMatch::New, LineMatch::AlreadyImported(x_id)]
         );
         ledger.commit_import(&preview).unwrap();
 
@@ -1179,6 +1143,324 @@ mod tests {
                     "flat white".to_owned(),
                     "2026-12-12|-4.50|costa|0".to_owned()
                 ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_second_coffee_without_an_id_listed_before_the_stored_one_is_added() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let account = create_account(&ledger, "Everyday", "GBP");
+        import(&ledger, account, vec![line(12, -450, "Costa", Some("P"))]);
+
+        let outcome = import(
+            &ledger,
+            account,
+            vec![
+                line(12, -450, "Costa", None),
+                line(12, -450, "Costa", Some("P")),
+            ],
+        );
+
+        assert_eq!(outcomes(&outcome), ["added", "already"]);
+        assert_eq!(
+            prints(&ledger, account),
+            [
+                ("2026-12-12|-4.50|costa|0".to_owned(), some("P")),
+                ("2026-12-12|-4.50|costa|1".to_owned(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn two_coffees_listed_in_either_order_after_a_file_without_ids_are_counted_once() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let account = create_account(&ledger, "Everyday", "GBP");
+        let p = line(12, -450, "Costa", Some("P"));
+        let q = line(12, -450, "Costa", Some("Q"));
+        import(&ledger, account, vec![line(12, -450, "Costa", None)]);
+
+        let second = import(&ledger, account, vec![p.clone(), q.clone()]);
+        let third = import(&ledger, account, vec![q, p]);
+
+        assert_eq!(outcomes(&second), ["already", "added"]);
+        assert_eq!(outcomes(&third), ["already", "already"]);
+        assert_eq!(
+            prints(&ledger, account),
+            [
+                ("2026-12-12|-4.50|costa|0".to_owned(), some("P")),
+                ("2026-12-12|-4.50|costa|1".to_owned(), some("Q")),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_line_with_an_id_saves_it_on_the_transaction_without_one_and_changes_nothing_else() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let account = create_account(&ledger, "Everyday", "GBP");
+        import(
+            &ledger,
+            account,
+            vec![with_memo(line(1, -450, "Costa", None), "flat white")],
+        );
+        ledger
+            .write(|tx| {
+                Ok(tx.execute(
+                    "UPDATE transactions SET category_id = (SELECT min(id) FROM categories)",
+                    [],
+                )?)
+            })
+            .unwrap();
+        let import_of = || -> i64 {
+            ledger
+                .read(|conn| {
+                    Ok(conn.query_row("SELECT import_id FROM transactions", [], |row| row.get(0))?)
+                })
+                .unwrap()
+        };
+        let mut expected = stored(&ledger, account);
+        assert!(expected[0].category.is_some());
+        let first_import = import_of();
+
+        let outcome = import(
+            &ledger,
+            account,
+            vec![with_memo(line(1, -450, "COSTA", Some("A")), "espresso")],
+        );
+
+        assert_eq!(
+            outcome.lines,
+            [LineOutcome::AlreadyImported(expected[0].id)]
+        );
+        expected[0].transaction.bank_transaction_id = some("A");
+        assert_eq!(stored(&ledger, account), expected);
+        assert_eq!(import_of(), first_import);
+
+        let renamed = import(
+            &ledger,
+            account,
+            vec![line(1, -450, "Costa Coffee Ltd", Some("A"))],
+        );
+        assert_eq!(outcomes(&renamed), ["already"]);
+    }
+
+    #[test]
+    fn a_stored_bank_id_is_never_replaced() {
+        for (line_id, left_out) in [(None, false), (Some("B"), false), (Some("B"), true)] {
+            let ledger = Ledger::open_in_memory().unwrap();
+            let account = create_account(&ledger, "Everyday", "GBP");
+            import(&ledger, account, vec![line(1, -450, "Costa", Some("A"))]);
+            let mut preview = ledger
+                .preview_import(
+                    ImportTarget::Account(account),
+                    statement(vec![line(1, -450, "Costa", line_id)]),
+                    "statement.csv",
+                )
+                .unwrap();
+            if left_out {
+                preview.set_left_out(0, true).unwrap();
+            }
+            ledger.commit_import(&preview).unwrap();
+
+            assert_eq!(
+                prints(&ledger, account)[0],
+                ("2026-12-01|-4.50|costa|0".to_owned(), some("A")),
+                "{line_id:?}, left out: {left_out}"
+            );
+        }
+    }
+
+    #[test]
+    fn lines_with_ids_take_transactions_without_one_before_lines_without_ids_do() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let account = create_account(&ledger, "Everyday", "GBP");
+        import(
+            &ledger,
+            account,
+            vec![
+                line(1, -450, "Costa", Some("A")),
+                line(1, -450, "Costa", None),
+            ],
+        );
+
+        let outcome = import(
+            &ledger,
+            account,
+            vec![
+                line(1, -450, "Costa", None),
+                line(1, -450, "Costa", Some("B")),
+            ],
+        );
+
+        assert_eq!(outcomes(&outcome), ["already", "already"]);
+        assert_eq!(
+            prints(&ledger, account),
+            [
+                ("2026-12-01|-4.50|costa|0".to_owned(), some("A")),
+                ("2026-12-01|-4.50|costa|1".to_owned(), some("B")),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_line_takes_the_matching_transaction_with_the_lowest_occurrence() {
+        for (stored_ids, line_id, taken) in [
+            ([Some("A"), None], None, 0),
+            ([None, Some("A")], None, 0),
+            ([None, None], None, 0),
+            ([None, None], Some("B"), 0),
+            ([Some("A"), None], Some("B"), 1),
+            ([Some("A"), Some("C")], Some("B"), 0),
+        ] {
+            let ledger = Ledger::open_in_memory().unwrap();
+            let account = create_account(&ledger, "Everyday", "GBP");
+            let first = import(
+                &ledger,
+                account,
+                stored_ids
+                    .map(|id| line(1, -450, "Costa", id))
+                    .into_iter()
+                    .collect(),
+            );
+            let LineOutcome::Added(expected) = first.lines[taken] else {
+                panic!()
+            };
+
+            let preview = ledger
+                .preview_import(
+                    ImportTarget::Account(account),
+                    statement(vec![line(1, -450, "Costa", line_id)]),
+                    "statement.csv",
+                )
+                .unwrap();
+
+            let (LineMatch::AlreadyImported(found) | LineMatch::PossibleDuplicate(found)) =
+                preview.matches()[0]
+            else {
+                panic!("{stored_ids:?}, {line_id:?}: {:?}", preview.matches())
+            };
+            assert_eq!(found, expected, "{stored_ids:?}, {line_id:?}");
+        }
+    }
+
+    #[test]
+    fn two_lines_with_one_id_save_it_on_one_transaction() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let account = create_account(&ledger, "Everyday", "GBP");
+        import(
+            &ledger,
+            account,
+            vec![line(1, -450, "Costa", None), line(1, -450, "Costa", None)],
+        );
+
+        let outcome = import(
+            &ledger,
+            account,
+            vec![
+                line(1, -450, "Costa", Some("A")),
+                line(1, -450, "Costa", Some("A")),
+            ],
+        );
+
+        assert_eq!(outcome.lines[0], outcome.lines[1]);
+        assert_eq!(
+            prints(&ledger, account),
+            [
+                ("2026-12-01|-4.50|costa|0".to_owned(), some("A")),
+                ("2026-12-01|-4.50|costa|1".to_owned(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_line_keeps_its_own_occurrence_when_it_is_free() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let account = create_account(&ledger, "Everyday", "GBP");
+        import(&ledger, account, vec![line(1, -450, "Costa", Some("A"))]);
+
+        import(
+            &ledger,
+            account,
+            vec![
+                line(1, -450, "Costa", Some("B")),
+                line(1, -450, "Costa", Some("C")),
+                line(1, -450, "Costa", Some("A")),
+            ],
+        );
+
+        assert_eq!(
+            prints(&ledger, account),
+            [
+                ("2026-12-01|-4.50|costa|0".to_owned(), some("A")),
+                ("2026-12-01|-4.50|costa|1".to_owned(), some("C")),
+                ("2026-12-01|-4.50|costa|2".to_owned(), some("B")),
+            ]
+        );
+    }
+
+    #[test]
+    fn transactions_stored_by_0_1_0_still_match() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let account = create_account(&ledger, "Everyday", "GBP");
+        ledger
+            .write(|tx| {
+                Ok(tx.execute(
+                    "INSERT INTO transactions
+                         (account_id, posted, amount_minor, payee, fingerprint, bank_transaction_id)
+                     VALUES
+                         (?1, '2026-12-12', -450, 'Costa', '2026-12-12|-4.50|costa|0', NULL),
+                         (?1, '2026-12-12', -450, 'Costa', '2026-12-12|-4.50|costa|1', 'Q'),
+                         (?1, '2026-12-12', -450, 'Costa', '2026-12-12|-4.50|costa|2', 'R'),
+                         (?1, '2026-12-13', -1200, 'Bar | Grill',
+                          '2026-12-13|-12.00|bar \\| grill|0', NULL),
+                         (?1, '2026-12-14', 100000, 'ACME', '2026-12-14|1000.00|acme|0', 'S')",
+                    [account.0],
+                )?)
+            })
+            .unwrap();
+        let printed = |lines: Vec<(StatementLine, &str)>| {
+            let (lines, texts): (Vec<_>, Vec<_>) = lines.into_iter().unzip();
+            let texts = texts
+                .into_iter()
+                .map(|text| Fingerprint::from_text(text.to_owned()))
+                .collect();
+            Statement::new(StatementAccount::default(), lines, texts).unwrap()
+        };
+        let file = |ids: [Option<&str>; 5]| {
+            printed(vec![
+                (
+                    line(14, 100_000, "ACME", ids[0]),
+                    "2026-12-14|1000.00|acme|0",
+                ),
+                (
+                    line(13, -1_200, "Bar | Grill", ids[1]),
+                    "2026-12-13|-12.00|bar \\| grill|0",
+                ),
+                (line(12, -450, "Costa", ids[2]), "2026-12-12|-4.50|costa|0"),
+                (line(12, -450, "Costa", ids[3]), "2026-12-12|-4.50|costa|1"),
+                (line(12, -450, "Costa", ids[4]), "2026-12-12|-4.50|costa|2"),
+            ])
+        };
+
+        for ids in [
+            [None; 5],
+            [Some("S"), Some("T"), Some("R"), Some("Q"), Some("P")],
+            [Some("S"), None, Some("P"), None, Some("R")],
+        ] {
+            let preview = ledger
+                .preview_import(ImportTarget::Account(account), file(ids), "dec.csv")
+                .unwrap();
+            assert_eq!(kinds(preview.matches()), ["already"; 5], "{ids:?}");
+            ledger.commit_import(&preview).unwrap();
+        }
+        assert_eq!(
+            prints(&ledger, account),
+            [
+                ("2026-12-12|-4.50|costa|0".to_owned(), some("P")),
+                ("2026-12-12|-4.50|costa|1".to_owned(), some("Q")),
+                ("2026-12-12|-4.50|costa|2".to_owned(), some("R")),
+                ("2026-12-13|-12.00|bar \\| grill|0".to_owned(), some("T")),
+                ("2026-12-14|1000.00|acme|0".to_owned(), some("S")),
             ]
         );
     }
@@ -1220,7 +1502,7 @@ mod tests {
 
     #[test]
     fn a_commit_whose_lines_now_match_differently_writes_nothing() {
-        let cases: [(&str, Vec<StatementLine>, &[&str], &str); 3] = [
+        let cases: [(&str, Vec<StatementLine>, &[&str], &str); 4] = [
             (
                 "new becomes a possible duplicate",
                 vec![line(1, -450, "Costa", Some("A"))],
@@ -1241,6 +1523,16 @@ mod tests {
                 &["possible"],
                 "DELETE FROM transactions WHERE account_id = ?1",
             ),
+            (
+                "one of two already imported becomes a possible duplicate",
+                vec![
+                    line(1, -450, "Costa", Some("A")),
+                    line(2, -300, "Bakery", Some("B")),
+                ],
+                &["already", "already"],
+                "UPDATE transactions SET bank_transaction_id = 'Z'
+                 WHERE account_id = ?1 AND payee = 'Bakery'",
+            ),
         ];
         for (case, lines, seen, change) in cases {
             let app = TempLedger::new();
@@ -1249,7 +1541,10 @@ mod tests {
                 import(
                     &app.ledger,
                     account,
-                    vec![line(1, -450, "Costa", Some("A"))],
+                    vec![
+                        line(1, -450, "Costa", Some("A")),
+                        line(2, -300, "Bakery", None),
+                    ],
                 );
             }
             let preview = app
@@ -1729,33 +2024,6 @@ mod tests {
 
         preview.set_left_out(0, true).unwrap();
         ledger.commit_import(&preview).unwrap();
-    }
-
-    #[test]
-    fn splits_a_fingerprint_at_its_last_separator() {
-        let split = |text: &str| {
-            split_occurrence(&Fingerprint::from_text(text.to_owned()))
-                .map(|(stem, n)| (stem.to_owned(), n))
-        };
-        assert_eq!(
-            split("2026-12-12|-4.50|costa coffee|12"),
-            Some(("2026-12-12|-4.50|costa coffee".to_owned(), 12))
-        );
-        assert_eq!(
-            split("2026-12-12|-4.50|a\\|b\\\\|0"),
-            Some(("2026-12-12|-4.50|a\\|b\\\\".to_owned(), 0))
-        );
-        for bad in [
-            "",
-            "costa",
-            "x|",
-            "x|1a",
-            "x|-1",
-            "x| 1",
-            "x|99999999999999999999999",
-        ] {
-            assert_eq!(split(bad), None, "{bad:?}");
-        }
     }
 
     #[test]

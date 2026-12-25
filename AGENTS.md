@@ -91,7 +91,7 @@ The crate boundaries are deliberate. Don't cross them to save a few lines.
 ## Importing
 
 - Bank files are untrusted and inconsistent. Parsers must return errors rather than panic on malformed input, and must handle odd encodings, date formats, sign conventions and trailing junk.
-- Each imported transaction gets a dedupe fingerprint, so re-importing an overlapping file must not create duplicates. [ADR-0003](docs/adr/0003-content-fingerprint-for-import-dedupe.md) defines the fingerprint and the matching rules; read it before touching either. Any change to fingerprinting needs a test showing that old imports still match.
+- Each imported transaction gets a dedupe fingerprint, so re-importing an overlapping file must not create duplicates. [ADR-0003](docs/adr/0003-content-fingerprint-for-import-dedupe.md) defines the fingerprint and [ADR-0005](docs/adr/0005-each-stored-transaction-answers-for-one-line.md) the matching rules; read the one you are about to touch. Any change to fingerprinting needs a test showing that old imports still match.
 
 ## The MCP server
 
