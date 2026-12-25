@@ -404,7 +404,7 @@ impl LedgerView {
         .detach();
     }
 
-    fn edit_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn edit_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (Some(drill), Load::Loaded(register)) = (&self.drill, &self.load) else {
             return;
         };

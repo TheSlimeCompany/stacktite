@@ -17,6 +17,8 @@ pub mod theme;
 pub mod watch;
 mod window_frame;
 
+use std::path::PathBuf;
+
 use gpui::{
     AnyElement, AnyView, App, Bounds, Context, Div, Entity, FocusHandle, KeyBinding, SharedString,
     Subscription, Window, actions, div, prelude::*, px, size,
@@ -40,6 +42,9 @@ pub const IMPORT_KEY: &str = if cfg!(target_os = "macos") {
 } else {
     "Ctrl I"
 };
+
+const DIALOG_WAS_OPEN: &str =
+    "The file wasn\u{2019}t opened because a dialog was open. Choose it again.";
 
 pub fn run(ledger: Ledger) {
     gpui_platform::application().run(move |cx: &mut App| {
@@ -164,16 +169,7 @@ impl Shell {
         cx.spawn_in(window, async move |this, cx| {
             let chosen = chosen.await;
             this.update_in(cx, |shell, window, cx| {
-                shell.choosing_file = false;
-                if shell.watch.read(cx).is_outdated() {
-                    return;
-                }
-                match chosen {
-                    Ok(Some(path)) => shell.open_sheet(path, window, cx),
-                    Ok(None) => {}
-                    Err(message) => shell.import_failure = Some(message.into()),
-                }
-                cx.notify();
+                shell.file_chosen(chosen, window, cx)
             })
             .ok();
         })
@@ -181,15 +177,28 @@ impl Shell {
         cx.notify();
     }
 
-    fn open_sheet(
+    fn file_chosen(
         &mut self,
-        path: std::path::PathBuf,
+        chosen: Result<Option<PathBuf>, String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.dialog(cx).is_some() {
-            self.focus_before_import = window.focused(cx);
+        self.choosing_file = false;
+        if self.watch.read(cx).is_outdated() {
+            return;
         }
+        match chosen {
+            Ok(Some(_)) if self.dialog(cx).is_some() => {
+                self.import_failure = Some(DIALOG_WAS_OPEN.into());
+            }
+            Ok(Some(path)) => self.open_sheet(path, window, cx),
+            Ok(None) => {}
+            Err(message) => self.import_failure = Some(message.into()),
+        }
+        cx.notify();
+    }
+
+    fn open_sheet(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let watch = self.watch.clone();
         let sheet = cx.new(|cx| ImportSheet::new(path, watch, window, cx));
         cx.subscribe_in(&sheet, window, |shell, _sheet, event, window, cx| {
@@ -387,8 +396,6 @@ fn content(
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use std::path::PathBuf;
-
     use gpui::{Action, AnyWindowHandle, AsyncApp, Keystroke, WindowOptions};
 
     use super::*;
@@ -531,6 +538,59 @@ mod tests {
                 open.press("tab", cx);
                 assert!(on_quit(cx));
             }
+        });
+    }
+
+    #[test]
+    fn a_file_chosen_while_a_dialog_is_open_waits_for_another_try() {
+        in_a_window(async |open, cx| {
+            let gbp = stacktite_core::Currency::new("GBP").unwrap();
+            let kind = stacktite_core::AccountKind::Current;
+            let account = stacktite_core::Account::new("Everyday", kind, gbp, None).unwrap();
+            let id = open.ledger.create_account(&account).unwrap();
+            let opened = AccountOpened {
+                account: id,
+                name: "Everyday".into(),
+            };
+            let edit = |cx: &mut AsyncApp| {
+                open.window
+                    .update(cx, |_, window, cx| {
+                        open.shell.update(cx, |shell, cx| {
+                            let view = shell.drilled.clone().unwrap();
+                            view.update(cx, |view, cx| view.edit_account(window, cx));
+                            shell.dialog(cx).is_some()
+                        })
+                    })
+                    .unwrap()
+            };
+            open.window
+                .update(cx, |_, window, cx| {
+                    open.shell.update(cx, |shell, cx| {
+                        shell.drill(Drill::from_account(&opened, Place::Accounts), window, cx)
+                    })
+                })
+                .unwrap();
+            for _ in 0..200 {
+                if edit(cx) {
+                    break;
+                }
+                let wait = std::time::Duration::from_millis(10);
+                cx.background_executor().timer(wait).await;
+            }
+            assert!(edit(cx));
+
+            open.window
+                .update(cx, |_, window, cx| {
+                    open.shell.update(cx, |shell, cx| {
+                        shell.file_chosen(Ok(Some("dec.csv".into())), window, cx)
+                    })
+                })
+                .unwrap();
+
+            open.shell.read_with(cx, |shell, _| {
+                assert!(shell.import.is_none());
+                assert_eq!(shell.import_failure.as_deref(), Some(DIALOG_WAS_OPEN));
+            });
         });
     }
 }
