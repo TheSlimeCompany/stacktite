@@ -12,6 +12,7 @@ stacktite-import.workspace = true
 stacktite-ledger.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
+unicode-normalization.workspace = true
 unicode-segmentation.workspace = true
 
 [dev-dependencies]

@@ -4756,6 +4756,7 @@ dependencies = [
  "stacktite-import",
  "stacktite-ledger",
  "tempfile",
+ "unicode-normalization",
  "unicode-segmentation",
 ]
 

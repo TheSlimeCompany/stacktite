@@ -2,6 +2,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use gpui::{App, FontFeatures, FontWeight, Pixels, Rgba, px};
+use stacktite_core::Swatch;
 
 const fn hex(rgba: u32) -> Rgba {
     Rgba {
@@ -186,6 +187,19 @@ tokens! { radius_tokens: Pixels = px(f32);
     RADIUS_LG = "radius-lg", 8.0;
     RADIUS_WINDOW = "radius-window", 12.0;
     RADIUS_FULL = "radius-full", 999.0;
+}
+
+pub fn swatch(swatch: Swatch) -> Rgba {
+    match swatch.number() {
+        1 => COLOR_CAT_1,
+        2 => COLOR_CAT_2,
+        3 => COLOR_CAT_3,
+        4 => COLOR_CAT_4,
+        5 => COLOR_CAT_5,
+        6 => COLOR_CAT_6,
+        7 => COLOR_CAT_7,
+        _ => COLOR_CAT_8,
+    }
 }
 
 pub fn font_features() -> FontFeatures {

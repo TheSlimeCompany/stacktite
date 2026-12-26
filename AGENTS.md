@@ -33,6 +33,7 @@ XDG_DATA_HOME="$(mktemp -d)" cargo run -- mcp  # MCP server over stdio, on a thr
 cargo test --workspace                         # all tests
 cargo test -p stacktite-ledger                 # one crate's tests
 cargo run -p stacktite-ui --example text_input # one component in a window; opens no database
+cargo run -p stacktite-ui --example category_combobox -- [--changing]  # the category combobox at both sizes; opens no database, prints what it reports
 cargo run -p stacktite-ui --example import_sheet -- [FILE] [--empty]  # the import sheet over an in-memory ledger
 cargo run -p stacktite-ledger --example synthetic_ledger -- "$dir/stacktite/stacktite.db" 50000  # fills a new database for XDG_DATA_HOME="$dir"
 cargo fmt --check                              # formatting
@@ -109,7 +110,7 @@ The crate boundaries are deliberate. Don't cross them to save a few lines.
 
 - The UI is built on raw GPUI, pinned exactly (`gpui` and `gpui_platform` at `=0.3.0`) because its API still moves. Don't change the version without being asked, and when you do, fix every break in the same change.
 - On Linux only the Wayland backend builds: `x11` is off because `gpui_platform_linux` 0.3.0 needs `zed-xim =0.3.0`, which is not published. Don't try to turn it on.
-- Don't add GPUI Kit or `gpui-component`; their styling fights the design. The text input, with IME, is our own (`crates/ui/src/input.rs`): extend it, don't replace it. If another behaviour of that size, such as a combobox, is needed, check whether a `gpui-base` release built on official `gpui` exists, and ask first.
+- Don't add GPUI Kit or `gpui-component`; their styling fights the design. The text input, with IME, and the category combobox are our own (`crates/ui/src/input.rs`, `crates/ui/src/category_combobox.rs`): extend them, don't replace them. `gpui-base` builds on official `gpui` from 1.0.0, but we chose not to use it for the combobox: its own leaves the matching, the list and the styling to the app, and it pins `gpui` exactly, so our `gpui` version would wait for its releases. If another behaviour of that size is needed, check what `gpui-base` would do for it, and ask first.
 - The design reference is the **stacktite** Paper file, page "Design system": <https://app.paper.design/file/01M9KXSZTZJCSFPMXKHQN434RN/p-1-0>. It holds the foundations and design tokens (colours, type scale, spacing, radii, column widths; Inter and JetBrains Mono) and a spec board for each component and screen. Each spec board ends with its rules; follow them.
 - The app has exactly four places in the nav: Home, Ledger, Trends and Accounts (⌘1–⌘4). Review is a sheet that opens over any place, MCP settings live in Settings, and Review, Import and Settings are actions at the foot of the sidebar, not places. Adding a fifth place is a design change, not a code decision. Shortcuts written with ⌘ use Ctrl off macOS, as the input's key bindings do.
 - When the Paper MCP tools are available, take exact sizes, colours and spacing from the design with them (tokens, `get_computed_styles`, `get_jsx`), not from screenshots.

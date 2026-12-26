@@ -2,27 +2,26 @@
 // (Apache-2.0, https://github.com/zed-industries/gpui).
 
 mod edit;
+mod element;
 
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, BoxShadow, ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase,
-    ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
-    Focusable, GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, Subscription,
-    TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, point,
-    prelude::*, px, relative, size,
+    App, Bounds, BoxShadow, ClipboardItem, Context, CursorStyle, EntityInputHandler, EventEmitter,
+    FocusHandle, Focusable, KeyBinding, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point, ShapedLine, SharedString, Subscription, UTF16Selection, Window, actions, div,
+    point, prelude::*, px,
 };
 
 use crate::focus;
 use crate::theme;
-use edit::{EditState, right_align_offset, scroll_to_show};
+use edit::EditState;
+use element::TextElement;
 
 pub const KEY_CONTEXT: &str = "TextInput";
 
 const CARET_WIDTH: Pixels = px(1.);
 const CARET_HEIGHT: Pixels = px(14.);
-const COMPACT_HEIGHT: Pixels = px(26.);
 
 actions!(
     text_input,
@@ -117,13 +116,39 @@ pub enum TextInputEvent {
     Blurred,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    #[default]
+    Field,
+    Compact,
+    Cell,
+}
+
+impl Shape {
+    fn metrics(self) -> (Pixels, Pixels, Pixels) {
+        match self {
+            Shape::Field => (theme::SPACING_CONTROL, theme::SPACING_2_5, theme::RADIUS_MD),
+            Shape::Compact => (
+                theme::SPACING_CELL_EDITOR,
+                theme::SPACING_2,
+                theme::RADIUS_MD,
+            ),
+            Shape::Cell => (
+                theme::SPACING_CELL_EDITOR,
+                theme::SPACING_2,
+                theme::RADIUS_SM,
+            ),
+        }
+    }
+}
+
 pub struct TextInput {
     focus_handle: FocusHandle,
     state: EditState,
     placeholder: SharedString,
     prefix: Option<SharedString>,
     align_right: bool,
-    compact: bool,
+    shape: Shape,
     disabled: bool,
     invalid: bool,
     scroll_x: Pixels,
@@ -156,7 +181,7 @@ impl TextInput {
             placeholder: SharedString::default(),
             prefix: None,
             align_right: false,
-            compact: false,
+            shape: Shape::default(),
             disabled: false,
             invalid: false,
             scroll_x: px(0.),
@@ -184,7 +209,12 @@ impl TextInput {
     }
 
     pub fn compact(mut self) -> Self {
-        self.compact = true;
+        self.shape = Shape::Compact;
+        self
+    }
+
+    pub fn cell(mut self) -> Self {
+        self.shape = Shape::Cell;
         self
     }
 
@@ -195,6 +225,10 @@ impl TextInput {
 
     pub fn text(&self) -> &str {
         self.state.text()
+    }
+
+    pub(crate) fn marked(&self) -> Option<Range<usize>> {
+        self.state.marked()
     }
 
     pub fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -463,7 +497,7 @@ impl TextInput {
             .filter(|line| line.text.as_ref() == self.state.text())
     }
 
-    fn edge(focused: bool, invalid: bool) -> Vec<BoxShadow> {
+    pub(crate) fn edge(focused: bool, invalid: bool) -> Vec<BoxShadow> {
         let shadow = |colour: gpui::Rgba, spread: f32, inset: bool| BoxShadow {
             color: colour.into(),
             offset: point(px(0.), px(0.)),
@@ -600,23 +634,16 @@ impl EntityInputHandler for TextInput {
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = !self.disabled && self.focus_handle.is_focused(window);
+        let (height, padding, radius) = self.shape.metrics();
         let field = div()
             .key_context(KEY_CONTEXT)
             .flex()
             .items_center()
             .w_full()
-            .h(if self.compact {
-                COMPACT_HEIGHT
-            } else {
-                theme::SPACING_CONTROL
-            })
-            .px(if self.compact {
-                theme::SPACING_2
-            } else {
-                theme::SPACING_2_5
-            })
+            .h(height)
+            .px(padding)
             .bg(theme::COLOR_GROUND)
-            .rounded(theme::RADIUS_MD)
+            .rounded(radius)
             .shadow(Self::edge(focused, self.invalid))
             .font_family(theme::FONT_SANS)
             .font_weight(theme::FONT_WEIGHT_REGULAR)
@@ -670,231 +697,6 @@ impl Render for TextInput {
     }
 }
 
-struct TextElement {
-    input: Entity<TextInput>,
-    focused: bool,
-}
-
-struct PrepaintState {
-    line: ShapedLine,
-    origin: Point<Pixels>,
-    selection: Option<PaintQuad>,
-    caret: Option<PaintQuad>,
-}
-
-impl Element for TextElement {
-    type RequestLayoutState = ();
-    type PrepaintState = PrepaintState;
-
-    fn id(&self) -> Option<ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&gpui::InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (LayoutId, Self::RequestLayoutState) {
-        let mut style = Style {
-            flex_grow: 1.,
-            flex_shrink: 1.,
-            flex_basis: relative(0.).into(),
-            ..Style::default()
-        };
-        style.min_size.width = px(0.).into();
-        style.size.height = window.line_height().into();
-        (window.request_layout(style, [], cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&gpui::InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _: &mut Self::RequestLayoutState,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> Self::PrepaintState {
-        let input = self.input.read(cx);
-        let state = &input.state;
-        let style = window.text_style();
-
-        let (display_text, colour): (SharedString, _) = if state.text().is_empty() {
-            (input.placeholder.clone(), theme::COLOR_FAINT.into())
-        } else {
-            (state.text().to_owned().into(), style.color)
-        };
-        let run = TextRun {
-            len: display_text.len(),
-            font: style.font(),
-            color: colour,
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let runs = match state.marked() {
-            Some(marked) => vec![
-                TextRun {
-                    len: marked.start,
-                    ..run.clone()
-                },
-                TextRun {
-                    len: marked.len(),
-                    underline: Some(UnderlineStyle {
-                        color: Some(run.color),
-                        thickness: px(1.),
-                        wavy: false,
-                    }),
-                    ..run.clone()
-                },
-                TextRun {
-                    len: display_text.len() - marked.end,
-                    ..run
-                },
-            ]
-            .into_iter()
-            .filter(|run| run.len > 0)
-            .collect(),
-            None => vec![run],
-        };
-        let font_size = style.font_size.to_pixels(window.rem_size());
-        let line = window
-            .text_system()
-            .shape_line(display_text, font_size, &runs, None);
-
-        let selection = state.selection();
-        let (cursor_x, text_width) = if state.text().is_empty() {
-            (px(0.), px(0.))
-        } else {
-            (line.x_for_index(state.cursor()), line.width)
-        };
-        let scroll_x = px(scroll_to_show(
-            f32::from(input.scroll_x),
-            f32::from(cursor_x),
-            f32::from(CARET_WIDTH),
-            f32::from(text_width),
-            f32::from(bounds.size.width),
-        ));
-        let align = |width: Pixels| {
-            px(right_align_offset(
-                f32::from(width),
-                f32::from(CARET_WIDTH),
-                f32::from(bounds.size.width),
-            ))
-        };
-        let align_x = if input.align_right {
-            align(text_width)
-        } else {
-            px(0.)
-        };
-        let left = bounds.left() - scroll_x + align_x;
-        let line_left = if state.text().is_empty() && input.align_right {
-            bounds.left() + align(line.width)
-        } else {
-            left
-        };
-
-        let selection_quad = (self.focused && !selection.is_empty()).then(|| {
-            fill(
-                Bounds::from_corners(
-                    point(left + line.x_for_index(selection.start), bounds.top()),
-                    point(left + line.x_for_index(selection.end), bounds.bottom()),
-                ),
-                theme::COLOR_ACCENT_SOFT,
-            )
-        });
-        let caret = (self.focused && selection.is_empty()).then(|| {
-            fill(
-                Bounds::new(
-                    point(
-                        left + cursor_x,
-                        bounds.top() + (bounds.size.height - CARET_HEIGHT) / 2.,
-                    ),
-                    size(CARET_WIDTH, CARET_HEIGHT),
-                ),
-                theme::COLOR_INK,
-            )
-        });
-
-        self.input.update(cx, |input, _| {
-            input.scroll_x = scroll_x;
-            input.align_x = align_x;
-        });
-        PrepaintState {
-            line,
-            origin: point(line_left, bounds.top()),
-            selection: selection_quad,
-            caret,
-        }
-    }
-
-    fn paint(
-        &mut self,
-        _: Option<&GlobalElementId>,
-        _: Option<&gpui::InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        _: &mut Self::RequestLayoutState,
-        prepaint: &mut Self::PrepaintState,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        let focus_handle = self.input.read(cx).focus_handle.clone();
-        if self.focused {
-            window.handle_input(
-                &focus_handle,
-                ElementInputHandler::new(bounds, self.input.clone()),
-                cx,
-            );
-        }
-        if self.focused {
-            let input = self.input.clone();
-            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                if phase == DispatchPhase::Bubble {
-                    input.update(cx, |input, cx| input.on_mouse_move(event, window, cx));
-                }
-            });
-        }
-        let mask = ContentMask {
-            bounds: Bounds::new(
-                bounds.origin,
-                size(bounds.size.width + CARET_WIDTH, bounds.size.height),
-            ),
-        };
-        let line_height = window.line_height();
-        window.with_content_mask(Some(mask), |window| {
-            if let Some(selection) = prepaint.selection.take() {
-                window.paint_quad(selection);
-            }
-            prepaint
-                .line
-                .paint(
-                    prepaint.origin,
-                    line_height,
-                    TextAlign::Left,
-                    None,
-                    window,
-                    cx,
-                )
-                .ok();
-            if let Some(caret) = prepaint.caret.take() {
-                window.paint_quad(caret);
-            }
-        });
-
-        let line = prepaint.line.clone();
-        self.input.update(cx, |input, _| {
-            input.last_layout = Some(line);
-            input.last_bounds = Some(bounds);
-        });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -917,6 +719,13 @@ mod tests {
                 action.name()
             );
         }
+    }
+
+    #[test]
+    fn a_cell_is_as_low_as_a_compact_input_with_a_ledger_cells_corners() {
+        assert_eq!(Shape::Field.metrics(), (px(30.), px(10.), px(6.)));
+        assert_eq!(Shape::Compact.metrics(), (px(26.), px(8.), px(6.)));
+        assert_eq!(Shape::Cell.metrics(), (px(26.), px(8.), px(4.)));
     }
 
     fn colours(shadows: &[BoxShadow]) -> Vec<(gpui::Hsla, f32, bool)> {

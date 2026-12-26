@@ -15,7 +15,7 @@ pub use accounts::{
     CurrencyTotal, Figure, StoredAccount,
 };
 pub use backup::ExistingFile;
-pub use categories::{CategoryId, StoredCategory};
+pub use categories::{CategoryId, StoredCategory, same_category_name};
 pub use filter::{
     CategoryFilter, MAX_SEARCH_LENGTH, Period, PeriodEndsBeforeItStarts, Search, SearchTooLong,
     TransactionFilter, TransactionTotal, TransactionTotals,
