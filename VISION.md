@@ -82,11 +82,12 @@ Local models are first-class, not a fallback. The tools are designed so that a s
 
 Rough order, not dates.
 
-1. **Ledger and import** (0.1.0). Schema for accounts, transactions and categories; CSV import with deduplication and an import preview; the ledger table and the accounts list in the app. OFX and QFX import follow in a later release.
-2. **Making sense of it.** Categories and rules, the Review queue for uncategorised and suspicious transactions, the home overview, and the first charts.
-3. **MCP, read-only.** `stacktite mcp` with report tools whose results carry references, search, per-client privacy settings and the audit log, plus a Settings page for connecting clients.
-4. **Deeper insight.** Recurring-payment detection, transfers between your own accounts, multi-currency views, budgets, and semantic search.
-5. **AI proposals.** MCP tools that let an AI suggest rules and corrections, which arrive in Review for you to accept or reject.
+1. **Ledger and import** (0.1.0). Schema for accounts, transactions and categories; CSV import with deduplication and an import preview; the ledger table and the accounts list in the app.
+2. **Making sense of it** (0.3.0). Categories, rules and monthly targets; the Review queue; the home overview, recurring payments and the first charts. Transfers between your own accounts are suggested in Review and linked once you confirm them, so they don't count as spending ([ADR-0007](docs/adr/0007-a-transfer-links-two-transactions.md)).
+3. **MCP, read-only** (0.3.0). `stacktite mcp` with report tools whose results carry references, search, per-client privacy settings and the audit log, plus a Settings page for connecting clients.
+4. **AI proposals** (0.3.0). MCP tools that let an AI suggest categories and rules, which arrive in Review for you to accept or reject.
+5. **Every file, checked.** OFX and QFX import, and checking an account's balance against the bank's statement.
+6. **Deeper insight.** Multi-currency views, finding suspicious transactions, and semantic search.
 
 ## Horizon
 
@@ -116,7 +117,6 @@ Beyond the milestones, in no fixed order. None of this is committed until it bec
 
 - How privacy settings are expressed: per client, per tool, per field, or as a few presets.
 - Whether the audit log records full tool results or only the request and a summary.
-- How transfers between your own accounts are detected and confirmed, so they don't count as spending.
 - Whether semantic search uses sqlite-vec with a bundled local embedding model, or is left to the AI client.
 - How a household shares one ledger without a server.
 - How a reference in a chat leads back to the app: something you paste into the search palette, or a link the system opens.
