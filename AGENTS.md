@@ -114,6 +114,8 @@ The crate boundaries are deliberate. Don't cross them to save a few lines.
 - Views get small view models from the ledger. Don't hold rows or connections in views.
 - Views don't poll the ledger themselves. Each observes the app's one `LedgerWatch` and keeps a `Freshness` to decide when to reload, and the app's writes go through `LedgerWatch::write` so every view reloads at once (`crates/ui/src/watch.rs`).
 - Views don't handle `SchemaTooNew`. Once any ledger call is refused with it, the shell draws the "Updated while open" board in place of everything else. Draw anything that opens over the app, such as a sheet or dialog, inside the shell's window so that it is replaced too.
+- Model anything with phases, such as loading or a multi-step sheet, as one enum whose variants hold only the data that phase has, as `Load` does in `crates/ui/src/places/ledger.rs`. Don't spread the phase over booleans and `Option`s that have to be reset together.
+- Background work can finish after the user has moved on. Before applying a result, check that it answers the latest request, as `fetch_more` in the same file does with `generation`, and drop it if it doesn't.
 - Draw only when something has changed. Don't call `cx.notify()` or `window.request_animation_frame()` on a timer or every frame: GPUI renders on the GPU, and an animation that never stops keeps it busy and drains the battery. An animation that runs only while something happens, such as a short transition, is fine. The ledger watch's once-a-second check is fine too, because it notifies only when the revision has moved.
 - Long lists, such as an account's transactions, render only the rows on screen. Use GPUI's `uniform_list` for rows of one height or `list` for rows of varying height, rather than building an element for every row.
 - Before you hand back a change the user can see, run the app on a throwaway database (see Commands) and use the feature as someone would. Compare layout, spacing, type and every state with its spec board, and fix what is off. Put only synthetic data in that database. If you can't run the app or can't see its window, for example because there is no display or the desktop refuses scripted screenshots (GNOME does), say so in your handoff and list what the developer should check by eye, rather than skipping the check without a word.
@@ -128,6 +130,7 @@ The crate boundaries are deliberate. Don't cross them to save a few lines.
 ## Privacy and data
 
 - Never commit real financial data. Test fixtures and examples use synthetic accounts, payees and amounts.
+- This repository is public, and anything pushed stays in its history. Keep these out of files, commit messages and PR text: secrets and tokens; screenshots, logs or bank file headers taken from real data; home directory paths and machine names (tests use made-up ones, such as `/home/sam`); links to or quotes from private chats and agent sessions; and handoff notes. Read `git diff --cached` with this list in mind before you commit.
 - The rules on the real database and on network calls are in [Ways to hurt yourself](#ways-to-hurt-yourself).
 
 ## Code style
@@ -137,6 +140,7 @@ The crate boundaries are deliberate. Don't cross them to save a few lines.
 - Lints are set once in `[workspace.lints]` in the root `Cargo.toml`. Every crate, including any new one, must opt in with `[lints] workspace = true` in its `Cargo.toml`. `unsafe_code` is forbidden there: don't write `unsafe`, and don't loosen the lint.
 - Don't write comments. There are two exceptions: a comment that holds nothing but a URL, such as a link to the Paper design, an upstream source or an external bug report; and a licence credit for code that follows or copies someone else's, naming the source, its licence and its URL. This applies to doc comments (`///`, `//!`, `#[doc]`) and to comments in TOML, CSS and other files too. A reason the code can't show goes in the commit message or an ADR.
 - Tests live next to the code in a `#[cfg(test)] mod tests`. Name tests as sentences about behaviour (`failed_write_rolls_back`, `refuses_a_database_from_a_newer_build`). Every behaviour change comes with a test.
+- Aim to keep a Rust file under 800 lines, not counting tests, and never take one past 1,500. If a file is already past 1,500, move the part you are changing into its own module first, in its own commit, so the file only ever shrinks. Don't split a file under the limit that reads well as one piece.
 - Write docs, UI copy and commit messages in plain British English ("normalised", "categorise").
 
 ## Commits
