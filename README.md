@@ -25,7 +25,7 @@ On macOS and Windows the data directory can't be overridden yet, so a developmen
 
 ### Linux
 
-The desktop app uses GPUI's Wayland backend (there is no X11 build yet), which links against system libraries found through `pkg-config`: fontconfig, freetype, wayland and libxkbcommon. At run time it also loads the Vulkan loader. Install them with your distribution's package manager, for example on Debian or Ubuntu:
+The desktop app needs a Wayland session to run: there is no X11 build yet, so on an X11 desktop, over SSH or from a service it says so on stderr and exits. It uses GPUI's Wayland backend, which links against system libraries found through `pkg-config`: fontconfig, freetype, wayland and libxkbcommon. At run time it also loads the Vulkan loader. Install them with your distribution's package manager, for example on Debian or Ubuntu:
 
 ```sh
 sudo apt install pkg-config libfontconfig-dev libfreetype-dev libwayland-dev libxkbcommon-dev libvulkan1
