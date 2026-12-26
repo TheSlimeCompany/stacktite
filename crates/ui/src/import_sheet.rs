@@ -416,7 +416,7 @@ impl ImportSheet {
                             sheet.columns.draft.delimiter = delimiter;
                             sheet.show_draft(window, cx);
                         }
-                        sheet.refresh(true, window, cx);
+                        sheet.refresh(window, cx);
                     }
                     Err(message) => sheet.file = File::Broken(message.into()),
                 }
@@ -521,8 +521,10 @@ impl ImportSheet {
         self.accounts = Some(accounts);
         self.select
             .update(cx, |select, cx| select.set_options(options, chosen, cx));
-        let loaded = first && self.load_saved_columns(window, cx);
-        self.refresh(loaded, window, cx);
+        if first {
+            self.load_saved_columns(window, cx);
+        }
+        self.refresh(window, cx);
         self.settle_focus(window, cx);
         cx.notify();
     }
@@ -534,19 +536,18 @@ impl ImportSheet {
         }
     }
 
-    fn load_saved_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn load_saved_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let saved = self
             .chosen_account()
             .and_then(|account| self.saved.get(&account.id));
         let Some((draft, origin)) =
             columns::draft_for_account(self.columns.origin, saved, self.columns.detected)
         else {
-            return false;
+            return;
         };
         self.columns.draft = draft;
         self.columns.origin = origin;
         self.show_draft(window, cx);
-        true
     }
 
     fn show_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -698,10 +699,10 @@ impl ImportSheet {
         cx.notify();
     }
 
-    fn refresh(&mut self, fresh: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.step {
             Step::Columns => self.read_columns(window, cx),
-            Step::Preview => self.prepare(fresh, window, cx),
+            Step::Preview => self.prepare(window, cx),
         }
     }
 
@@ -720,16 +721,16 @@ impl ImportSheet {
         }
     }
 
-    fn prepare(&mut self, fresh: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn prepare(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (File::Read(bytes), Some(mapping)) = (&self.file, &self.mapping) else {
             return;
         };
         let target = self.target(cx);
         cx.notify();
-        let (Some(preparation), Some(target)) = (self.preview.prepare(target, fresh), target)
-        else {
+        let Some(preparation) = self.preview.prepare(target) else {
             return;
         };
+        let target = preparation.target;
         let ledger = self.watch.read(cx).ledger().clone();
         let bytes = bytes.clone();
         let mapping = mapping.clone();
@@ -801,7 +802,7 @@ impl ImportSheet {
             Choice::New
         };
         self.choice_from_last_import = false;
-        self.preview.clear_add_failure();
+        self.preview.reset();
         if self.choice == Choice::New {
             let focus = self.new_account.name.focus_handle(cx);
             window.focus(&focus, cx);
@@ -809,7 +810,7 @@ impl ImportSheet {
         if self.step == Step::Columns {
             self.load_saved_columns(window, cx);
         }
-        self.refresh(true, window, cx);
+        self.refresh(window, cx);
     }
 
     fn on_input_event(
@@ -851,7 +852,7 @@ impl ImportSheet {
                 Step::Preview => {
                     let target = self.target(cx);
                     if target.is_none() || self.preview.target() != target {
-                        self.prepare(true, window, cx);
+                        self.prepare(window, cx);
                     }
                 }
             }
@@ -922,19 +923,17 @@ impl ImportSheet {
         };
         self.mapping = Some(Arc::new(mapping));
         self.step = Step::Preview;
-        self.preview.clear_add_failure();
-        self.prepare(true, window, cx);
+        self.prepare(window, cx);
         let menu = self.select.focus_handle(cx);
         window.focus(&menu, cx);
         cx.notify();
     }
 
     fn back_to_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.step != Step::Preview || self.preview.is_adding() {
+        if self.step != Step::Preview || !self.preview.reset() {
             return;
         }
         self.step = Step::Columns;
-        self.preview.reset();
         self.read_columns(window, cx);
         self.settle_focus(window, cx);
         cx.notify();
@@ -974,7 +973,9 @@ impl ImportSheet {
                 }
             }
         }
-        self.preview.start_adding();
+        if !self.preview.start_adding() {
+            return;
+        }
         self.select
             .update(cx, |select, cx| select.set_disabled(true, cx));
         let write = self.watch.update(cx, |watch, cx| {
@@ -999,7 +1000,6 @@ impl ImportSheet {
             .update(cx, |select, cx| select.set_disabled(false, cx));
         match result {
             Ok(committed) => {
-                self.preview.added();
                 cx.emit(ImportSheetEvent::Imported(committed));
                 cx.emit(ImportSheetEvent::Closed);
             }
@@ -1011,7 +1011,7 @@ impl ImportSheet {
                     window.focus(&focus, cx);
                 }
                 if self.preview.add_failed(&error) {
-                    self.prepare(false, window, cx);
+                    self.prepare(window, cx);
                 }
                 self.settle_focus(window, cx);
             }
