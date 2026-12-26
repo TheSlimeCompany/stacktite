@@ -238,9 +238,6 @@ impl<Id: Copy + Eq + 'static> CategoryCombobox<Id> {
             input.set_invalid(false, cx);
         });
         window.focus(&self.input.focus_handle(cx), cx);
-        if self.field.get().is_none() {
-            cx.on_next_frame(window, |_, _, cx| cx.notify());
-        }
         cx.notify();
     }
 
@@ -324,10 +321,10 @@ impl<Id: Copy + Eq + 'static> CategoryCombobox<Id> {
     }
 
     fn key_was_for_composing(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Phase::Open(open) = &self.phase else {
+        let Phase::Open(open) = &mut self.phase else {
             return false;
         };
-        match open.composition {
+        match std::mem::replace(&mut open.composition, Composition::None) {
             Composition::None => false,
             Composition::JustEnded { .. } => true,
             Composition::Marked => {
@@ -410,7 +407,20 @@ impl<Id: Copy + Eq + 'static> CategoryCombobox<Id> {
 
     fn measure_field(&self) -> impl IntoElement {
         let field = self.field.clone();
-        measure(move |bounds| field.set(Some(bounds)))
+        measure(move |bounds, _| field.set(Some(bounds)))
+    }
+
+    fn follow_field(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let field = self.field.clone();
+        let combobox = cx.weak_entity();
+        measure(move |bounds, cx| {
+            if field.replace(Some(bounds)) != Some(bounds) {
+                let combobox = combobox.clone();
+                cx.defer(move |cx| {
+                    combobox.update(cx, |_, cx| cx.notify()).ok();
+                });
+            }
+        })
     }
 
     fn side(&self, open: &Open<Id>) -> Side {
@@ -489,7 +499,7 @@ impl<Id: Copy + Eq + 'static> CategoryCombobox<Id> {
             .on_action(cx.listener(|combobox, _: &Cancel, window, cx| {
                 combobox.leave(CategoryComboboxEvent::Cancelled, window, cx);
             }))
-            .child(self.measure_field())
+            .child(self.follow_field(cx))
             .child(self.input.clone())
             .child(
                 div().absolute().top_0().left_0().size_0().child(deferred(
@@ -539,11 +549,13 @@ impl<Id: Copy + Eq + 'static> CategoryCombobox<Id> {
             .render_option("category-transfer", Row::Transfer, on_transfer, cx)
             .child(Icon::Transfer.render(ICON, theme::COLOR_MUTED))
             .child(popover::label(label_colour(on_transfer)).child("Mark as a transfer\u{2026}"))
-            .child(popover::detail().child(if on_transfer { ENTER } else { "T" }));
+            .when(on_transfer, |option| {
+                option.child(popover::detail().child(ENTER))
+            });
 
         popover::panel("category-popover")
             .relative()
-            .child(measure(move |bounds| popover.set(Some(bounds))))
+            .child(measure(move |bounds, _| popover.set(Some(bounds))))
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_mouse_down_out(cx.listener(Self::pressed_outside))
             .children(list)
@@ -667,9 +679,9 @@ fn list_height(count: usize, room: Pixels) -> Pixels {
         .min((room - BESIDE_THE_LIST).max(theme::SPACING_CONTROL))
 }
 
-fn measure(report: impl Fn(Bounds<Pixels>) + 'static) -> impl IntoElement {
+fn measure(report: impl Fn(Bounds<Pixels>, &mut App) + 'static) -> impl IntoElement {
     canvas(
-        move |bounds, _window, _cx| report(bounds),
+        move |bounds, _window, cx| report(bounds, cx),
         |_bounds, (), _window, _cx| {},
     )
     .absolute()
@@ -753,6 +765,11 @@ mod tests {
     type Event = CategoryComboboxEvent<u32>;
 
     const NAMES: [&str; 5] = ["Bills", "Eating out", "Groceries", "Treats", "Work eats"];
+    const LONG: [&str; 20] = [
+        "Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel", "India",
+        "Juliett", "Kilo", "Lima", "Mike", "November", "Oscar", "Papa", "Quebec", "Romeo",
+        "Sierra", "Tango",
+    ];
 
     struct Stage {
         combobox: Entity<CategoryCombobox<u32>>,
@@ -818,11 +835,14 @@ mod tests {
         }
 
         fn draw(&self, cx: &mut AsyncApp) {
-            for _ in 0..2 {
-                self.window
-                    .update(cx, |_, window, cx| window.draw(cx).clear(cx))
-                    .unwrap();
-            }
+            self.draw_once(cx);
+            self.draw_once(cx);
+        }
+
+        fn draw_once(&self, cx: &mut AsyncApp) {
+            self.window
+                .update(cx, |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
         }
 
         fn press(&self, keys: &'static str, cx: &mut AsyncApp) {
@@ -934,12 +954,29 @@ mod tests {
         }
 
         fn move_to(&self, left: Pixels, top: Pixels, cx: &mut AsyncApp) {
+            self.place_at(left, top, cx);
+            self.draw(cx);
+        }
+
+        fn place_at(&self, left: Pixels, top: Pixels, cx: &mut AsyncApp) {
             self.stage.update(cx, |stage, cx| {
                 stage.left = left;
                 stage.top = top;
                 cx.notify();
             });
-            self.draw(cx);
+        }
+
+        fn highlight_in_view(&self, cx: &mut AsyncApp) -> bool {
+            self.combobox
+                .read_with(cx, |combobox, _| match &combobox.phase {
+                    Phase::Open(open) => {
+                        let index = open.choices.highlighted_match().unwrap();
+                        let list = open.scroll.0.borrow().base_handle.clone();
+                        let top = theme::SPACING_CONTROL * index as f32 + list.offset().y;
+                        top >= px(0.) && top + theme::SPACING_CONTROL <= list.bounds().size.height
+                    }
+                    Phase::Closed => panic!("the list is closed"),
+                })
         }
 
         async fn wait(&self, millis: u64, cx: &mut AsyncApp) {
@@ -1073,6 +1110,7 @@ mod tests {
         shown(&["\u{d55c}\u{c2dd}"], None, async |shown, cx| {
             shown.compose("\u{d558}", cx);
             shown.commit("\u{d55c}", cx);
+            shown.wait(1, cx).await;
             shown.press("enter", cx);
             assert_eq!(shown.events(), []);
             assert!(shown.is_open(cx));
@@ -1080,6 +1118,38 @@ mod tests {
             shown.wait(100, cx).await;
             shown.press("enter", cx);
             assert_eq!(shown.events(), [CategoryComboboxEvent::Chosen(0)]);
+        });
+    }
+
+    #[test]
+    fn the_end_of_a_composition_takes_one_key_and_no_more() {
+        shown(&NAMES, None, async |shown, cx| {
+            shown.compose("ea", cx);
+            shown.commit("eat", cx);
+            let before = shown.highlighted(cx);
+            shown.press("down", cx);
+            assert_eq!(shown.highlighted(cx), before);
+            shown.press("down", cx);
+            assert_ne!(shown.highlighted(cx), before);
+        });
+        shown(&NAMES, None, async |shown, cx| {
+            shown.compose("eat", cx);
+            let before = shown.highlighted(cx);
+            shown.press("down", cx);
+            assert_eq!(shown.highlighted(cx), before);
+            shown.press("down", cx);
+            assert_ne!(shown.highlighted(cx), before);
+        });
+    }
+
+    #[test]
+    fn a_composition_that_ended_a_while_ago_takes_no_key() {
+        shown(&NAMES, None, async |shown, cx| {
+            shown.compose("ea", cx);
+            shown.commit("eat", cx);
+            shown.wait(100, cx).await;
+            shown.press("enter", cx);
+            assert_eq!(shown.events(), [CategoryComboboxEvent::Chosen(1)]);
         });
     }
 
@@ -1194,6 +1264,41 @@ mod tests {
     }
 
     #[test]
+    fn a_field_that_moves_while_open_draws_its_list_once_more_to_fit() {
+        shown(&LONG, None, async |shown, cx| {
+            let window = shown
+                .window
+                .update(cx, |_, window, _| window.viewport_size())
+                .unwrap();
+            let before = shown.notices.get();
+            shown.place_at(px(40.), (window.height - px(26.)) / 2., cx);
+            shown.draw_once(cx);
+            assert_eq!(shown.notices.get(), before + 1);
+            shown.draw_once(cx);
+            let (field, popover) = shown.bounds(cx);
+            assert!(popover.top() >= px(0.) && popover.bottom() <= window.height);
+            assert!(popover.top() >= field.bottom() || popover.bottom() <= field.top());
+            shown.draw(cx);
+            assert_eq!(shown.notices.get(), before + 1);
+        });
+    }
+
+    #[test]
+    fn moving_through_a_long_list_keeps_the_highlight_in_view() {
+        shown(&LONG, None, async |shown, cx| {
+            for step in 0..LONG.len() {
+                shown.press("down", cx);
+                assert_eq!(shown.highlighted(cx), Some(Row::Category(step as u32)));
+                assert!(shown.highlight_in_view(cx), "down to {step}");
+            }
+            for step in (0..LONG.len() - 1).rev() {
+                shown.press("up", cx);
+                assert!(shown.highlight_in_view(cx), "up to {step}");
+            }
+        });
+    }
+
+    #[test]
     fn a_list_that_changes_while_open_keeps_the_text_and_the_highlight() {
         shown(&NAMES, None, async |shown, cx| {
             shown.press("e a t down", cx);
@@ -1210,7 +1315,7 @@ mod tests {
     }
 
     #[test]
-    fn nothing_is_drawn_again_when_nothing_changed() {
+    fn the_combobox_asks_for_no_drawing_when_nothing_about_it_changed() {
         shown(&NAMES, Some(1), async |shown, cx| {
             shown.press("e a t", cx);
             let first = shown.row(0, cx);
@@ -1222,6 +1327,9 @@ mod tests {
                 combobox.set_current(Some(1), cx);
             });
             shown.press("left", cx);
+            for _ in 0..5 {
+                shown.draw_once(cx);
+            }
             assert_eq!(shown.notices.get(), before);
         });
     }
