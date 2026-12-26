@@ -198,6 +198,7 @@ impl Ledger {
         writer.busy_timeout(BUSY_TIMEOUT)?;
         writer.pragma_update(None, "foreign_keys", "ON")?;
         writer.pragma_update(None, "synchronous", "FULL")?;
+        writer.pragma_update(None, "fullfsync", "ON")?;
         writer.pragma_update(None, "wal_autocheckpoint", 1)?;
         migrations::migrate(&mut writer, migrations::MIGRATIONS)?;
         Ok(Self {
@@ -694,6 +695,18 @@ mod tests {
             .unwrap();
 
         assert_eq!(synchronous, FULL);
+    }
+
+    #[test]
+    fn the_writer_asks_for_a_flush_past_the_drives_cache() {
+        let file = TempLedger::new();
+
+        let fullfsync: bool = file
+            .ledger
+            .write(|tx| Ok(tx.pragma_query_value(None, "fullfsync", |row| row.get(0))?))
+            .unwrap();
+
+        assert!(fullfsync);
     }
 
     fn copied_accounts(path: &Path) -> Vec<String> {
