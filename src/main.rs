@@ -49,10 +49,7 @@ fn run() -> Result<ExitCode> {
 fn open_app() -> ExitCode {
     let (unopened, err) = match database_path() {
         Ok(path) => match Ledger::open(&path) {
-            Ok(ledger) => {
-                stacktite_ui::run(ledger);
-                return ExitCode::SUCCESS;
-            }
+            Ok(ledger) => return stacktite_ui::run(ledger),
             Err(err) => (
                 Unopened::ledger(&path, &err),
                 anyhow::Error::new(err).context("opening the ledger"),
@@ -61,8 +58,7 @@ fn open_app() -> ExitCode {
         Err(err) => (Unopened::no_home_folder(), err),
     };
     report(&err);
-    stacktite_ui::run_unopened(unopened);
-    ExitCode::FAILURE
+    stacktite_ui::run_unopened(unopened)
 }
 
 fn database_path() -> Result<PathBuf> {

@@ -19,11 +19,16 @@ mod unopened;
 pub mod watch;
 mod window_frame;
 
+use std::cell::Cell;
+use std::fmt::Display;
+use std::future::ready;
 use std::path::PathBuf;
+use std::process::ExitCode;
+use std::rc::Rc;
 
 use gpui::{
-    AnyElement, AnyView, App, Bounds, Context, Div, Entity, FocusHandle, KeyBinding, Pixels,
-    QuitMode, SharedString, Subscription, Window, actions, div, prelude::*, px, size,
+    AnyElement, AnyView, App, Application, Bounds, Context, Div, Entity, FocusHandle, KeyBinding,
+    Pixels, QuitMode, SharedString, Subscription, Task, Window, actions, div, prelude::*, px, size,
 };
 use stacktite_ledger::Ledger;
 
@@ -60,9 +65,11 @@ const DIALOG_WAS_OPEN: &str =
 
 const NO_DISPLAY: &str = "headless";
 
-pub fn run(ledger: Ledger) {
-    gpui_platform::application().run(move |cx: &mut App| {
-        prepare(cx);
+const NEEDS_WAYLAND: &str = "there is no Wayland display to open a window on. Stacktite needs a \
+                             Wayland session: it does not run on X11.";
+
+pub fn run(ledger: Ledger) -> ExitCode {
+    let opened = launch(gpui_platform::application(), move |cx| {
         let copied = ledger.clone();
         cx.on_app_quit(move |cx| {
             let ledger = copied.clone();
@@ -73,32 +80,65 @@ pub fn run(ledger: Ledger) {
             window_frame::hide_system_controls(window);
             cx.new(|cx| Shell::new(ledger, window, cx))
         })
-        .detach_and_log_err(cx);
-        cx.activate(true);
     });
+    if opened {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
 
-pub fn run_unopened(unopened: Unopened) {
+pub fn run_unopened(unopened: Unopened) -> ExitCode {
     let application = gpui_platform::application().with_quit_mode(QuitMode::LastWindowClosed);
+    launch(application, move |cx| {
+        cx.open_window(window_frame::options(bounds(cx)), |window, cx| {
+            window_frame::hide_system_controls(window);
+            cx.new(|cx| UnopenedView::new(unopened, window, cx))
+        })
+    });
+    ExitCode::FAILURE
+}
+
+fn launch<W: 'static, E: Display + 'static>(
+    application: Application,
+    open: impl FnOnce(&mut App) -> Task<Result<W, E>> + 'static,
+) -> bool {
+    let failed = Rc::new(Cell::new(false));
+    let fails = failed.clone();
     application.run(move |cx: &mut App| {
         if cx.compositor_name() == NO_DISPLAY {
-            cx.spawn(async move |cx| cx.update(|cx| cx.quit())).detach();
+            end_unless_opened(ready(Err::<W, _>(NEEDS_WAYLAND)), fails, cx);
             return;
         }
         prepare(cx);
-        let opening = cx.open_window(window_frame::options(bounds(cx)), |window, cx| {
-            window_frame::hide_system_controls(window);
-            cx.new(|cx| UnopenedView::new(unopened, window, cx))
-        });
-        cx.spawn(async move |cx| {
-            if let Err(err) = opening.await {
-                eprintln!("stacktite: could not open a window: {err:#}");
-                cx.update(|cx| cx.quit());
-            }
-        })
-        .detach();
+        let opening = open(cx);
+        let opening = async move {
+            opening
+                .await
+                .map_err(|err| format!("could not open a window: {err:#}"))
+        };
+        end_unless_opened(opening, fails, cx);
         cx.activate(true);
     });
+    !failed.get()
+}
+
+fn end_unless_opened<W: 'static, E: Display + 'static>(
+    opening: impl Future<Output = Result<W, E>> + 'static,
+    failed: Rc<Cell<bool>>,
+    cx: &App,
+) {
+    cx.spawn(async move |cx| {
+        if let Err(problem) = opening.await {
+            eprintln!("stacktite: {problem}");
+            if cfg!(target_os = "macos") {
+                std::process::exit(1);
+            }
+            failed.set(true);
+            cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
 }
 
 fn prepare(cx: &mut App) {
@@ -639,6 +679,22 @@ mod tests {
             })
             .detach();
         });
+    }
+
+    #[test]
+    fn a_window_that_cannot_be_opened_ends_the_app_as_a_failure() {
+        let failed = Rc::new(Cell::new(false));
+        let fails = failed.clone();
+        gpui_platform::headless().run(move |cx| {
+            end_unless_opened(ready(Err::<(), _>("no graphics card")), fails, cx);
+            cx.spawn(async move |cx| {
+                let limit = std::time::Duration::from_secs(5);
+                cx.background_executor().timer(limit).await;
+                panic!("the app is still running");
+            })
+            .detach();
+        });
+        assert!(failed.get());
     }
 
     #[test]
