@@ -10,6 +10,7 @@ edition = "2024"
 stacktite-core = { path = "crates/core" }
 stacktite-import = { path = "crates/import" }
 stacktite-ledger = { path = "crates/ledger" }
+stacktite-mcp = { path = "crates/mcp" }
 stacktite-ui = { path = "crates/ui" }
 
 anyhow = "1"
@@ -17,9 +18,11 @@ csv = "1"
 directories = "6"
 gpui = "=0.3.0"
 gpui_platform = { version = "=0.3.0", features = ["wayland"] }
+rmcp = { version = "3.17", default-features = false, features = ["macros", "server"] }
 rusqlite = { version = "0.40", features = ["bundled"] }
 tempfile = "3"
 thiserror = "2"
+tokio = { version = "1", default-features = false, features = ["io-std", "macros", "rt", "sync", "time"] }
 unicode-normalization = "0.1"
 unicode-segmentation = "1"
 
@@ -33,11 +36,15 @@ edition.workspace = true
 
 [dependencies]
 stacktite-ledger.workspace = true
+stacktite-mcp.workspace = true
 stacktite-ui.workspace = true
 anyhow.workspace = true
 directories.workspace = true
 
 [dev-dependencies]
+stacktite-core.workspace = true
+stacktite-ledger = { workspace = true, features = ["test-support"] }
+rmcp.workspace = true
 tempfile.workspace = true
 
 [lints]

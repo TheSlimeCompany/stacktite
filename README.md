@@ -2,7 +2,7 @@
 
 A lifelong record of your financial life, kept in one SQLite file you own. You import the export files your bank already gives you, and a native desktop app shows your accounts and transactions. An MCP server lets AI clients (Claude Code, Claude Desktop, Codex, Pi) read the same data, so you can check every answer they give against your own records. [VISION.md](VISION.md) says where it is going and why.
 
-> **Status:** 0.2.0. The app opens on a sidebar with its four places. The Ledger lists every transaction, newest first, and Accounts lists your accounts with their balances and lets you add one; opening an account shows the Ledger with only its transactions, under its balance, money in, money out and last import, and is where you edit or delete it and undo an import. Home and Trends have no content yet. You can import a bank's CSV export from the sidebar or with ⌘I (Ctrl-I on Linux and Windows): the import sheet asks which column holds what, remembers the answer for the account, and shows what the file would add before adding it. Lines already imported are skipped, so importing the same or an overlapping file again adds nothing twice. Settings shows where the ledger is stored and saves a copy of it as a backup. OFX and QFX import, categorising transactions and `stacktite mcp` are not implemented yet.
+> **Status:** 0.2.0. The app opens on a sidebar with its four places. The Ledger lists every transaction, newest first, and Accounts lists your accounts with their balances and lets you add one; opening an account shows the Ledger with only its transactions, under its balance, money in, money out and last import, and is where you edit or delete it and undo an import. Home and Trends have no content yet. You can import a bank's CSV export from the sidebar or with ⌘I (Ctrl-I on Linux and Windows): the import sheet asks which column holds what, remembers the answer for the account, and shows what the file would add before adding it. Lines already imported are skipped, so importing the same or an overlapping file again adds nothing twice. Settings shows where the ledger is stored and saves a copy of it as a backup. OFX and QFX import and categorising transactions are not implemented yet. `stacktite mcp` runs, but so far it can only list your accounts and is not ready for your real data: see [Connecting an AI client](#connecting-an-ai-client).
 
 ## Building and running
 
@@ -10,18 +10,51 @@ You need a recent stable Rust toolchain (the workspace uses edition 2024).
 
 ```sh
 cargo run              # open the desktop app on your real database
-cargo run -- mcp       # run the MCP server over stdio (not implemented yet)
+cargo run -- mcp       # run the MCP server over stdio, also on your real database
 cargo run -- help      # show usage
 cargo test --workspace # run every crate's tests
 ```
 
-`cargo run` opens your real `stacktite.db` (see [Where your data lives](#where-your-data-lives)). To try a build you are working on without touching it, point Linux at a throwaway data directory:
+The first two open your real `stacktite.db` (see [Where your data lives](#where-your-data-lives)). To try a build you are working on without touching it, point Linux at a throwaway data directory:
 
 ```sh
 XDG_DATA_HOME="$(mktemp -d)" cargo run
 ```
 
 On macOS and Windows the data directory can't be overridden yet, so a development build there always opens the real file.
+
+### Connecting an AI client
+
+An AI client starts `stacktite mcp` itself, talks MCP to it over stdin and stdout, and ends it by closing stdin. The server works whether or not the app is open, and each client gets its own. So far it has one tool, `list_accounts`, which gives each account's id, name, kind and currency, and no balances.
+
+**This is only for developing Stacktite so far.** The access levels that will let you choose what each client may see, and the audit log of what it asked for, are still to come. Until they are here, the client, and whoever runs the model behind it, gets everything the server's tools can read. Don't connect a client to your real data: use a throwaway database with made-up accounts. That takes Linux, because the data directory can't be overridden on macOS and Windows yet.
+
+Build Stacktite, fill a new database and write a configuration that points at it:
+
+```sh
+cargo build
+dir="$(mktemp -d)"
+cargo run -p stacktite-ledger --example synthetic_ledger -- "$dir/stacktite/stacktite.db" 2000
+cat > "$dir/mcp.json" <<EOF
+{
+  "mcpServers": {
+    "stacktite": {
+      "command": "$PWD/target/debug/stacktite",
+      "args": ["mcp"],
+      "env": { "XDG_DATA_HOME": "$dir" }
+    }
+  }
+}
+EOF
+```
+
+Then start Claude Code with that server and no other, for this one run, and ask it something like "Which accounts do I have?":
+
+```sh
+claude --mcp-config "$dir/mcp.json" --strict-mcp-config
+```
+
+Other clients take the same command, arguments and environment in their own configuration format. If you write one by hand, give `XDG_DATA_HOME` as an absolute path: Stacktite ignores one that isn't, such as `~/throwaway` left unexpanded, and opens your real database instead.
 
 ### Linux
 
@@ -52,7 +85,7 @@ On Linux and macOS, only you can open the directory when Stacktite creates it. A
 
 The database runs in WAL mode, so the desktop app and several MCP server processes can open it at the same time without a background daemon. Schema changes are forward-only migrations, and a build refuses to open, read or write a database whose schema is newer than it knows. An app that is open when a newer build upgrades the database stops using it and asks to be restarted.
 
-If the app can't open the database when it starts, a window says why and what to do. The error itself goes to stderr.
+If the app can't open the database when it starts, a window says why and what to do. `stacktite mcp` keeps running instead, and answers every tool call with the reason, so that the AI client can tell you. The error itself goes to stderr. If there is no database yet, whichever of the two starts first creates it.
 
 To back up your data, open Settings at the foot of the sidebar (⌘, on macOS, Ctrl-, elsewhere) and choose **Copy the database file…**. It saves everything in the ledger as one complete file, even while Stacktite or an MCP server is writing. On Linux and macOS only you can read the copy, but it isn't encrypted, so keep it somewhere you trust. If Stacktite is killed, or quits while the last of a copy is being written to a slow disk, it can leave a file whose name starts with `stacktite-copy-` and ends in `.partial` or `.partial-journal`, which you can delete. Don't copy `stacktite.db` yourself while Stacktite is open: a `stacktite.db-wal` file beside it can hold changes that are not in the main file yet.
 
@@ -67,7 +100,7 @@ To go back to a copy, close Stacktite and every `stacktite mcp`, move `stacktite
 | `stacktite-import` | `crates/import` | Builds normalised statements with a dedupe fingerprint per transaction. Reads CSV exports with a column mapping; OFX and QFX are still to come. Never touches the database. |
 | `stacktite-ledger` | `crates/ledger` | The SQLite schema, migrations and use cases. The only data API. |
 | `stacktite-ui` | `crates/ui` | The GPUI desktop app |
-| `stacktite-mcp` | `crates/mcp` | The MCP server, which will also own the privacy policy and the audit log of tool calls. Empty so far. |
+| `stacktite-mcp` | `crates/mcp` | The MCP server, which will also own the privacy policy and the audit log of tool calls |
 
 The frontends (`ui`, `mcp` and the binary) never run SQL. They call use-case methods on `stacktite_ledger::Ledger`, so the schema can change behind one interface and every frontend reports the same numbers.
 

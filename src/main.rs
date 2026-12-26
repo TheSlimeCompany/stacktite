@@ -1,8 +1,10 @@
+use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 use stacktite_ledger::Ledger;
+use stacktite_mcp::Unavailable;
 use stacktite_ui::Unopened;
 
 const USAGE: &str = "\
@@ -24,17 +26,14 @@ fn main() -> ExitCode {
 }
 
 fn report(err: &anyhow::Error) {
-    eprintln!("stacktite: {err:#}");
+    let _ = writeln!(std::io::stderr(), "stacktite: {err:#}");
 }
 
 fn run() -> Result<ExitCode> {
     let mut args = std::env::args().skip(1);
     match args.next().as_deref() {
         None => Ok(open_app()),
-        Some("mcp") => {
-            eprintln!("stacktite mcp: not implemented yet");
-            Ok(ExitCode::FAILURE)
-        }
+        Some("mcp") => serve_mcp(),
         Some("help" | "-h" | "--help") => {
             println!("{USAGE}");
             Ok(ExitCode::SUCCESS)
@@ -59,6 +58,25 @@ fn open_app() -> ExitCode {
     };
     report(&err);
     stacktite_ui::run_unopened(unopened)
+}
+
+fn serve_mcp() -> Result<ExitCode> {
+    let (unavailable, err) = match database_path() {
+        Ok(path) => match Ledger::open(&path) {
+            Ok(ledger) => {
+                stacktite_mcp::run(Ok(ledger))?;
+                return Ok(ExitCode::SUCCESS);
+            }
+            Err(err) => (
+                Unavailable::unopened(&err),
+                anyhow::Error::new(err).context("opening the ledger"),
+            ),
+        },
+        Err(err) => (Unavailable::NoHomeFolder, err),
+    };
+    report(&err);
+    stacktite_mcp::run(Err(unavailable))?;
+    Ok(ExitCode::FAILURE)
 }
 
 fn database_path() -> Result<PathBuf> {
