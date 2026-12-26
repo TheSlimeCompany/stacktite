@@ -29,7 +29,7 @@ pub enum Figure {
 }
 
 impl Figure {
-    fn from_sum(minor: i128, currency: Currency) -> Self {
+    pub(crate) fn from_sum(minor: i128, currency: Currency) -> Self {
         match i64::try_from(minor) {
             Ok(minor) => Figure::Exact(Money::from_minor(minor, currency)),
             Err(_) => Figure::TooLarge(currency),
@@ -253,11 +253,11 @@ fn figures_query() -> String {
     )
 }
 
-fn exact_sum(minor: &str) -> String {
+pub(crate) fn exact_sum(minor: &str) -> String {
     format!("SUM(({minor}) >> 32), SUM(({minor}) & 0xFFFFFFFF)")
 }
 
-fn read_sum(row: &Row<'_>, column: usize) -> rusqlite::Result<i128> {
+pub(crate) fn read_sum(row: &Row<'_>, column: usize) -> rusqlite::Result<i128> {
     let high: Option<i64> = row.get(column)?;
     let low: Option<i64> = row.get(column + 1)?;
     Ok((i128::from(high.unwrap_or(0)) << 32) + i128::from(low.unwrap_or(0)))

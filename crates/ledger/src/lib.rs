@@ -2,10 +2,12 @@ mod accounts;
 mod backup;
 mod categories;
 mod csv_mappings;
+mod filter;
 mod import;
 mod migrations;
 mod open_failure;
 mod storage;
+mod text_form;
 mod transactions;
 
 pub use accounts::{
@@ -14,15 +16,19 @@ pub use accounts::{
 };
 pub use backup::ExistingFile;
 pub use categories::{CategoryId, StoredCategory};
+pub use filter::{
+    CategoryFilter, MAX_SEARCH_LENGTH, Period, PeriodEndsBeforeItStarts, Search, SearchTooLong,
+    TransactionFilter, TransactionTotal, TransactionTotals,
+};
 pub use import::{
     AccountImports, ImportId, ImportOutcome, ImportPreview, ImportSource, ImportStart,
     ImportTarget, ImportTime, LineMatch, LineOutcome, StoredImport, UndoEffect,
 };
 pub use open_failure::OpenFailure;
 pub use storage::Storage;
+pub use text_form::{TextFormError, TextPart};
 pub use transactions::{
-    MAX_PAGE_SIZE, StoredTransaction, TransactionCursor, TransactionFilter, TransactionId,
-    TransactionPage,
+    MAX_PAGE_SIZE, StoredTransaction, TransactionCursor, TransactionId, TransactionPage,
 };
 
 use std::cell::Cell;
@@ -203,6 +209,7 @@ impl Ledger {
         writer.pragma_update(None, "synchronous", "FULL")?;
         writer.pragma_update(None, "fullfsync", "ON")?;
         writer.pragma_update(None, "wal_autocheckpoint", 1)?;
+        filter::register_search(&writer)?;
         migrations::migrate(&mut writer, migrations::MIGRATIONS)?;
         Ok(Self {
             shared: Arc::new(Shared {
@@ -352,6 +359,7 @@ fn open_reader(path: &Path) -> Result<Connection> {
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
     let conn = Connection::open_with_flags(path, flags)?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
+    filter::register_search(&conn)?;
     Ok(conn)
 }
 
