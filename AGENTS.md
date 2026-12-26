@@ -17,7 +17,7 @@ Domain terms (statement, fingerprint, posted date and so on) are defined in [GLO
 
 These mistakes do lasting damage or are hard to notice. Most are covered in more detail below.
 
-1. **Touching the real database.** `cargo run` opens `$XDG_DATA_HOME/stacktite/stacktite.db`, which is the user's real financial data, and `cargo run -- mcp` will too once the server exists. Always run the binary with a throwaway data directory, as the Commands section shows. On macOS and Windows the path can't be overridden yet, so don't run the binary there. Never read, copy or modify the real file, not even to look at it; tests use `Ledger::open_in_memory()` or a `tempfile` directory.
+1. **Touching the real database.** `cargo run` opens `$XDG_DATA_HOME/stacktite/stacktite.db`, which is the user's real financial data, and so does `cargo run -- mcp`. Always run the binary with a throwaway data directory, as the Commands section shows. On macOS and Windows the path can't be overridden yet, so don't run the binary there. Never read, copy or modify the real file, not even to look at it; tests use `Ledger::open_in_memory()` or a `tempfile` directory.
 2. **Killing by pattern.** Never `pkill`, `killall` or `kill` a PID you found by matching a name or path such as `stacktite`. The user's own app may be running against their real database, perhaps in the middle of a write, and other agents and worktrees may be running their own copies. Kill only a PID you captured when you started the process.
 3. **Editing a committed migration.** Migrations are forward-only. A user's database may already have run the old one, and it will never run your edit.
 4. **Adding a network call.** No telemetry, analytics, crash reporting or fetches of any kind. The app must work fully offline.
@@ -29,7 +29,7 @@ These mistakes do lasting damage or are hard to notice. Most are covered in more
 ```sh
 cargo build                                    # build the workspace
 XDG_DATA_HOME="$(mktemp -d)" cargo run         # open the desktop app on a throwaway database (Linux)
-XDG_DATA_HOME="$(mktemp -d)" cargo run -- mcp  # MCP server over stdio (not implemented yet)
+XDG_DATA_HOME="$(mktemp -d)" cargo run -- mcp  # MCP server over stdio, on a throwaway database (Linux)
 cargo test --workspace                         # all tests
 cargo test -p stacktite-ledger                 # one crate's tests
 cargo run -p stacktite-ui --example text_input # one component in a window; opens no database
@@ -97,6 +97,8 @@ The crate boundaries are deliberate. Don't cross them to save a few lines.
 ## The MCP server
 
 - Logs and diagnostics go to stderr, because stdout carries the MCP protocol.
+- Tools read the ledger through `Server::read` in `crates/mcp/src/server.rs`. It keeps blocking calls off the runtime's only thread, so that a slow one doesn't hold up the others, and turns a failure or a panic into an answer. A call that fails is answered with a tool result marked `isError`, not a protocol error, because that is what a model reads and passes on. Its words come from `Unavailable` and never hold a path or a SQLite error, which go to stderr.
+- Don't turn on `rmcp`'s `transport-io` feature: it compiles in tokio's networking. The server uses tokio's own stdin and stdout.
 - Tools are read-only by default and expose curated reports and views, never raw tables. A free-form query tool must use a separate read-only connection against curated views.
 - Respect the privacy policy and record every tool call in the audit log, once those exist. A tool that bypasses either is a bug.
 - An AI client can only propose changes. Proposals go to the app's Review queue and change nothing until the user accepts them.
