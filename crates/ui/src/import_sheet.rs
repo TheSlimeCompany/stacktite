@@ -1,5 +1,6 @@
 pub mod columns;
 pub mod model;
+mod preview;
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -29,7 +30,8 @@ use crate::window_frame;
 use crate::{FocusNext, FocusPrevious};
 
 use columns::{Draft, Origin, Role, SampleLine};
-use model::{Committed, Mark, Prepared, Row, Target, Tone};
+use model::{Committed, Mark, Row, Summary, Target, Tone};
+use preview::Preview;
 
 pub const KEY_CONTEXT: &str = "ImportSheet";
 const MARKED_CONTEXT: &str = "PossibleDuplicates";
@@ -170,14 +172,7 @@ pub struct ImportSheet {
     choice: Choice,
     choice_from_last_import: bool,
     new_account: NewAccount,
-    prepared: Option<Box<Prepared>>,
-    preparing: bool,
-    prepare_failure: Option<SharedString>,
-    preparations: u64,
-    show_skipped: bool,
-    marked_at: usize,
-    committing: bool,
-    commit_failure: Option<SharedString>,
+    preview: Preview,
     freshness: Freshness,
     this_year: u16,
     select: Entity<Select>,
@@ -376,14 +371,7 @@ impl ImportSheet {
                 currency,
                 errors: form::Errors::default(),
             },
-            prepared: None,
-            preparing: false,
-            prepare_failure: None,
-            preparations: 0,
-            show_skipped: false,
-            marked_at: 0,
-            committing: false,
-            commit_failure: None,
+            preview: Preview::default(),
             freshness: Freshness::default(),
             this_year: current_year(),
             select,
@@ -737,20 +725,11 @@ impl ImportSheet {
             return;
         };
         let target = self.target(cx);
-        if fresh || self.prepared.as_ref().map(|p| p.target) != target {
-            self.prepared = None;
-            self.show_skipped = false;
-            self.marked_at = 0;
-        }
-        self.prepare_failure = None;
-        self.preparations += 1;
-        let Some(target) = target else {
-            self.preparing = false;
-            cx.notify();
+        cx.notify();
+        let (Some(preparation), Some(target)) = (self.preview.prepare(target, fresh), target)
+        else {
             return;
         };
-        let preparation = self.preparations;
-        self.preparing = true;
         let ledger = self.watch.read(cx).ledger().clone();
         let bytes = bytes.clone();
         let mapping = mapping.clone();
@@ -763,59 +742,21 @@ impl ImportSheet {
                 })
                 .await;
             this.update_in(cx, |sheet, window, cx| {
-                if preparation != sheet.preparations {
-                    return;
+                if sheet.preview.finish(preparation, result) {
+                    sheet.settle_focus(window, cx);
+                    cx.notify();
                 }
-                sheet.preparing = false;
-                match result {
-                    Ok(prepared) => sheet.show_prepared(prepared),
-                    Err(message) => {
-                        sheet.prepared = None;
-                        sheet.prepare_failure = Some(message.into());
-                    }
-                }
-                sheet.settle_focus(window, cx);
-                cx.notify();
             })
             .ok();
         })
         .detach();
-        cx.notify();
-    }
-
-    fn show_prepared(&mut self, mut prepared: Prepared) {
-        if let Some(earlier) = &self.prepared {
-            prepared.keep_choices_from(earlier);
-            self.marked_at = earlier
-                .summary
-                .marked_row(self.marked_at)
-                .and_then(|(line, _)| prepared.summary.marked_at_line(line))
-                .unwrap_or(0);
-        }
-        self.prepared = Some(Box::new(prepared));
-    }
-
-    fn change_left_out(
-        &mut self,
-        change: impl FnOnce(&mut Prepared),
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.committing {
-            return;
-        }
-        let Some(prepared) = &mut self.prepared else {
-            return;
-        };
-        change(prepared);
-        self.commit_failure = None;
-        self.settle_focus(window, cx);
-        cx.notify();
     }
 
     fn toggle_left_out(&mut self, marked: usize, window: &mut Window, cx: &mut Context<Self>) {
-        self.marked_at = marked;
-        self.change_left_out(|prepared| prepared.toggle_left_out(marked), window, cx);
+        if self.preview.toggle_left_out(marked) {
+            self.settle_focus(window, cx);
+            cx.notify();
+        }
     }
 
     fn set_all_left_out(&mut self, left_out: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -824,29 +765,23 @@ impl ImportSheet {
         } else {
             (&self.put_all_back_focus, &self.leave_out_all_focus)
         };
-        if !self.committing && pressed.is_focused(window) {
+        if !self.preview.is_adding() && pressed.is_focused(window) {
             window.focus(&other.clone(), cx);
         }
-        self.change_left_out(|prepared| prepared.set_all_left_out(left_out), window, cx);
+        if self.preview.set_all_left_out(left_out) {
+            self.settle_focus(window, cx);
+            cx.notify();
+        }
     }
 
     fn move_marked(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let count = self.marked_count();
-        self.marked_at = step(self.marked_at, count, forward);
+        self.preview.move_marked(forward);
         self.scroll_to_marked();
         cx.notify();
     }
 
-    fn marked_count(&self) -> usize {
-        self.prepared
-            .as_ref()
-            .map_or(0, |prepared| prepared.summary.marked.len())
-    }
-
     fn scroll_to_marked(&self) {
-        if let Some(prepared) = &self.prepared
-            && let Some(&row) = prepared.summary.marked.get(self.marked_at)
-        {
+        if let Some(row) = self.preview.marked_row() {
             self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
         }
     }
@@ -866,7 +801,7 @@ impl ImportSheet {
             Choice::New
         };
         self.choice_from_last_import = false;
-        self.commit_failure = None;
+        self.preview.clear_add_failure();
         if self.choice == Choice::New {
             let focus = self.new_account.name.focus_handle(cx);
             window.focus(&focus, cx);
@@ -914,9 +849,8 @@ impl ImportSheet {
             match self.step {
                 Step::Columns => self.read_columns(window, cx),
                 Step::Preview => {
-                    if self.prepared.as_ref().map(|p| p.target) != self.target(cx)
-                        || self.target(cx).is_none()
-                    {
+                    let target = self.target(cx);
+                    if target.is_none() || self.preview.target() != target {
                         self.prepare(true, window, cx);
                     }
                 }
@@ -988,7 +922,7 @@ impl ImportSheet {
         };
         self.mapping = Some(Arc::new(mapping));
         self.step = Step::Preview;
-        self.commit_failure = None;
+        self.preview.clear_add_failure();
         self.prepare(true, window, cx);
         let menu = self.select.focus_handle(cx);
         window.focus(&menu, cx);
@@ -996,16 +930,11 @@ impl ImportSheet {
     }
 
     fn back_to_columns(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.step != Step::Preview || self.committing {
+        if self.step != Step::Preview || self.preview.is_adding() {
             return;
         }
         self.step = Step::Columns;
-        self.preparations += 1;
-        self.preparing = false;
-        self.prepared = None;
-        self.prepare_failure = None;
-        self.show_skipped = false;
-        self.commit_failure = None;
+        self.preview.reset();
         self.read_columns(window, cx);
         self.settle_focus(window, cx);
         cx.notify();
@@ -1018,20 +947,11 @@ impl ImportSheet {
         }
     }
 
-    fn can_add(&self) -> bool {
-        !self.committing
-            && !self.preparing
-            && self
-                .prepared
-                .as_ref()
-                .is_some_and(|prepared| prepared.summary.to_add > 0)
-    }
-
     fn add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.step != Step::Preview || !self.can_add() {
+        if self.step != Step::Preview || !self.preview.can_add() {
             return;
         }
-        let Some(mut prepared) = self.prepared.clone() else {
+        let Some(mut prepared) = self.preview.prepared().cloned() else {
             return;
         };
         if self.choice == Choice::New {
@@ -1054,8 +974,7 @@ impl ImportSheet {
                 }
             }
         }
-        self.committing = true;
-        self.commit_failure = None;
+        self.preview.start_adding();
         self.select
             .update(cx, |select, cx| select.set_disabled(true, cx));
         let write = self.watch.update(cx, |watch, cx| {
@@ -1076,11 +995,11 @@ impl ImportSheet {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.committing = false;
         self.select
             .update(cx, |select, cx| select.set_disabled(false, cx));
         match result {
             Ok(committed) => {
+                self.preview.added();
                 cx.emit(ImportSheetEvent::Imported(committed));
                 cx.emit(ImportSheetEvent::Closed);
             }
@@ -1090,21 +1009,9 @@ impl ImportSheet {
                     self.show_errors(cx);
                     let focus = self.new_account.name.focus_handle(cx);
                     window.focus(&focus, cx);
-                } else if matches!(error, LedgerError::ImportPreviewOutdated) {
-                    self.commit_failure = Some(
-                        "The account changed while the sheet was open, so nothing was added. \
-                         Check the rows again."
-                            .into(),
-                    );
+                }
+                if self.preview.add_failed(&error) {
                     self.prepare(false, window, cx);
-                } else {
-                    self.commit_failure = Some(
-                        format!(
-                            "Stacktite couldn\u{2019}t import the file, so nothing was added: \
-                             {error}."
-                        )
-                        .into(),
-                    );
                 }
                 self.settle_focus(window, cx);
             }
@@ -1113,20 +1020,20 @@ impl ImportSheet {
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
-        if !self.committing {
+        if !self.preview.is_adding() {
             cx.emit(ImportSheetEvent::Closed);
         }
     }
 
     fn toggle_skipped(&mut self, cx: &mut Context<Self>) {
-        self.show_skipped = !self.show_skipped;
+        self.preview.toggle_skipped();
         cx.notify();
     }
 
     fn focus_order(&self, cx: &App) -> Vec<FocusHandle> {
         let broken = matches!(self.file, File::Broken(_));
         let mut order = vec![self.close_focus.clone()];
-        if !broken && !self.committing {
+        if !broken && !self.preview.is_adding() {
             order.push(self.select.focus_handle(cx));
         }
         if !broken && self.choice == Choice::New {
@@ -1151,26 +1058,26 @@ impl ImportSheet {
                 }
             }
         }
-        if !broken && self.step == Step::Preview && !self.committing {
-            if let Some(prepared) = &self.prepared {
-                if prepared.summary.can_leave_out_all() {
+        if !broken && self.step == Step::Preview && !self.preview.is_adding() {
+            if let Some(summary) = self.preview.summary() {
+                if summary.can_leave_out_all() {
                     order.push(self.leave_out_all_focus.clone());
                 }
-                if prepared.summary.can_put_all_back() {
+                if summary.can_put_all_back() {
                     order.push(self.put_all_back_focus.clone());
                 }
-                if !prepared.summary.marked.is_empty() {
+                if !summary.marked.is_empty() {
                     order.push(self.marked_focus.clone());
                 }
             }
             order.push(self.back_focus.clone());
         }
-        if !self.committing {
+        if !self.preview.is_adding() {
             order.push(self.cancel_focus.clone());
         }
         match self.step {
             Step::Columns if self.can_go_on() => order.push(self.columns.preview_focus.clone()),
-            Step::Preview if self.shows_add() && self.can_add() => {
+            Step::Preview if self.shows_add() && self.preview.can_add() => {
                 order.push(self.add_focus.clone())
             }
             _ => {}
@@ -1202,10 +1109,7 @@ impl ImportSheet {
     fn shows_add(&self) -> bool {
         match &self.file {
             File::Broken(_) => false,
-            _ => !self
-                .prepared
-                .as_ref()
-                .is_some_and(|prepared| prepared.summary.nothing_new()),
+            _ => !self.preview.nothing_new(),
         }
     }
 
@@ -1215,16 +1119,16 @@ impl ImportSheet {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
-        let Some(prepared) = &self.prepared else {
+        let Some(summary) = self.preview.summary() else {
             return Vec::new();
         };
-        let summary = &prepared.summary;
         let focused = (self.marked_focus.is_focused(window) && window.last_input_was_keyboard())
-            .then(|| summary.marked.get(self.marked_at).copied())
+            .then(|| self.preview.marked_row())
             .flatten();
         let shown = |index: usize| {
             summary.rows.get(index).or_else(|| {
-                self.show_skipped
+                self.preview
+                    .shows_skipped()
                     .then(|| summary.skipped_rows.get(index - summary.rows.len()))
                     .flatten()
             })
@@ -1238,7 +1142,7 @@ impl ImportSheet {
                     Row::NewHead { text, skipped } => {
                         let toggle = cx.listener(|sheet, _, _window, cx| sheet.toggle_skipped(cx));
                         let link = (*skipped > 0).then(|| {
-                            let label = if self.show_skipped {
+                            let label = if self.preview.shows_skipped() {
                                 "Hide the skipped rows".to_owned()
                             } else {
                                 format!("Show the {} skipped", skipped)
@@ -1290,14 +1194,6 @@ fn index_of<T: PartialEq>(all: &[T], value: T) -> usize {
     all.iter().position(|each| *each == value).unwrap_or(0)
 }
 
-fn step(at: usize, len: usize, forward: bool) -> usize {
-    if forward {
-        (at + 1).min(len.saturating_sub(1))
-    } else {
-        at.saturating_sub(1)
-    }
-}
-
 fn mark_action(mark: Mark) -> &'static str {
     match mark {
         Mark::Kept => "Leave out",
@@ -1317,14 +1213,14 @@ fn link_text(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Statef
 
 impl Render for ImportSheet {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let subtitle: SharedString = match (&self.file, self.step, &self.prepared) {
+        let subtitle: SharedString = match (&self.file, self.step, self.preview.summary()) {
             (File::Broken(_), ..) => "This file can\u{2019}t be imported".into(),
             (_, Step::Columns, _) => self
                 .columns
                 .read
                 .as_ref()
                 .map_or_else(|| "CSV".into(), |read| columns::subtitle(read).into()),
-            (_, Step::Preview, Some(prepared)) => prepared.summary.subtitle.clone().into(),
+            (_, Step::Preview, Some(summary)) => summary.subtitle.clone().into(),
             (_, Step::Preview, None) => "CSV".into(),
         };
         let close = cx.listener(|sheet, _: &(), _window, cx| sheet.cancel(cx));
@@ -1470,12 +1366,12 @@ impl ImportSheet {
     }
 
     fn render_summary(&self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let counts = self.prepared.as_ref().map(|prepared| {
+        let counts = self.preview.summary().map(|summary| {
             div()
                 .flex()
                 .flex_wrap()
                 .gap(theme::SPACING_8 + theme::SPACING_2)
-                .children(prepared.summary.counts.iter().map(|count| {
+                .children(summary.counts.iter().map(|count| {
                     let colour = match count.tone {
                         Tone::Add => theme::COLOR_INK,
                         Tone::Plain => theme::COLOR_INK_2,
@@ -1516,7 +1412,7 @@ impl ImportSheet {
     }
 
     fn render_marked_bar(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
-        let summary = &self.prepared.as_ref()?.summary;
+        let summary = self.preview.summary()?;
         let note = summary.marked_note()?;
         let all = |id: &'static str, label: &'static str, focus: &FocusHandle, left_out| {
             let click = cx.listener(move |sheet, _, window, cx| {
@@ -1527,7 +1423,7 @@ impl ImportSheet {
             });
             link_text(id, label)
                 .key_context(button::KEY_CONTEXT)
-                .track_focus(focus::control(focus, self.committing))
+                .track_focus(focus::control(focus, self.preview.is_adding()))
                 .px(theme::SPACING_1)
                 .mx(-theme::SPACING_1)
                 .rounded(theme::RADIUS_SM)
@@ -1853,7 +1749,7 @@ impl ImportSheet {
         if let Some(message) = self
             .accounts_failure
             .clone()
-            .or_else(|| self.prepare_failure.clone())
+            .or_else(|| self.preview.failure().cloned())
         {
             return div()
                 .flex_1()
@@ -1863,7 +1759,7 @@ impl ImportSheet {
                 .child(error_line(message))
                 .into_any_element();
         }
-        let Some(prepared) = &self.prepared else {
+        let Some(summary) = self.preview.summary() else {
             let hint = match (&self.file, self.choice) {
                 (File::Reading, _) => None,
                 (_, Choice::None) => {
@@ -1885,9 +1781,8 @@ impl ImportSheet {
                 .children(hint)
                 .into_any_element();
         };
-        let summary = &prepared.summary;
         let count = summary.rows.len()
-            + if self.show_skipped {
+            + if self.preview.shows_skipped() {
                 summary.skipped_rows.len()
             } else {
                 0
@@ -1907,7 +1802,7 @@ impl ImportSheet {
             .flex_col()
             .when(!summary.marked.is_empty(), |rows| {
                 rows.key_context(MARKED_CONTEXT)
-                    .track_focus(focus::control(&self.marked_focus, self.committing))
+                    .track_focus(focus::control(&self.marked_focus, self.preview.is_adding()))
                     .on_action(
                         cx.listener(|sheet, _: &PreviousMarked, _, cx| {
                             sheet.move_marked(false, cx)
@@ -1917,7 +1812,7 @@ impl ImportSheet {
                         cx.listener(|sheet, _: &NextMarked, _, cx| sheet.move_marked(true, cx)),
                     )
                     .on_action(cx.listener(|sheet, _: &ToggleLeftOut, window, cx| {
-                        sheet.toggle_left_out(sheet.marked_at, window, cx);
+                        sheet.toggle_left_out(sheet.preview.marked_at(), window, cx);
                         sheet.scroll_to_marked();
                     }))
             })
@@ -1926,16 +1821,11 @@ impl ImportSheet {
     }
 
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let nothing_new = self
-            .prepared
-            .as_ref()
-            .is_some_and(|prepared| prepared.summary.nothing_new());
-        let all_left_out = self
-            .prepared
-            .as_ref()
-            .is_some_and(|prepared| prepared.summary.all_left_out());
+        let summary = self.preview.summary();
+        let nothing_new = self.preview.nothing_new();
+        let all_left_out = summary.is_some_and(Summary::all_left_out);
         let broken = matches!(self.file, File::Broken(_));
-        let (note, note_colour): (SharedString, _) = match &self.commit_failure {
+        let (note, note_colour): (SharedString, _) = match self.preview.add_failure() {
             Some(failure) => (failure.clone(), theme::COLOR_BROKEN),
             None if broken => ("Nothing was added.".into(), theme::COLOR_MUTED),
             None if nothing_new => ("Nothing new in this file".into(), theme::COLOR_MUTED),
@@ -1957,17 +1847,14 @@ impl ImportSheet {
         let cancel = cx.listener(|sheet, _: &(), _window, cx| sheet.cancel(cx));
         let add = cx.listener(|sheet, _: &(), window, cx| sheet.add(window, cx));
         let shows_add = self.shows_add();
-        let add_label = self
-            .prepared
-            .as_ref()
-            .map_or_else(|| "Add rows".to_owned(), |p| p.summary.add_label());
+        let add_label = summary.map_or_else(|| "Add rows".to_owned(), Summary::add_label);
 
         footer()
             .child(div().flex_1().min_w_0().text_color(note_colour).child(note))
             .when(!broken, |footer| {
                 footer.child(
                     Button::quiet("import-back", "Columns", &self.back_focus)
-                        .disabled(self.committing)
+                        .disabled(self.preview.is_adding())
                         .on_press(move |window, cx| back(&(), window, cx)),
                 )
             })
@@ -1978,7 +1865,7 @@ impl ImportSheet {
                     &self.cancel_focus,
                 )
                 .key("esc")
-                .disabled(self.committing)
+                .disabled(self.preview.is_adding())
                 .on_press(move |window, cx| cancel(&(), window, cx)),
             )
             .when(shows_add, |footer| {
@@ -1986,7 +1873,7 @@ impl ImportSheet {
                     Button::primary("import-add", add_label, &self.add_focus)
                         .large()
                         .key(PROCEED_KEY)
-                        .disabled(!self.can_add())
+                        .disabled(!self.preview.can_add())
                         .on_press(move |window, cx| add(&(), window, cx)),
                 )
             })
@@ -2474,15 +2361,6 @@ mod tests {
     #[test]
     fn every_key_binding_parses() {
         assert_eq!(key_bindings().len(), 8);
-    }
-
-    #[test]
-    fn arrows_move_one_marked_row_and_stop_at_the_ends() {
-        assert_eq!(step(0, 3, true), 1);
-        assert_eq!(step(2, 3, true), 2);
-        assert_eq!(step(2, 3, false), 1);
-        assert_eq!(step(0, 3, false), 0);
-        assert_eq!(step(0, 0, true), 0);
     }
 
     #[cfg(target_os = "linux")]
