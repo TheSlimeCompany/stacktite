@@ -15,18 +15,20 @@ pub mod select;
 pub mod settings;
 pub mod sidebar;
 pub mod theme;
+mod unopened;
 pub mod watch;
 mod window_frame;
 
 use std::path::PathBuf;
 
 use gpui::{
-    AnyElement, AnyView, App, Bounds, Context, Div, Entity, FocusHandle, KeyBinding, SharedString,
-    Subscription, Window, actions, div, prelude::*, px, size,
+    AnyElement, AnyView, App, Bounds, Context, Div, Entity, FocusHandle, KeyBinding, Pixels,
+    QuitMode, SharedString, Subscription, Window, actions, div, prelude::*, px, size,
 };
 use stacktite_ledger::Ledger;
 
 use button::Button;
+use empty_state::EmptyState;
 use import_sheet::{ImportSheet, ImportSheetEvent};
 use places::accounts::{AccountOpened, AccountsView};
 use places::ledger::{AccountDeleted, Drill, LedgerView};
@@ -34,6 +36,8 @@ use places::not_built::NotBuiltView;
 use places::{GoBack, OpenAccounts, OpenHome, OpenLedger, OpenTrends, Place};
 use settings::{Settings, SettingsEvent};
 use sidebar::Sidebar;
+pub use unopened::Unopened;
+use unopened::UnopenedView;
 use watch::LedgerWatch;
 use window_frame::TitleStrip;
 
@@ -54,26 +58,58 @@ pub const SETTINGS_KEY: &str = if cfg!(target_os = "macos") {
 const DIALOG_WAS_OPEN: &str =
     "The file wasn\u{2019}t opened because a dialog was open. Choose it again.";
 
+const NO_DISPLAY: &str = "headless";
+
 pub fn run(ledger: Ledger) {
     gpui_platform::application().run(move |cx: &mut App| {
-        if let Err(err) = theme::load_fonts(cx) {
-            eprintln!("stacktite: could not load the embedded fonts: {err:#}");
-        }
-        bind_all_keys(cx);
+        prepare(cx);
         let copied = ledger.clone();
         cx.on_app_quit(move |cx| {
             let ledger = copied.clone();
             cx.background_spawn(async move { ledger.stop_backups() })
         })
         .detach();
-        let bounds = Bounds::centered(None, size(px(1200.), px(800.)), cx);
-        cx.open_window(window_frame::options(bounds), |window, cx| {
+        cx.open_window(window_frame::options(bounds(cx)), |window, cx| {
             window_frame::hide_system_controls(window);
             cx.new(|cx| Shell::new(ledger, window, cx))
         })
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+}
+
+pub fn run_unopened(unopened: Unopened) {
+    let application = gpui_platform::application().with_quit_mode(QuitMode::LastWindowClosed);
+    application.run(move |cx: &mut App| {
+        if cx.compositor_name() == NO_DISPLAY {
+            cx.spawn(async move |cx| cx.update(|cx| cx.quit())).detach();
+            return;
+        }
+        prepare(cx);
+        let opening = cx.open_window(window_frame::options(bounds(cx)), |window, cx| {
+            window_frame::hide_system_controls(window);
+            cx.new(|cx| UnopenedView::new(unopened, window, cx))
+        });
+        cx.spawn(async move |cx| {
+            if let Err(err) = opening.await {
+                eprintln!("stacktite: could not open a window: {err:#}");
+                cx.update(|cx| cx.quit());
+            }
+        })
+        .detach();
+        cx.activate(true);
+    });
+}
+
+fn prepare(cx: &mut App) {
+    if let Err(err) = theme::load_fonts(cx) {
+        eprintln!("stacktite: could not load the embedded fonts: {err:#}");
+    }
+    bind_all_keys(cx);
+}
+
+fn bounds(cx: &App) -> Bounds<Pixels> {
+    Bounds::centered(None, size(px(1200.), px(800.)), cx)
 }
 
 pub fn bind_all_keys(cx: &mut App) {
@@ -323,41 +359,24 @@ impl Shell {
                 .update(cx, |view, cx| view.focus_account(drill.account, window, cx));
         }
     }
-
-    fn ground(&self) -> Div {
-        div()
-            .track_focus(&self.focus)
-            .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
-            .on_action(|_: &FocusPrevious, window, cx| window.focus_prev(cx))
-            .size_full()
-            .relative()
-            .flex()
-            .bg(theme::COLOR_GROUND)
-            .text_color(theme::COLOR_INK)
-            .font_family(theme::FONT_SANS)
-            .font_weight(theme::FONT_WEIGHT_REGULAR)
-            .font_features(theme::font_features())
-            .text_size(theme::TEXT_BODY)
-            .line_height(theme::LEADING_BODY)
-    }
 }
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.watch.read(cx).is_outdated() {
-            let content = self
-                .ground()
-                .child(TitleStrip::new())
-                .child(outdated::message(&self.quit_focus))
-                .child(window_frame::controls(false, window.window_controls()));
-            return window_frame::frame(content, window);
+            return only_quit(
+                ground().track_focus(&self.focus),
+                outdated::message(),
+                &self.quit_focus,
+                window,
+            );
         }
         let dialog = self.dialog(cx);
         let sheet_top = self.is_covered(cx).then_some(import_sheet::ABOVE_SHEET);
         let title_strip = || TitleStrip::new().above_sheet(sheet_top);
         let ledger = self.drilled.as_ref().unwrap_or(&self.ledger);
-        let content = self
-            .ground()
+        let content = ground()
+            .track_focus(&self.focus)
             .on_action(
                 cx.listener(|this, _: &OpenHome, window, cx| this.open(Place::Home, window, cx)),
             )
@@ -402,6 +421,44 @@ impl Render for Shell {
             ));
         window_frame::frame(content, window)
     }
+}
+
+fn ground() -> Div {
+    div()
+        .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
+        .on_action(|_: &FocusPrevious, window, cx| window.focus_prev(cx))
+        .size_full()
+        .relative()
+        .flex()
+        .bg(theme::COLOR_GROUND)
+        .text_color(theme::COLOR_INK)
+        .font_family(theme::FONT_SANS)
+        .font_weight(theme::FONT_WEIGHT_REGULAR)
+        .font_features(theme::font_features())
+        .text_size(theme::TEXT_BODY)
+        .line_height(theme::LEADING_BODY)
+}
+
+fn only_quit(
+    ground: Div,
+    message: EmptyState,
+    quit_focus: &FocusHandle,
+    window: &mut Window,
+) -> AnyElement {
+    let quit =
+        Button::primary("quit", "Quit Stacktite", quit_focus).on_press(|_window, cx| cx.quit());
+    let content = ground
+        .child(TitleStrip::new())
+        .child(
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(message.action(quit)),
+        )
+        .child(window_frame::controls(false, window.window_controls()));
+    window_frame::frame(content, window)
 }
 
 pub(crate) fn import_button(id: &'static str, focus: &FocusHandle) -> Button {

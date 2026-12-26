@@ -13,6 +13,7 @@ pub struct EmptyState {
     icon: Icon,
     title: SharedString,
     body: SharedString,
+    place: Option<SharedString>,
     action: Option<Button>,
 }
 
@@ -22,8 +23,14 @@ impl EmptyState {
             icon,
             title: title.into(),
             body: body.into(),
+            place: None,
             action: None,
         }
+    }
+
+    pub fn place(mut self, place: impl Into<SharedString>) -> Self {
+        self.place = Some(place.into());
+        self
     }
 
     pub fn action(mut self, button: Button) -> Self {
@@ -74,6 +81,16 @@ impl RenderOnce for EmptyState {
                             .child(self.body),
                     ),
             )
+            .children(self.place.map(|place| {
+                div()
+                    .max_w_full()
+                    .text_color(theme::COLOR_FAINT)
+                    .font_family(theme::FONT_MONO)
+                    .text_size(theme::TEXT_CODE)
+                    .line_height(theme::LEADING_CODE)
+                    .text_center()
+                    .child(place)
+            }))
             .children(
                 self.action
                     .map(|button| div().pt(theme::SPACING_2).child(button)),

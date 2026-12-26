@@ -4586,6 +4586,7 @@ dependencies = [
  "directories",
  "stacktite-ledger",
  "stacktite-ui",
+ "tempfile",
 ]
 
 [[package]]

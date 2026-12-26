@@ -577,7 +577,7 @@ fn size(bytes: u64) -> String {
     format!("{}.{} {unit}", tenths / 10, tenths % 10)
 }
 
-fn shown_path(path: &Path, home: Option<&Path>) -> String {
+pub(crate) fn shown_path(path: &Path, home: Option<&Path>) -> String {
     match home.map(|home| path.strip_prefix(home)) {
         Some(Ok(rest)) if cfg!(unix) => Path::new("~").join(rest).display().to_string(),
         _ => path.display().to_string(),
