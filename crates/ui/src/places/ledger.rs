@@ -27,7 +27,7 @@ const PAGE_SIZE: usize = MAX_PAGE_SIZE;
 
 const FETCH_AHEAD: usize = 100;
 
-const DATE_COLUMN: Pixels = px(88.);
+pub(crate) const DATE_COLUMN: Pixels = px(88.);
 
 const SORT_ICON: Pixels = px(10.);
 
