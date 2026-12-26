@@ -1,11 +1,12 @@
 use gpui::{
-    App, BoxShadow, Context, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla, IntoElement,
+    App, BoxShadow, Context, EventEmitter, FocusHandle, Focusable, FontWeight, IntoElement,
     KeyBinding, MouseButton, Pixels, SharedString, Subscription, Window, actions, anchored,
-    deferred, div, point, prelude::*, px, rgba,
+    deferred, div, prelude::*, px,
 };
 
 use crate::focus;
 use crate::icon::Icon;
+use crate::popover::{self, ring, top_highlight};
 use crate::theme;
 
 pub const KEY_CONTEXT: &str = "Select";
@@ -307,72 +308,31 @@ impl Select {
         let options = self.options.iter().enumerate().map(|(index, option)| {
             let highlighted = index == menu.highlighted();
             let chosen = Some(index) == self.chosen;
-            div()
-                .id(("select-option", index))
-                .h(theme::SPACING_CONTROL)
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(theme::SPACING_2)
-                .px(theme::SPACING_2)
-                .rounded(theme::RADIUS_SM)
-                .cursor_pointer()
-                .when(highlighted, |option| option.bg(theme::COLOR_SURFACE_HOVER))
+            let colour = if chosen || highlighted {
+                theme::COLOR_INK
+            } else {
+                theme::COLOR_INK_2
+            };
+            popover::option(("select-option", index), highlighted)
                 .on_mouse_move(cx.listener(move |select, _, _window, cx| select.hover(index, cx)))
                 .on_click(cx.listener(move |select, _, _window, cx| select.choose(index, cx)))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(theme::TEXT_LABEL)
-                        .line_height(theme::LEADING_LABEL)
-                        .text_color(if chosen || highlighted {
-                            theme::COLOR_INK
-                        } else {
-                            theme::COLOR_INK_2
-                        })
+                    popover::label(colour)
                         .when(chosen, |label| label.font_weight(theme::FONT_WEIGHT_MEDIUM))
                         .child(option.label.clone()),
                 )
-                .children(option.detail.clone().map(|detail| {
-                    div()
-                        .flex_none()
-                        .text_size(theme::TEXT_META)
-                        .line_height(theme::LEADING_LABEL)
-                        .text_color(theme::COLOR_FAINT)
-                        .child(detail)
-                }))
+                .children(
+                    option
+                        .detail
+                        .clone()
+                        .map(|detail| popover::detail().child(detail)),
+                )
         });
-        let hint = div()
-            .flex()
-            .gap(theme::SPACING_3)
-            .mt(theme::SPACING_1)
-            .pt(theme::SPACING_2)
-            .pb(theme::SPACING_1)
-            .px(theme::SPACING_2)
-            .border_t_1()
-            .border_color(theme::COLOR_HAIRLINE)
-            .text_size(theme::TEXT_META)
-            .line_height(theme::LEADING_LABEL)
-            .text_color(theme::COLOR_FAINT)
-            .child("\u{2191}\u{2193} move")
-            .child("\u{21b5} pick")
-            .child("esc");
+        let hint =
+            popover::hint(["\u{2191}\u{2193} move", "\u{21b5} pick", "esc"]).mt(theme::SPACING_1);
 
-        div()
-            .id("select-menu")
-            .occlude()
-            .w(theme::CONTAINER_POPOVER)
+        popover::panel("select-menu")
             .max_h(px(360.))
-            .flex()
-            .flex_col()
-            .p(theme::SPACING_1)
-            .rounded(theme::RADIUS_LG)
-            .bg(theme::COLOR_SURFACE)
-            .shadow(popover_shadow())
             .on_mouse_down_out(cx.listener(|select, _, _window, cx| {
                 select.close(cx);
                 select.closed_by_press = true;
@@ -501,23 +461,6 @@ impl Render for Select {
     }
 }
 
-fn ring(colour: impl Into<Hsla>, spread: f32, inset: bool) -> BoxShadow {
-    BoxShadow {
-        color: colour.into(),
-        offset: point(px(0.), px(0.)),
-        blur_radius: px(0.),
-        spread_radius: px(spread),
-        inset,
-    }
-}
-
-fn top_highlight() -> BoxShadow {
-    BoxShadow {
-        offset: point(px(0.), px(1.)),
-        ..ring(theme::COLOR_HIGHLIGHT, 0., true)
-    }
-}
-
 fn resting_shadow() -> Vec<BoxShadow> {
     vec![top_highlight(), ring(theme::COLOR_HAIRLINE, 1., true)]
 }
@@ -529,20 +472,6 @@ fn focused_shadow() -> Vec<BoxShadow> {
     ];
     shadows.extend(resting_shadow());
     shadows
-}
-
-fn popover_shadow() -> Vec<BoxShadow> {
-    vec![
-        BoxShadow {
-            color: rgba(0x0000008C).into(),
-            offset: point(px(0.), px(16.)),
-            blur_radius: px(48.),
-            spread_radius: px(0.),
-            inset: false,
-        },
-        top_highlight(),
-        ring(theme::COLOR_HAIRLINE_STRONG, 1., true),
-    ]
 }
 
 #[cfg(test)]

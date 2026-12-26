@@ -20,6 +20,10 @@ pub struct StoredCategory {
     pub category: Category,
 }
 
+pub fn same_category_name(a: &CategoryName, b: &CategoryName) -> bool {
+    name_key(a.as_str()) == name_key(b.as_str())
+}
+
 impl Ledger {
     pub fn create_category(&self, name: &CategoryName) -> Result<StoredCategory> {
         let key = name_key(name.as_str());
@@ -326,6 +330,32 @@ mod tests {
             err.to_string(),
             "a category named \"Groceries\" already exists, so \"GROCERIES\" can't be used"
         );
+    }
+
+    #[test]
+    fn names_are_the_same_exactly_when_the_ledger_refuses_the_second() {
+        for (first, second) in [
+            ("Books", "books"),
+            ("Books", "  BOOKS "),
+            ("Pet  care", "Pet\u{a0}care"),
+            ("Caf\u{e9}", "cafe\u{301}"),
+            ("Caf\u{e9}", "Cafe"),
+            ("Stra\u{df}e", "STRASSE"),
+            ("\u{fb01}nes", "Fines"),
+            ("Books", "Book"),
+        ] {
+            let ledger = Ledger::open_in_memory().unwrap();
+            ledger.create_category(&name(first)).unwrap();
+            let refused = matches!(
+                ledger.create_category(&name(second)),
+                Err(Error::DuplicateCategoryName { .. })
+            );
+            assert_eq!(
+                same_category_name(&name(first), &name(second)),
+                refused,
+                "{first:?} and {second:?}"
+            );
+        }
     }
 
     #[test]

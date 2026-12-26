@@ -1,6 +1,7 @@
 // https://app.paper.design/file/01M9KXSZTZJCSFPMXKHQN434RN/p-1-0
 
 pub mod button;
+pub mod category_combobox;
 pub mod dialog;
 pub mod empty_state;
 mod focus;
@@ -10,6 +11,7 @@ pub mod input;
 pub mod money;
 mod outdated;
 pub mod places;
+mod popover;
 pub mod segmented;
 pub mod select;
 pub mod settings;
@@ -158,6 +160,7 @@ pub fn bind_all_keys(cx: &mut App) {
     button::bind_keys(cx);
     segmented::bind_keys(cx);
     select::bind_keys(cx);
+    category_combobox::bind_keys(cx);
     places::bind_keys(cx);
     places::accounts::bind_keys(cx);
     sidebar::bind_keys(cx);

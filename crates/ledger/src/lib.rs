@@ -13,7 +13,7 @@ pub use accounts::{
     CurrencyTotal, Figure, StoredAccount,
 };
 pub use backup::ExistingFile;
-pub use categories::{CategoryId, StoredCategory};
+pub use categories::{CategoryId, StoredCategory, same_category_name};
 pub use import::{
     AccountImports, ImportId, ImportOutcome, ImportPreview, ImportSource, ImportStart,
     ImportTarget, ImportTime, LineMatch, LineOutcome, StoredImport, UndoEffect,
