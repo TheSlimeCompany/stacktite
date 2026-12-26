@@ -20,7 +20,7 @@ use crate::focus;
 use crate::icon::Icon;
 use crate::input::{TextInput, TextInputEvent};
 use crate::places::accounts::{error_line, form, kind_label};
-use crate::places::ledger::current_year;
+use crate::places::ledger::{DATE_COLUMN, current_year};
 use crate::segmented::Segmented;
 use crate::select::{Select, SelectEvent, SelectOption};
 use crate::theme;
@@ -35,7 +35,7 @@ pub const KEY_CONTEXT: &str = "ImportSheet";
 const MARKED_CONTEXT: &str = "PossibleDuplicates";
 
 pub(crate) const ABOVE_SHEET: Pixels = px(40.);
-const LEAD_COLUMN: Pixels = theme::CONTAINER_COLUMN_DATE;
+const LEAD_COLUMN: Pixels = DATE_COLUMN;
 const CLOSE_ICON: Pixels = px(16.);
 const HEAD_ICON: Pixels = px(12.);
 
@@ -51,7 +51,8 @@ const DELIMITER_MENU: Pixels = px(112.);
 const DATE_ORDER_MENU: Pixels = px(156.);
 const DECIMAL_MENU: Pixels = px(140.);
 const MONEY_OUT_MENU: Pixels = px(148.);
-const SAMPLE_DATE: Pixels = px(88.);
+const SAMPLE_LINE: Pixels = theme::CONTAINER_COLUMN_DATE;
+const SAMPLE_DATE: Pixels = DATE_COLUMN;
 const FOCUS_BAR: Pixels = px(2.);
 
 actions!(
@@ -2125,7 +2126,7 @@ fn sample_row(line: &SampleLine) -> impl IntoElement {
         .border_t_1();
     let number = |text: &str, colour| {
         div()
-            .w(LEAD_COLUMN)
+            .w(SAMPLE_LINE)
             .flex_none()
             .text_color(colour)
             .child(text.to_owned())
@@ -2467,6 +2468,8 @@ fn focus_ring() -> BoxShadow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use crate::places::ledger::date_label;
 
     #[test]
     fn every_key_binding_parses() {
@@ -2480,5 +2483,41 @@ mod tests {
         assert_eq!(step(2, 3, false), 1);
         assert_eq!(step(0, 3, false), 0);
         assert_eq!(step(0, 0, true), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn width(text: String, size: Pixels, cx: &App) -> Pixels {
+        let mut font = gpui::font(theme::FONT_SANS);
+        font.weight = theme::FONT_WEIGHT_REGULAR;
+        font.features = theme::font_features();
+        let run = gpui::TextRun {
+            len: text.len(),
+            font,
+            color: theme::COLOR_MUTED.into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        gpui::WindowTextSystem::new(cx.text_system().clone())
+            .shape_line(text.into(), size, &[run], None)
+            .width()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_date_with_its_year_and_a_long_line_number_fit_the_first_column() {
+        crate::tests::in_a_window(async |_, cx| {
+            cx.update(|cx| {
+                theme::load_fonts(cx).unwrap();
+                for month in 1..=12 {
+                    let date = stacktite_core::Date::new(2025, month, 28).unwrap();
+                    let label = date_label(date, 2026);
+                    let width = width(label.clone(), theme::TEXT_LABEL, cx);
+                    assert!(width <= LEAD_COLUMN, "{label} is {width} wide");
+                }
+                let width = width("Line 99999".to_owned(), theme::TEXT_BODY, cx);
+                assert!(width <= LEAD_COLUMN, "a line number is {width} wide");
+            });
+        });
     }
 }
