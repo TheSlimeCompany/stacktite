@@ -2,18 +2,13 @@ use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use stacktite_core::{Currency, Date, Fingerprint, Money, Transaction};
 
-use crate::{AccountId, CategoryId, Error, ImportId, Ledger, Result, Revision};
+use crate::filter::MatchingRows;
+use crate::{AccountId, CategoryId, Error, ImportId, Ledger, Result, Revision, TransactionFilter};
 
 pub const MAX_PAGE_SIZE: usize = 500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TransactionId(pub(crate) i64);
-
-impl std::fmt::Display for TransactionId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.0.fmt(f)
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredTransaction {
@@ -23,27 +18,10 @@ pub struct StoredTransaction {
     pub transaction: Transaction,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
-pub struct TransactionFilter {
-    pub account: Option<AccountId>,
-}
-
-impl TransactionFilter {
-    pub fn everything() -> Self {
-        TransactionFilter::default()
-    }
-
-    pub fn account(account: AccountId) -> Self {
-        TransactionFilter {
-            account: Some(account),
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransactionCursor {
-    posted: Date,
-    id: i64,
+    pub(crate) posted: Date,
+    pub(crate) id: i64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -198,46 +176,23 @@ fn page(
     Ok(TransactionPage { transactions, next })
 }
 
-fn page_query(
+pub(crate) fn page_query(
     filter: &TransactionFilter,
     after: Option<TransactionCursor>,
     page_size: usize,
 ) -> (String, Vec<rusqlite::types::Value>) {
-    use rusqlite::types::Value;
-
-    let mut conditions = Vec::new();
-    let mut values = Vec::new();
-    if let Some(account) = filter.account {
-        values.push(Value::Integer(account.0));
-        conditions.push(format!("t.account_id = ?{}", values.len()));
-    }
-    if let Some(after) = after {
-        values.push(Value::Text(after.posted.to_iso_string()));
-        values.push(Value::Integer(after.id));
-        conditions.push(format!(
-            "(t.posted, t.id) < (?{}, ?{})",
-            values.len() - 1,
-            values.len()
-        ));
-    }
-    let conditions = if conditions.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", conditions.join(" AND "))
-    };
+    let mut rows = MatchingRows::new(filter, after);
     let limit = i64::try_from(page_size + 1).expect("page size is at most MAX_PAGE_SIZE");
-    values.push(Value::Integer(limit));
+    let limit = rows.bind(limit);
     let sql = format!(
         "SELECT t.id, t.account_id, t.posted, t.amount_minor, a.currency,
                 t.payee, t.memo, t.fingerprint, t.bank_transaction_id, t.category_id
-         FROM transactions AS t
-         CROSS JOIN accounts AS a ON a.id = t.account_id
-         {conditions}
+         {}
          ORDER BY t.posted DESC, t.id DESC
-         LIMIT ?{}",
-        values.len()
+         LIMIT {limit}",
+        rows.source()
     );
-    (sql, values)
+    (sql, rows.values)
 }
 
 fn stored_transaction(row: &Row<'_>) -> rusqlite::Result<StoredTransaction> {

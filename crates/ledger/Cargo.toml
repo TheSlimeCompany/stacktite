@@ -11,7 +11,7 @@ test-support = []
 
 [dependencies]
 stacktite-core.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["functions"] }
 thiserror.workspace = true
 unicode-normalization.workspace = true
 

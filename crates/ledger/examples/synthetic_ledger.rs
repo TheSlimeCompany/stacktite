@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use stacktite_core::{
@@ -7,7 +7,7 @@ use stacktite_core::{
 };
 use stacktite_ledger::{ImportTarget, Ledger};
 
-const PAYEES: [&str; 16] = [
+const PAYEES: [&str; 19] = [
     "GREENWAY SUPERMARKET 112",
     "LANTERN COFFEE",
     "RIVERSIDE NOODLE BAR",
@@ -24,6 +24,20 @@ const PAYEES: [&str; 16] = [
     "NORTHGATE DESIGN LTD SALARY",
     "TRANSFER TO HARBOUR SAVINGS",
     "A VERY LONG PAYEE NAME THAT RUNS ON PAST THE DESCRIPTION COLUMN TO TEST TRUNCATION",
+    "CAFÉ LUMIÈRE",
+    "STRAßENBAHN KÖLN",
+    "7 ELEVEN 2231",
+];
+
+const CATEGORIES: [(&str, &str); 8] = [
+    ("GREENWAY SUPERMARKET 112", "Groceries"),
+    ("LANTERN COFFEE", "Eating out"),
+    ("RIVERSIDE NOODLE BAR", "Eating out"),
+    ("CAFÉ LUMIÈRE", "Eating out"),
+    ("WESTGATE RAIL", "Transport"),
+    ("HARBOUR ENERGY DD", "Bills"),
+    ("MERIDIAN OUTDOOR", "Shopping"),
+    ("NORTHGATE DESIGN LTD SALARY", "Income"),
 ];
 
 const SPAN_DAYS: u32 = 1_092;
@@ -88,8 +102,29 @@ fn run() -> Result<(), String> {
         let outcome = ledger.commit_import(&preview).map_err(|e| e.to_string())?;
         eprintln!("{name}: {} transactions", outcome.added());
     }
-    eprintln!("wrote {written} transactions to {}", path.display());
+    drop(ledger);
+    let categorised = categorise(&path).map_err(|e| e.to_string())?;
+    eprintln!(
+        "wrote {written} transactions, {categorised} of them categorised, to {}",
+        path.display()
+    );
     Ok(())
+}
+
+fn categorise(path: &Path) -> rusqlite::Result<usize> {
+    let mut conn = rusqlite::Connection::open(path)?;
+    let tx = conn.transaction()?;
+    let mut changed = 0;
+    for (payee, category) in CATEGORIES {
+        changed += tx.execute(
+            "UPDATE transactions
+             SET category_id = (SELECT id FROM categories WHERE name = ?2)
+             WHERE payee = ?1 AND id % 10 <> 0",
+            [payee, category],
+        )?;
+    }
+    tx.commit()?;
+    Ok(changed)
 }
 
 fn statement(
@@ -104,7 +139,7 @@ fn statement(
     let mut prints = Vec::new();
     for line in 0..lines {
         let posted = civil_from_days(newest - i64::from(random.below(SPAN_DAYS)))?;
-        let payee = PAYEES[random.below(16) as usize];
+        let payee = PAYEES[random.below(PAYEES.len() as u32) as usize];
         let minor = if random.below(10) == 0 {
             i64::from(random.below(3_000) + 1) * scale
         } else {
@@ -114,7 +149,7 @@ fn statement(
             posted,
             amount: Money::from_minor(minor, currency),
             payee: payee.to_owned(),
-            memo: None,
+            memo: (line % 4 == 0).then(|| format!("Card payment {}", 1_000 + line % 9_000)),
             bank_transaction_id: None,
         });
         prints.push(Fingerprint::from_text(format!(
