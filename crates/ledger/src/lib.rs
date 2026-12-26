@@ -4,6 +4,7 @@ mod categories;
 mod csv_mappings;
 mod import;
 mod migrations;
+mod open_failure;
 mod storage;
 mod transactions;
 
@@ -17,6 +18,7 @@ pub use import::{
     AccountImports, ImportId, ImportOutcome, ImportPreview, ImportSource, ImportStart,
     ImportTarget, ImportTime, LineMatch, LineOutcome, StoredImport, UndoEffect,
 };
+pub use open_failure::OpenFailure;
 pub use storage::Storage;
 pub use transactions::{
     MAX_PAGE_SIZE, StoredTransaction, TransactionCursor, TransactionFilter, TransactionId,
@@ -181,6 +183,7 @@ impl Ledger {
         }
         let conn = Connection::open(path)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
+        migrations::supported_version(&conn, migrations::MIGRATIONS)?;
         enable_wal(&conn)?;
         let reads = Reads::Pool {
             path: path.to_owned(),

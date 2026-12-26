@@ -37,5 +37,8 @@ stacktite-ui.workspace = true
 anyhow.workspace = true
 directories.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

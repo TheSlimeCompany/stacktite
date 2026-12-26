@@ -52,6 +52,8 @@ On Linux and macOS, only you can open the directory when Stacktite creates it. A
 
 The database runs in WAL mode, so the desktop app and several MCP server processes can open it at the same time without a background daemon. Schema changes are forward-only migrations, and a build refuses to open, read or write a database whose schema is newer than it knows. An app that is open when a newer build upgrades the database stops using it and asks to be restarted.
 
+If the app can't open the database when it starts, a window says why and what to do. The error itself goes to stderr.
+
 To back up your data, open Settings at the foot of the sidebar (⌘, on macOS, Ctrl-, elsewhere) and choose **Copy the database file…**. It saves everything in the ledger as one complete file, even while Stacktite or an MCP server is writing. On Linux and macOS only you can read the copy, but it isn't encrypted, so keep it somewhere you trust. If Stacktite is killed, or quits while the last of a copy is being written to a slow disk, it can leave a file whose name starts with `stacktite-copy-` and ends in `.partial` or `.partial-journal`, which you can delete. Don't copy `stacktite.db` yourself while Stacktite is open: a `stacktite.db-wal` file beside it can hold changes that are not in the main file yet.
 
 To go back to a copy, close Stacktite and every `stacktite mcp`, move `stacktite.db` and any `stacktite.db-wal` and `stacktite.db-shm` out of the data directory, and put the copy there as `stacktite.db`.
