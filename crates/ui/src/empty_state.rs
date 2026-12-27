@@ -14,7 +14,7 @@ pub struct EmptyState {
     title: SharedString,
     body: SharedString,
     place: Option<SharedString>,
-    action: Option<Button>,
+    actions: Vec<Button>,
 }
 
 impl EmptyState {
@@ -24,7 +24,7 @@ impl EmptyState {
             title: title.into(),
             body: body.into(),
             place: None,
-            action: None,
+            actions: Vec::new(),
         }
     }
 
@@ -34,7 +34,7 @@ impl EmptyState {
     }
 
     pub fn action(mut self, button: Button) -> Self {
-        self.action = Some(button.large());
+        self.actions.push(button.large());
         self
     }
 }
@@ -91,9 +91,14 @@ impl RenderOnce for EmptyState {
                     .text_center()
                     .child(place)
             }))
-            .children(
-                self.action
-                    .map(|button| div().pt(theme::SPACING_2).child(button)),
-            )
+            .when(!self.actions.is_empty(), |state| {
+                state.child(
+                    div()
+                        .pt(theme::SPACING_2)
+                        .flex()
+                        .gap(theme::SPACING_3)
+                        .children(self.actions),
+                )
+            })
     }
 }

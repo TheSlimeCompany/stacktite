@@ -11,11 +11,18 @@ use crate::theme;
 
 pub const KEY_CONTEXT: &str = "Places";
 
-pub(crate) const NOT_TYPING: &str = "Places && !TextInput && !TransferMenu";
+pub(crate) const NOT_TYPING: &str = "Places && !TextInput && !TransferMenu && !SelectMenu";
 
 actions!(
     places,
-    [OpenHome, OpenLedger, OpenTrends, OpenAccounts, GoBack,]
+    [
+        OpenHome,
+        OpenLedger,
+        OpenTrends,
+        OpenAccounts,
+        GoBack,
+        SearchLedger,
+    ]
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -108,11 +115,12 @@ fn back_binding(macos: bool) -> KeyBinding {
     KeyBinding::new(if macos { "cmd-[" } else { "ctrl-[" }, GoBack, None)
 }
 
-fn plain_bindings() -> [KeyBinding; 3] {
+fn plain_bindings() -> [KeyBinding; 4] {
     [
         KeyBinding::new("r", OpenReview, Some(NOT_TYPING)),
         KeyBinding::new("[", StepBack, Some(NOT_TYPING)),
         KeyBinding::new("]", StepForward, Some(NOT_TYPING)),
+        KeyBinding::new("/", SearchLedger, Some(NOT_TYPING)),
     ]
 }
 
@@ -185,8 +193,12 @@ mod tests {
 
     #[test]
     fn the_period_keys_know_the_places_and_what_they_leave_alone_by_their_contexts() {
-        let (typing, menu) = (crate::input::KEY_CONTEXT, crate::transfer_menu::KEY_CONTEXT);
-        assert_eq!(NOT_TYPING, format!("{KEY_CONTEXT} && !{typing} && !{menu}"));
+        let (typing, transfer) = (crate::input::KEY_CONTEXT, crate::transfer_menu::KEY_CONTEXT);
+        let select = crate::select::MENU_KEY_CONTEXT;
+        assert_eq!(
+            NOT_TYPING,
+            format!("{KEY_CONTEXT} && !{typing} && !{transfer} && !{select}")
+        );
     }
 
     #[test]

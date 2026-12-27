@@ -122,6 +122,7 @@ enum Shape {
     Field,
     Compact,
     Cell,
+    Bare,
 }
 
 impl Shape {
@@ -138,6 +139,7 @@ impl Shape {
                 theme::SPACING_2,
                 theme::RADIUS_SM,
             ),
+            Shape::Bare => (theme::SPACING_CONTROL, px(0.), px(0.)),
         }
     }
 }
@@ -215,6 +217,11 @@ impl TextInput {
 
     pub fn cell(mut self) -> Self {
         self.shape = Shape::Cell;
+        self
+    }
+
+    pub fn bare(mut self) -> Self {
+        self.shape = Shape::Bare;
         self
     }
 
@@ -642,9 +649,12 @@ impl Render for TextInput {
             .w_full()
             .h(height)
             .px(padding)
-            .bg(theme::COLOR_GROUND)
-            .rounded(radius)
-            .shadow(Self::edge(focused, self.invalid))
+            .when(self.shape != Shape::Bare, |field| {
+                field
+                    .bg(theme::COLOR_GROUND)
+                    .rounded(radius)
+                    .shadow(Self::edge(focused, self.invalid))
+            })
             .font_family(theme::FONT_SANS)
             .font_weight(theme::FONT_WEIGHT_REGULAR)
             .text_size(theme::TEXT_LABEL)

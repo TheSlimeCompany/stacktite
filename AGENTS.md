@@ -35,6 +35,7 @@ cargo test -p stacktite-ledger                 # one crate's tests
 cargo run -p stacktite-ui --example text_input # one component in a window; opens no database
 cargo run -p stacktite-ui --example category_combobox -- [--changing]  # the category combobox at both sizes; opens no database, prints what it reports
 cargo run -p stacktite-ui --example period_picker -- [--empty]  # the period picker over an in-memory ledger
+cargo run -p stacktite-ui --example ledger_drill  # the Ledger opened on one category, over an in-memory ledger
 cargo run -p stacktite-ui --example import_sheet -- [FILE] [--empty]  # the import sheet over an in-memory ledger
 cargo run -p stacktite-ledger --example synthetic_ledger -- "$dir/stacktite/stacktite.db" 50000  # fills a new database for XDG_DATA_HOME="$dir"
 cargo fmt --check                              # formatting

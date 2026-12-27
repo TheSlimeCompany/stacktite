@@ -3,10 +3,13 @@ use std::collections::HashMap;
 use gpui::{Rgba, SharedString};
 use stacktite_core::{Account, Date, Month, MonthRange};
 use stacktite_ledger::{
-    AccountFigures, AccountId, CategoryId, Ledger, Revision, StoredCategory, StoredTransaction,
-    TransactionCursor, TransactionFilter, TransactionId, TransferSide,
+    AccountFigures, AccountId, CategoryFilter, CategoryId, Error, Ledger, Revision, StoredCategory,
+    StoredTransaction, TransactionCursor, TransactionFilter, TransactionId, TransactionTotals,
+    TransferSide,
 };
 
+use super::figures::{self, Matched, Shown};
+use super::filtering::in_any_period;
 use super::selection::Keyed;
 use super::{PAGE_SIZE, date_label, description};
 use crate::money;
@@ -160,6 +163,8 @@ pub(super) struct Register {
     pub(super) all_time: bool,
     pub(super) account: Option<Account>,
     pub(super) figures: Option<Figures>,
+    pub(super) category_figures: Vec<Shown>,
+    pub(super) matched: Matched,
     pub(super) revision: Revision,
     pub(super) rows: Vec<Row>,
     pub(super) reads_as_far: bool,
@@ -168,6 +173,7 @@ pub(super) struct Register {
     pub(super) accounts: Vec<(AccountId, SharedString)>,
     pub(super) categories: Vec<StoredCategory>,
     names: Names,
+    totals: TransactionTotals,
     this_year: u16,
     pub(super) stalled: Option<SharedString>,
     stale: bool,
@@ -216,6 +222,12 @@ impl Register {
             .map(|stored| (stored.id, stored.account.name().to_owned().into()))
             .collect();
         let (_, categories) = ledger.list_categories()?;
+        if let Some(CategoryFilter::In(category)) = filter.category
+            && !categories.iter().any(|stored| stored.id == category)
+        {
+            return Err(Error::UnknownCategory(category));
+        }
+        let (_, totals) = ledger.transaction_totals(&filter)?;
         let names = Names {
             accounts: accounts.iter().cloned().collect(),
             categories: categories
@@ -235,6 +247,9 @@ impl Register {
             all_time: false,
             account,
             figures,
+            category_figures: Vec::new(),
+            matched: Matched::new(&totals),
+            totals,
             revision,
             rows,
             reads_as_far,
@@ -252,6 +267,21 @@ impl Register {
     pub(super) fn for_all_time(mut self, all_time: bool) -> Self {
         self.all_time = all_time;
         self
+    }
+
+    pub(super) fn with_category_figures(
+        mut self,
+        ledger: &Ledger,
+        now: Month,
+    ) -> stacktite_ledger::Result<Self> {
+        self.category_figures =
+            figures::for_category(ledger, &self.filter, &self.categories, &self.totals, now)?;
+        Ok(self)
+    }
+
+    pub(super) fn lists_the_same_as(&self, filter: &TransactionFilter, all_time: bool) -> bool {
+        self.filter == *filter
+            || (self.all_time && all_time && in_any_period(&self.filter) == in_any_period(filter))
     }
 
     pub(super) fn is_ahead_of_the_period(&self) -> bool {

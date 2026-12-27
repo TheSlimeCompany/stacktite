@@ -6,7 +6,7 @@ use gpui::{
     AnyWindowHandle, AsyncApp, Keystroke, Modifiers, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     PlatformInput, Point, WindowOptions, point,
 };
-use stacktite_ledger::Ledger;
+use stacktite_ledger::{Ledger, TransactionFilter};
 
 use super::*;
 use crate::category_combobox::{CategoryCombobox, FieldSize};
@@ -418,11 +418,11 @@ fn the_brackets_step_the_one_period_from_every_place() {
 }
 
 #[test]
-fn the_bracket_with_the_platform_modifier_still_goes_back() {
+fn the_bracket_with_the_platform_modifier_goes_back_to_the_period_before() {
     over(&POSTED, async |open, cx| {
         let account = open.ledger.list_accounts().unwrap().1.remove(0).id;
         let drill = Drill {
-            account,
+            filter: TransactionFilter::account(account),
             name: "Everyday".into(),
             from: Place::Accounts,
         };
@@ -438,7 +438,7 @@ fn the_bracket_with_the_platform_modifier_still_goes_back() {
         assert!(open.shell.read_with(cx, |shell, _| shell.drilled.is_some()));
 
         open.press("ctrl-[", cx);
-        assert_shows(&open, "September 2026", cx);
+        assert_shows(&open, "October 2026", cx);
         assert!(open.shell.read_with(cx, |shell, _| shell.drilled.is_none()));
     });
 }

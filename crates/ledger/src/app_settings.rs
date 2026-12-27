@@ -59,6 +59,13 @@ impl Ledger {
             Ok(())
         })
     }
+
+    pub fn forget_period(&self) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("DELETE FROM app_settings WHERE name = ?1", [PERIOD])?;
+            Ok(())
+        })
+    }
 }
 
 fn covered(conn: &Connection) -> Result<Option<MonthRange>> {
@@ -170,6 +177,16 @@ mod tests {
             assert_eq!(period(&file.ledger).chosen, Some(chosen));
             let reopened = Ledger::open(&file.path).unwrap();
             assert_eq!(period(&reopened).chosen, Some(chosen));
+        }
+    }
+
+    #[test]
+    fn a_forgotten_period_is_none_chosen() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        ledger.choose_period(ChosenPeriod::AllTime).unwrap();
+        for _ in 0..2 {
+            ledger.forget_period().unwrap();
+            assert_eq!(period(&ledger).chosen, None);
         }
     }
 
