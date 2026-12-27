@@ -5,6 +5,7 @@ mod csv_mappings;
 mod filter;
 mod import;
 mod migrations;
+mod month_ends;
 mod open_failure;
 mod storage;
 mod text_form;
@@ -25,6 +26,7 @@ pub use import::{
     AccountImports, ImportId, ImportOutcome, ImportPreview, ImportSource, ImportStart,
     ImportTarget, ImportTime, LineMatch, LineOutcome, StoredImport, UndoEffect,
 };
+pub use month_ends::{AccountMonthEnds, CurrencyMonthEnds, MonthEndBalances, TotalAtMonthEnd};
 pub use open_failure::OpenFailure;
 pub use storage::Storage;
 pub use text_form::{TextFormError, TextPart};

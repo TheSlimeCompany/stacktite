@@ -111,7 +111,7 @@ impl AccountContents {
     }
 }
 
-const COUNTS_TOWARDS_BALANCE: &str =
+pub(crate) const COUNTS_TOWARDS_BALANCE: &str =
     "(a.opening_balance_on IS NULL OR t.posted > a.opening_balance_on)";
 
 const IN_PERIOD: &str = "(?2 IS NULL OR t.posted BETWEEN ?2 AND ?3)";
@@ -301,7 +301,7 @@ pub(crate) fn read_sum(row: &Row<'_>, column: usize) -> rusqlite::Result<i128> {
     Ok((i128::from(high.unwrap_or(0)) << 32) + i128::from(low.unwrap_or(0)))
 }
 
-fn balance_minor(account: &Account, sum: i128) -> i128 {
+pub(crate) fn balance_minor(account: &Account, sum: i128) -> i128 {
     let opening = account
         .opening_balance()
         .map_or(0, |opening| opening.amount.minor());
@@ -457,7 +457,7 @@ const TRANSFERS_TOUCHED: &str = "SELECT count(*), count(o.id),
      LEFT JOIN transactions o ON o.transfer_id = t.transfer_id AND o.id <> t.id
      WHERE t.account_id = ?1 AND t.transfer_id IS NOT NULL";
 
-fn stored_account(row: &Row<'_>) -> rusqlite::Result<StoredAccount> {
+pub(crate) fn stored_account(row: &Row<'_>) -> rusqlite::Result<StoredAccount> {
     let invalid = |column: usize, error: Box<dyn std::error::Error + Send + Sync>| {
         rusqlite::Error::FromSqlConversionFailure(column, Type::Text, error)
     };
