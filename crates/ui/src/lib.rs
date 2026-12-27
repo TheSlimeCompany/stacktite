@@ -18,6 +18,7 @@ mod popover;
 pub mod segmented;
 pub mod select;
 pub mod settings;
+mod sheet;
 pub mod sidebar;
 mod swatch;
 #[cfg(all(test, target_os = "linux"))]
@@ -462,7 +463,7 @@ impl Render for Shell {
             );
         }
         let dialog = self.dialog(cx);
-        let sheet_top = self.is_covered(cx).then_some(import_sheet::ABOVE_SHEET);
+        let sheet_top = self.is_covered(cx).then_some(sheet::ABOVE_SHEET);
         let title_strip = || TitleStrip::new().above_sheet(sheet_top);
         let ledger = self.drilled.as_ref().unwrap_or(&self.ledger);
         let content = ground()
