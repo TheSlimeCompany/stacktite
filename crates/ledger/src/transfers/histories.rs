@@ -5,6 +5,7 @@ use stacktite_core::{Date, Fingerprint, Money, Statement, StatementAccount, Stat
 
 use super::tests::{assert_every_transfer_is_sound, create_account};
 use super::*;
+use crate::CategoryId;
 use crate::{ImportId, ImportTarget};
 
 const AMOUNTS: [i64; 7] = [-100, 100, -100, 100, -250, 250, 0];
@@ -69,7 +70,7 @@ struct View {
 }
 
 struct Done {
-    change: TransferChange,
+    change: Change,
     before: Vec<(TransactionId, View)>,
     after: Vec<(TransactionId, View)>,
     dismissed: Option<(TransactionId, TransactionId)>,
@@ -421,14 +422,14 @@ fn check_a_random_history(seed: u64, steps: usize, succeeded: &mut BTreeMap<&str
         let (expected, happened) = match operation {
             "mark" => {
                 let named = random.pick(&accounts).filter(|_| random.below(2) == 0);
-                let result = ledger.mark_transfer(one, named);
+                let result = ledger.mark_transfers(&[one], named);
                 let happened = result.is_ok();
                 change = result.ok().map(|change| (change, vec![one]));
                 (model.mark(one, named), happened)
             }
             "categorise" => {
                 let category = random.pick(&categories).filter(|_| random.below(4) > 0);
-                let result = ledger.set_transaction_category(one, category);
+                let result = ledger.set_category(&[one], category);
                 let allowed = category.is_none() || model.rows[&one].transfer.is_none();
                 if allowed {
                     let transfer = model.rows[&one].transfer;
@@ -446,7 +447,7 @@ fn check_a_random_history(seed: u64, steps: usize, succeeded: &mut BTreeMap<&str
             }
             "unmark" => {
                 let sides = model.view(one).unwrap().sides;
-                let result = ledger.unmark_transfer(one);
+                let result = ledger.unmark_transfers(&[one]);
                 let happened = result.is_ok();
                 change = result.ok().map(|change| (change, sides));
                 (model.unmark(one), happened)
@@ -486,9 +487,9 @@ fn check_a_random_history(seed: u64, steps: usize, succeeded: &mut BTreeMap<&str
                 }
                 let back = random.below(4).min(done.len() - 1);
                 let undone = done.remove(done.len() - 1 - back);
-                let result = ledger.undo_transfer_change(&undone.change);
+                let result = ledger.undo_change(&undone.change);
                 assert!(
-                    matches!(result, Ok(()) | Err(Error::TransferChangeOutdated)),
+                    matches!(result, Ok(()) | Err(Error::ChangeOutdated)),
                     "{result:?}"
                 );
                 let allowed = model.can_undo(ledger, &undone);
@@ -573,7 +574,7 @@ fn check_a_random_history(seed: u64, steps: usize, succeeded: &mut BTreeMap<&str
                 dismissed,
             };
             if random.below(3) == 0 {
-                ledger.undo_transfer_change(&applied.change).unwrap();
+                ledger.undo_change(&applied.change).unwrap();
                 model.undo(&applied);
                 assert_eq!(Model::read(ledger), model, "undoing {context}");
                 assert_every_transfer_is_sound(ledger);

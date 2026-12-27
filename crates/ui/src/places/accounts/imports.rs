@@ -905,9 +905,7 @@ mod tests {
             .list_transactions(&filter, None, MAX_PAGE_SIZE)
             .unwrap();
         for stored in &page.transactions[..count] {
-            ledger
-                .set_transaction_category(stored.id, Some(category))
-                .unwrap();
+            ledger.set_category(&[stored.id], Some(category)).unwrap();
         }
     }
 
@@ -996,7 +994,7 @@ mod tests {
             if n < linked {
                 ledger.link_transfer(out.id, into.id).unwrap();
             } else if n < linked + marked {
-                ledger.mark_transfer(out.id, None).unwrap();
+                ledger.mark_transfers(&[out.id], None).unwrap();
             }
         }
         let row = &listed(&ledger, everyday).rows[0];
@@ -1052,7 +1050,9 @@ mod tests {
         categorise(&ledger, account, 2);
         let filter = TransactionFilter::account(account);
         let (_, page) = ledger.list_transactions(&filter, None, 1).unwrap();
-        ledger.mark_transfer(page.transactions[0].id, None).unwrap();
+        ledger
+            .mark_transfers(&[page.transactions[0].id], None)
+            .unwrap();
         let row = &listed(&ledger, account).rows[0];
         assert_eq!(
             question(&row.file_name, &row.undo).body,

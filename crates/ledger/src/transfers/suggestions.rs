@@ -3,9 +3,9 @@ use std::collections::HashSet;
 
 use rusqlite::{Connection, Transaction, params};
 
-use super::{Pair, TransferChange, link};
+use super::{Pair, link};
 use crate::transactions::find_transaction;
-use crate::{Error, Ledger, Result, Revision, StoredTransaction, TransactionId};
+use crate::{Change, Error, Ledger, Result, Revision, StoredTransaction, TransactionId};
 
 pub(super) const MOST_DAYS_APART: u32 = 4;
 
@@ -34,14 +34,14 @@ impl Ledger {
         &self,
         money_out: TransactionId,
         money_in: TransactionId,
-    ) -> Result<TransferChange> {
+    ) -> Result<Change> {
         self.write(|tx| {
             let pair = Pair {
                 money_out,
                 money_in,
             };
             if !is_likely(tx, pair)? {
-                return Err(Error::SuggestedTransferChanged);
+                return Err(Error::SuggestedChanged);
             }
             link(tx, money_out, money_in)
         })
@@ -61,7 +61,7 @@ impl Ledger {
                 return Ok(());
             }
             if !is_likely(tx, pair)? {
-                return Err(Error::SuggestedTransferChanged);
+                return Err(Error::SuggestedChanged);
             }
             dismiss(tx, pair)?;
             Ok(())
@@ -171,7 +171,7 @@ fn likely_pairs(only: &str) -> String {
     )
 }
 
-pub(super) fn is_dismissed(conn: &Connection, pair: Pair) -> Result<bool> {
+pub(crate) fn is_dismissed(conn: &Connection, pair: Pair) -> Result<bool> {
     Ok(conn.query_row(
         "SELECT EXISTS (
              SELECT 1 FROM dismissed_transfers WHERE money_out_id = ?1 AND money_in_id = ?2
@@ -181,7 +181,7 @@ pub(super) fn is_dismissed(conn: &Connection, pair: Pair) -> Result<bool> {
     )?)
 }
 
-pub(super) fn dismiss(tx: &Transaction<'_>, pair: Pair) -> Result<bool> {
+pub(crate) fn dismiss(tx: &Transaction<'_>, pair: Pair) -> Result<bool> {
     let added = tx.execute(
         "INSERT INTO dismissed_transfers (money_out_id, money_in_id) VALUES (?1, ?2)
          ON CONFLICT DO NOTHING",
@@ -190,7 +190,7 @@ pub(super) fn dismiss(tx: &Transaction<'_>, pair: Pair) -> Result<bool> {
     Ok(added > 0)
 }
 
-pub(super) fn restore(tx: &Transaction<'_>, pair: Pair) -> Result<()> {
+pub(crate) fn restore(tx: &Transaction<'_>, pair: Pair) -> Result<()> {
     tx.execute(
         "DELETE FROM dismissed_transfers WHERE money_out_id = ?1 AND money_in_id = ?2",
         [pair.money_out.0, pair.money_in.0],

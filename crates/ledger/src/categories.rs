@@ -1,10 +1,12 @@
+use std::collections::BTreeSet;
+
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 use stacktite_core::{Category, CategoryName, Swatch};
 
 use crate::accounts::name_key;
-use crate::transfers::is_transfer;
-use crate::{Error, Ledger, Result, Revision, TransactionId};
+use crate::changes::{Besides, Marks, changing, find_marks, set_marks};
+use crate::{Change, Error, Ledger, Result, Revision, TransactionId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CategoryId(pub(crate) i64);
@@ -27,27 +29,7 @@ pub fn same_category_name(a: &CategoryName, b: &CategoryName) -> bool {
 
 impl Ledger {
     pub fn create_category(&self, name: &CategoryName) -> Result<StoredCategory> {
-        let key = name_key(name.as_str());
-        self.write(|tx| {
-            if let Some(existing) = name_taken(tx, &key)? {
-                return Err(Error::DuplicateCategoryName {
-                    name: name.as_str().to_owned(),
-                    existing,
-                });
-            }
-            let swatch = next_swatch(tx)?;
-            tx.execute(
-                "INSERT INTO categories (name, name_key, swatch) VALUES (?1, ?2, ?3)",
-                rusqlite::params![name.as_str(), key, swatch.number()],
-            )?;
-            Ok(StoredCategory {
-                id: CategoryId(tx.last_insert_rowid()),
-                category: Category {
-                    name: name.clone(),
-                    swatch,
-                },
-            })
-        })
+        self.write(|tx| insert_category(tx, name))
     }
 
     pub fn list_categories(&self) -> Result<(Revision, Vec<StoredCategory>)> {
@@ -78,28 +60,98 @@ impl Ledger {
         })
     }
 
-    pub fn set_transaction_category(
+    pub fn set_category(
         &self,
-        transaction: TransactionId,
+        transactions: &[TransactionId],
         category: Option<CategoryId>,
-    ) -> Result<()> {
+    ) -> Result<Change> {
+        let transactions = transactions.iter().copied().collect();
         self.write(|tx| {
             if let Some(category) = category {
                 category_name(tx, category)?;
-                if is_transfer(tx, transaction)? {
-                    return Err(Error::TransferHasNoCategory);
-                }
             }
-            let changed = tx.execute(
-                "UPDATE transactions SET category_id = ?1 WHERE id = ?2",
-                rusqlite::params![category.map(|c| c.0), transaction.0],
-            )?;
-            if changed == 0 {
-                return Err(Error::UnknownTransaction(transaction));
-            }
-            Ok(())
+            let transactions = without_category(tx, &transactions, category)?;
+            changing(tx, &transactions, || {
+                assign(tx, &transactions, category)?;
+                Ok(Besides::default())
+            })
         })
     }
+
+    pub fn set_new_category(
+        &self,
+        transactions: &[TransactionId],
+        name: &CategoryName,
+    ) -> Result<(StoredCategory, Change)> {
+        let transactions = transactions.iter().copied().collect();
+        self.write(|tx| {
+            let created = insert_category(tx, name)?;
+            let transactions = without_category(tx, &transactions, Some(created.id))?;
+            let change = changing(tx, &transactions, || {
+                assign(tx, &transactions, Some(created.id))?;
+                Ok(Besides {
+                    created: Some(created.id),
+                    ..Besides::default()
+                })
+            })?;
+            Ok((created, change))
+        })
+    }
+}
+
+fn insert_category(tx: &Transaction<'_>, name: &CategoryName) -> Result<StoredCategory> {
+    let key = name_key(name.as_str());
+    if let Some(existing) = name_taken(tx, &key)? {
+        return Err(Error::DuplicateCategoryName {
+            name: name.as_str().to_owned(),
+            existing,
+        });
+    }
+    let swatch = next_swatch(tx)?;
+    tx.execute(
+        "INSERT INTO categories (name, name_key, swatch) VALUES (?1, ?2, ?3)",
+        rusqlite::params![name.as_str(), key, swatch.number()],
+    )?;
+    Ok(StoredCategory {
+        id: CategoryId(tx.last_insert_rowid()),
+        category: Category {
+            name: name.clone(),
+            swatch,
+        },
+    })
+}
+
+fn without_category(
+    tx: &Transaction<'_>,
+    transactions: &BTreeSet<TransactionId>,
+    category: Option<CategoryId>,
+) -> Result<BTreeSet<TransactionId>> {
+    let mut without = BTreeSet::new();
+    for &id in transactions {
+        let marks = find_marks(tx, id)?.ok_or(Error::UnknownTransaction(id))?;
+        if marks.transfer.is_some() && category.is_some() {
+            return Err(Error::TransferHasNoCategory);
+        }
+        if marks.category != category {
+            without.insert(id);
+        }
+    }
+    Ok(without)
+}
+
+fn assign(
+    tx: &Transaction<'_>,
+    transactions: &BTreeSet<TransactionId>,
+    category: Option<CategoryId>,
+) -> Result<()> {
+    let marks = Marks {
+        category,
+        transfer: None,
+    };
+    for &id in transactions {
+        set_marks(tx, id, marks)?;
+    }
+    Ok(())
 }
 
 fn name_taken(tx: &Transaction<'_>, key: &str) -> Result<Option<String>> {
@@ -384,19 +436,15 @@ mod tests {
             assert_eq!(category_of(&ledger, ids[0]), None);
 
             let before = ledger.revision().unwrap();
-            ledger
-                .set_transaction_category(ids[0], Some(groceries))
-                .unwrap();
+            ledger.set_category(&[ids[0]], Some(groceries)).unwrap();
             assert_ne!(ledger.revision().unwrap(), before);
             assert_eq!(category_of(&ledger, ids[0]), Some(groceries));
             assert_eq!(category_of(&ledger, ids[1]), None);
 
-            ledger
-                .set_transaction_category(ids[0], Some(eating_out))
-                .unwrap();
+            ledger.set_category(&[ids[0]], Some(eating_out)).unwrap();
             assert_eq!(category_of(&ledger, ids[0]), Some(eating_out));
 
-            ledger.set_transaction_category(ids[0], None).unwrap();
+            ledger.set_category(&[ids[0]], None).unwrap();
             assert_eq!(category_of(&ledger, ids[0]), None);
         }
     }
@@ -407,14 +455,10 @@ mod tests {
         let account = account(&ledger);
         let ids = transactions(&ledger, account, 1);
         let bills = id_of(&ledger, "Bills");
-        ledger
-            .set_transaction_category(ids[0], Some(bills))
-            .unwrap();
+        ledger.set_category(&[ids[0]], Some(bills)).unwrap();
 
         let missing = CategoryId(404);
-        let err = ledger
-            .set_transaction_category(ids[0], Some(missing))
-            .unwrap_err();
+        let err = ledger.set_category(&[ids[0]], Some(missing)).unwrap_err();
         assert!(
             matches!(err, Error::UnknownCategory(id) if id == missing),
             "{err:?}"
@@ -422,14 +466,12 @@ mod tests {
         assert_eq!(category_of(&ledger, ids[0]), Some(bills));
 
         let ghost = TransactionId(404);
-        let err = ledger
-            .set_transaction_category(ghost, Some(bills))
-            .unwrap_err();
+        let err = ledger.set_category(&[ghost], Some(bills)).unwrap_err();
         assert!(
             matches!(err, Error::UnknownTransaction(id) if id == ghost),
             "{err:?}"
         );
-        let err = ledger.set_transaction_category(ghost, None).unwrap_err();
+        let err = ledger.set_category(&[ghost], None).unwrap_err();
         assert!(matches!(err, Error::UnknownTransaction(_)), "{err:?}");
     }
 
@@ -440,9 +482,7 @@ mod tests {
         let ids = transactions(&ledger, account, 3);
         let groceries = id_of(&ledger, "Groceries");
         for &id in &ids {
-            ledger
-                .set_transaction_category(id, Some(groceries))
-                .unwrap();
+            ledger.set_category(&[id], Some(groceries)).unwrap();
         }
 
         let err = ledger.delete_category(groceries).unwrap_err();
@@ -457,15 +497,15 @@ mod tests {
         );
         assert_eq!(listed(&ledger).len(), 9);
 
-        ledger.set_transaction_category(ids[0], None).unwrap();
-        ledger.set_transaction_category(ids[1], None).unwrap();
+        ledger.set_category(&[ids[0]], None).unwrap();
+        ledger.set_category(&[ids[1]], None).unwrap();
         let err = ledger.delete_category(groceries).unwrap_err();
         assert_eq!(
             err.to_string(),
             "the category \"Groceries\" is used by 1 transaction, so it can't be deleted \
              until it is moved to another category or its category is cleared"
         );
-        ledger.set_transaction_category(ids[2], None).unwrap();
+        ledger.set_category(&[ids[2]], None).unwrap();
         ledger.delete_category(groceries).unwrap();
         assert_eq!(listed(&ledger).len(), 8);
     }

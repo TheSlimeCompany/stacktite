@@ -250,9 +250,7 @@ mod tests {
 
     fn categorise(ledger: &Ledger, transaction: TransactionId) {
         let category = ledger.list_categories().unwrap().1[0].id;
-        ledger
-            .set_transaction_category(transaction, Some(category))
-            .unwrap();
+        ledger.set_category(&[transaction], Some(category)).unwrap();
     }
 
     fn everything(ledger: &Ledger) -> Vec<Vec<Value>> {
@@ -538,7 +536,7 @@ mod tests {
             },
             &|| {
                 let costa = stored(&elsewhere, account)[0].id;
-                elsewhere.mark_transfer(costa, None).unwrap();
+                elsewhere.mark_transfers(&[costa], None).unwrap();
             },
             &|| {
                 let costa = stored(&elsewhere, account)[0].id;
@@ -653,7 +651,7 @@ mod tests {
         let payment = |id| vec![line(4, -10_000, "Card payment", id)];
         import(&ledger, everyday, payment(None));
         let marked = stored(&ledger, everyday)[0].id;
-        ledger.mark_transfer(marked, Some(card)).unwrap();
+        ledger.mark_transfers(&[marked], Some(card)).unwrap();
         let before = stored(&ledger, everyday)[0].transfer;
         let received = line(4, 10_000, "Payment received", None);
 

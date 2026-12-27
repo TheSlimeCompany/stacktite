@@ -3,15 +3,15 @@ use stacktite_core::{Account, AccountKind, Currency, Date, Fingerprint, Money};
 
 use super::*;
 use crate::transactions::{find_transaction, insert_transactions};
-use crate::{CategoryFilter, StoredTransaction, TempLedger, TransactionFilter};
+use crate::{CategoryFilter, CategoryId, StoredTransaction, TempLedger, TransactionFilter};
 
-pub(super) fn create_account(ledger: &Ledger, name: &str, code: &str) -> AccountId {
+pub(crate) fn create_account(ledger: &Ledger, name: &str, code: &str) -> AccountId {
     let currency = Currency::new(code).unwrap();
     let account = Account::new(name, AccountKind::Current, currency, None).unwrap();
     ledger.create_account(&account).unwrap()
 }
 
-pub(super) fn add(ledger: &Ledger, account: AccountId, posted: &str, minor: i64) -> TransactionId {
+pub(crate) fn add(ledger: &Ledger, account: AccountId, posted: &str, minor: i64) -> TransactionId {
     ledger
         .write(|tx| {
             let newest: i64 =
@@ -31,7 +31,7 @@ pub(super) fn add(ledger: &Ledger, account: AccountId, posted: &str, minor: i64)
         .unwrap()
 }
 
-pub(super) fn row(ledger: &Ledger, id: TransactionId) -> StoredTransaction {
+pub(crate) fn row(ledger: &Ledger, id: TransactionId) -> StoredTransaction {
     ledger.read(|conn| find_transaction(conn, id)).unwrap()
 }
 
@@ -44,18 +44,18 @@ fn transfer_of(ledger: &Ledger, id: TransactionId) -> TransferId {
     row(ledger, id).transfer.expect("not in a transfer").id
 }
 
-pub(super) fn categorise(ledger: &Ledger, id: TransactionId, category: usize) -> CategoryId {
+pub(crate) fn categorise(ledger: &Ledger, id: TransactionId, category: usize) -> CategoryId {
     let category = ledger.list_categories().unwrap().1[category].id;
-    ledger.set_transaction_category(id, Some(category)).unwrap();
+    ledger.set_category(&[id], Some(category)).unwrap();
     category
 }
 
-pub(super) fn delete_account(ledger: &Ledger, account: AccountId) {
+pub(crate) fn delete_account(ledger: &Ledger, account: AccountId) {
     let contents = ledger.account_details(account).unwrap().1.contents;
     ledger.delete_account(account, &contents).unwrap();
 }
 
-pub(super) fn everything(ledger: &Ledger) -> Vec<Vec<Value>> {
+pub(crate) fn everything(ledger: &Ledger) -> Vec<Vec<Value>> {
     ledger
         .read(|conn| {
             let mut rows = Vec::new();
@@ -156,10 +156,10 @@ fn a_card_payment() -> CardPayment {
 #[test]
 fn a_transfer_id_is_shown_as_a_plain_number_and_never_used_again() {
     let CardPayment { ledger, out, .. } = a_card_payment();
-    ledger.mark_transfer(out, None).unwrap();
+    ledger.mark_transfers(&[out], None).unwrap();
     let first = transfer_of(&ledger, out);
-    ledger.unmark_transfer(out).unwrap();
-    ledger.mark_transfer(out, None).unwrap();
+    ledger.unmark_transfers(&[out]).unwrap();
+    ledger.mark_transfers(&[out], None).unwrap();
     assert_eq!(first.to_string(), "1");
     assert!(transfer_of(&ledger, out) > first);
 }
@@ -172,7 +172,7 @@ fn marking_makes_a_one_sided_transfer_and_clears_the_category() {
         let category = categorise(&ledger, out, 5);
         let before = ledger.revision().unwrap();
 
-        let change = ledger.mark_transfer(out, None).unwrap();
+        let change = ledger.mark_transfers(&[out], None).unwrap();
 
         assert_ne!(ledger.revision().unwrap(), before);
         assert_eq!(side(&ledger, out), (None, None));
@@ -190,12 +190,12 @@ fn the_other_accounts_name_can_be_added_changed_removed_and_put_back() {
         ledger, card, out, ..
     } = a_card_payment();
     let euros = create_account(&ledger, "Euros", "EUR");
-    ledger.mark_transfer(out, Some(card)).unwrap();
+    ledger.mark_transfers(&[out], Some(card)).unwrap();
     let id = transfer_of(&ledger, out);
     let mut named = Some(card);
     for other_account in [Some(euros), None, Some(card), Some(card)] {
         let before = everything(&ledger);
-        let change = ledger.mark_transfer(out, other_account).unwrap();
+        let change = ledger.mark_transfers(&[out], other_account).unwrap();
         assert_eq!(
             row(&ledger, out).transfer,
             Some(TransferSide {
@@ -209,9 +209,9 @@ fn the_other_accounts_name_can_be_added_changed_removed_and_put_back() {
         assert_eq!(named_before, expected);
         assert_every_transfer_is_sound(&ledger);
 
-        ledger.undo_transfer_change(&change).unwrap();
+        ledger.undo_change(&change).unwrap();
         assert_eq!(everything(&ledger), before);
-        ledger.mark_transfer(out, other_account).unwrap();
+        ledger.mark_transfers(&[out], other_account).unwrap();
         named = other_account;
     }
 }
@@ -226,19 +226,19 @@ fn a_mark_that_breaks_a_rule_is_refused_and_changes_nothing() {
     } = a_card_payment();
     let before = everything(&ledger);
 
-    let own = ledger.mark_transfer(out, Some(everyday));
+    let own = ledger.mark_transfers(&[out], Some(everyday));
     assert!(
         matches!(own, Err(Error::TransferNamesItsOwnAccount)),
         "{own:?}"
     );
     let missing = AccountId(404);
-    let unknown = ledger.mark_transfer(out, Some(missing));
+    let unknown = ledger.mark_transfers(&[out], Some(missing));
     assert!(
         matches!(unknown, Err(Error::UnknownAccount(id)) if id == missing),
         "{unknown:?}"
     );
     let missing = TransactionId(404);
-    let unknown = ledger.mark_transfer(missing, None);
+    let unknown = ledger.mark_transfers(&[missing], None);
     assert!(
         matches!(unknown, Err(Error::UnknownTransaction(id)) if id == missing),
         "{unknown:?}"
@@ -284,7 +284,7 @@ fn the_list_shows_the_transfer_of_every_row_on_every_page() {
     let alone = add(&ledger, card, "2026-12-08", -500);
     let plain = add(&ledger, card, "2026-12-09", -700);
     ledger.link_transfer(out, into).unwrap();
-    ledger.mark_transfer(alone, Some(everyday)).unwrap();
+    ledger.mark_transfers(&[alone], Some(everyday)).unwrap();
 
     let mut shown = Vec::new();
     let mut after = None;
@@ -331,7 +331,7 @@ fn linking_a_marked_transaction_keeps_its_transfer_and_replaces_the_account_it_n
         } else {
             (into, out)
         };
-        ledger.mark_transfer(marked, Some(elsewhere)).unwrap();
+        ledger.mark_transfers(&[marked], Some(elsewhere)).unwrap();
         let kept = transfer_of(&ledger, marked);
 
         let change = ledger.link_transfer(out, into).unwrap();
@@ -360,7 +360,7 @@ fn linking_two_marked_transactions_keeps_the_transfer_with_the_lower_id() {
             marks.reverse();
         }
         for (id, named) in marks {
-            ledger.mark_transfer(id, Some(named)).unwrap();
+            ledger.mark_transfers(&[id], Some(named)).unwrap();
         }
         let [kept, merged] = marks.map(|(id, _)| transfer_of(&ledger, id));
         assert!(kept < merged);
@@ -391,7 +391,7 @@ fn different_amounts_and_two_currencies_can_be_linked_by_hand_and_stay_as_they_w
         assert_eq!(side(&ledger, out), (Some(other), Some(into)));
         assert_eq!([out, into].map(|id| row(&ledger, id).transaction), before);
         assert_every_transfer_is_sound(&ledger);
-        ledger.unmark_transfer(out).unwrap();
+        ledger.unmark_transfers(&[out]).unwrap();
     }
 }
 
@@ -406,8 +406,8 @@ fn the_most_negative_amount_can_be_marked_and_linked() {
     let huge = add(&ledger, everyday, "2026-12-07", i64::MIN);
     ledger.link_transfer(into, huge).unwrap();
     assert_eq!(side(&ledger, huge).1, Some(into));
-    ledger.unmark_transfer(huge).unwrap();
-    ledger.mark_transfer(huge, None).unwrap();
+    ledger.unmark_transfers(&[huge]).unwrap();
+    ledger.mark_transfers(&[huge], None).unwrap();
     assert_every_transfer_is_sound(&ledger);
 }
 
@@ -456,7 +456,7 @@ fn a_zero_amount_can_be_marked_but_not_linked() {
         ledger, card, out, ..
     } = a_card_payment();
     let nothing = add(&ledger, card, "2026-12-04", 0);
-    ledger.mark_transfer(nothing, None).unwrap();
+    ledger.mark_transfers(&[nothing], None).unwrap();
     assert_eq!(side(&ledger, nothing), (None, None));
     let refused = ledger.link_transfer(nothing, out);
     assert!(
@@ -480,8 +480,8 @@ fn a_side_of_a_two_sided_transfer_cannot_be_marked_or_linked_again_until_the_mar
     ledger.link_transfer(out, into).unwrap();
     let before = everything(&ledger);
     for refused in [
-        ledger.mark_transfer(out, None),
-        ledger.mark_transfer(into, Some(everyday)),
+        ledger.mark_transfers(&[out], None),
+        ledger.mark_transfers(&[into], Some(everyday)),
         ledger.link_transfer(out, free_in),
         ledger.link_transfer(free_out, into),
         ledger.link_transfer(out, into),
@@ -493,7 +493,7 @@ fn a_side_of_a_two_sided_transfer_cannot_be_marked_or_linked_again_until_the_mar
     }
     assert_eq!(everything(&ledger), before);
 
-    ledger.unmark_transfer(out).unwrap();
+    ledger.unmark_transfers(&[out]).unwrap();
     ledger.link_transfer(out, free_in).unwrap();
     assert_every_transfer_is_sound(&ledger);
 }
@@ -509,16 +509,16 @@ fn a_category_is_refused_on_a_side_and_clearing_it_changes_nothing() {
     } = a_card_payment();
     let alone = add(&ledger, everyday, "2026-12-01", -5);
     ledger.link_transfer(out, into).unwrap();
-    ledger.mark_transfer(alone, None).unwrap();
+    ledger.mark_transfers(&[alone], None).unwrap();
     let category = ledger.list_categories().unwrap().1[0].id;
     let before = everything(&ledger);
     for id in [out, into, alone] {
-        let refused = ledger.set_transaction_category(id, Some(category));
+        let refused = ledger.set_category(&[id], Some(category));
         assert!(
             matches!(refused, Err(Error::TransferHasNoCategory)),
             "{refused:?}"
         );
-        ledger.set_transaction_category(id, None).unwrap();
+        ledger.set_category(&[id], None).unwrap();
         assert_eq!(everything(&ledger), before);
     }
 }
@@ -539,11 +539,11 @@ fn a_side_is_never_listed_as_uncategorised() {
         page.transactions.iter().map(|row| row.id).collect()
     };
     assert_eq!(shown(), [into, out]);
-    ledger.mark_transfer(out, None).unwrap();
+    ledger.mark_transfers(&[out], None).unwrap();
     assert_eq!(shown(), [into]);
     ledger.link_transfer(out, into).unwrap();
     assert_eq!(shown(), []);
-    ledger.unmark_transfer(out).unwrap();
+    ledger.unmark_transfers(&[out]).unwrap();
     assert_eq!(shown(), [into, out]);
 }
 
@@ -578,7 +578,7 @@ fn taking_the_mark_off_leaves_both_transactions_as_they_were_and_uncategorised()
         ledger.link_transfer(out, into).unwrap();
 
         let change = ledger
-            .unmark_transfer(if from_out { out } else { into })
+            .unmark_transfers(&[if from_out { out } else { into }])
             .unwrap();
 
         assert_eq!([out, into].map(|id| row(&ledger, id)), before);
@@ -590,9 +590,9 @@ fn taking_the_mark_off_leaves_both_transactions_as_they_were_and_uncategorised()
 #[test]
 fn taking_the_mark_off_a_transaction_that_has_none_is_refused() {
     let CardPayment { ledger, out, .. } = a_card_payment();
-    let refused = ledger.unmark_transfer(out);
+    let refused = ledger.unmark_transfers(&[out]);
     assert!(matches!(refused, Err(Error::NotATransfer)), "{refused:?}");
-    let refused = ledger.unmark_transfer(TransactionId(404));
+    let refused = ledger.unmark_transfers(&[TransactionId(404)]);
     assert!(
         matches!(refused, Err(Error::UnknownTransaction(_))),
         "{refused:?}"
@@ -610,19 +610,19 @@ fn undoing_a_link_brings_back_the_categories_and_marks_it_replaced() {
     } = a_card_payment();
     let elsewhere = create_account(&ledger, "Elsewhere", "GBP");
     categorise(&ledger, out, 5);
-    ledger.mark_transfer(into, Some(elsewhere)).unwrap();
+    ledger.mark_transfers(&[into], Some(elsewhere)).unwrap();
     let before = everything(&ledger);
     let change = ledger.link_transfer(out, into).unwrap();
-    ledger.undo_transfer_change(&change).unwrap();
+    ledger.undo_change(&change).unwrap();
     assert_eq!(everything(&ledger), before);
 
-    ledger.mark_transfer(out, Some(elsewhere)).unwrap();
-    ledger.mark_transfer(into, Some(everyday)).unwrap();
+    ledger.mark_transfers(&[out], Some(elsewhere)).unwrap();
+    ledger.mark_transfers(&[into], Some(everyday)).unwrap();
     let ids = [into, out].map(|id| transfer_of(&ledger, id));
     let sides = [into, out].map(|id| side(&ledger, id));
     let change = ledger.link_transfer(out, into).unwrap();
 
-    ledger.undo_transfer_change(&change).unwrap();
+    ledger.undo_change(&change).unwrap();
 
     assert_eq!([into, out].map(|id| side(&ledger, id)), sides);
     assert_eq!(transfer_of(&ledger, into), ids[0]);
@@ -649,59 +649,62 @@ fn undoing_an_unmark_brings_the_transfer_back_and_removes_only_its_own_dismissal
             .unwrap()
     };
     ledger.link_transfer(out, into).unwrap();
-    let change = ledger.unmark_transfer(into).unwrap();
+    let change = ledger.unmark_transfers(&[into]).unwrap();
     assert!(is_dismissed());
-    ledger.undo_transfer_change(&change).unwrap();
+    ledger.undo_change(&change).unwrap();
     assert_eq!(side(&ledger, out), (Some(card), Some(into)));
     assert!(!is_dismissed());
 
-    ledger.unmark_transfer(into).unwrap();
+    ledger.unmark_transfers(&[into]).unwrap();
     ledger.link_transfer(out, into).unwrap();
-    let change = ledger.unmark_transfer(into).unwrap();
-    ledger.undo_transfer_change(&change).unwrap();
+    let change = ledger.unmark_transfers(&[into]).unwrap();
+    ledger.undo_change(&change).unwrap();
     assert_eq!(side(&ledger, out), (Some(card), Some(into)));
     assert!(is_dismissed(), "the pair was dismissed before the change");
 
     let alone = add(&ledger, card, "2026-12-20", -5);
-    ledger.mark_transfer(alone, Some(everyday)).unwrap();
-    let change = ledger.unmark_transfer(alone).unwrap();
-    ledger.undo_transfer_change(&change).unwrap();
+    ledger.mark_transfers(&[alone], Some(everyday)).unwrap();
+    let change = ledger.unmark_transfers(&[alone]).unwrap();
+    ledger.undo_change(&change).unwrap();
     assert_eq!(side(&ledger, alone), (Some(everyday), None));
     assert_every_transfer_is_sound(&ledger);
 }
 
-type Change = fn(&CardPayment) -> TransferChange;
+type Changing = fn(&CardPayment) -> Change;
 type Since = fn(&Ledger, &CardPayment);
 
-fn linked(payment: &CardPayment) -> TransferChange {
+fn linked(payment: &CardPayment) -> Change {
     let CardPayment {
         ledger, out, into, ..
     } = payment;
     ledger.link_transfer(*out, *into).unwrap()
 }
 
-fn marked(payment: &CardPayment) -> TransferChange {
-    payment.ledger.mark_transfer(payment.out, None).unwrap()
+fn marked(payment: &CardPayment) -> Change {
+    payment.ledger.mark_transfers(&[payment.out], None).unwrap()
 }
 
-fn name_removed(payment: &CardPayment) -> TransferChange {
+fn name_removed(payment: &CardPayment) -> Change {
     let named = Some(payment.card);
-    payment.ledger.mark_transfer(payment.out, named).unwrap();
+    payment
+        .ledger
+        .mark_transfers(&[payment.out], named)
+        .unwrap();
     marked(payment)
 }
 
-fn unlinked(payment: &CardPayment) -> TransferChange {
+fn unlinked(payment: &CardPayment) -> Change {
     linked(payment);
-    payment.ledger.unmark_transfer(payment.out).unwrap()
+    payment.ledger.unmark_transfers(&[payment.out]).unwrap()
 }
 
 #[test]
 fn an_undo_is_refused_once_anything_it_would_touch_has_changed() {
     let unmark: Since = |ledger, payment| {
-        ledger.unmark_transfer(payment.out).unwrap();
+        ledger.unmark_transfers(&[payment.out]).unwrap();
     };
     let delete_card: Since = |ledger, payment| delete_account(ledger, payment.card);
-    let cases: [(&str, Change, Since); 13] = [
+    let cases: [(&str, Changing, Since); 13] = [
         ("a link whose mark was taken off", linked, unmark),
         ("a link whose other side was deleted", linked, delete_card),
         (
@@ -717,22 +720,22 @@ fn an_undo_is_refused_once_anything_it_would_touch_has_changed() {
         }),
         ("a mark given a name", marked, |ledger, payment| {
             let named = Some(payment.card);
-            ledger.mark_transfer(payment.out, named).unwrap();
+            ledger.mark_transfers(&[payment.out], named).unwrap();
         }),
         ("a mark taken off", marked, unmark),
         (
             "a mark taken off and made again",
             marked,
             |ledger, payment| {
-                ledger.unmark_transfer(payment.out).unwrap();
-                ledger.mark_transfer(payment.out, None).unwrap();
+                ledger.unmark_transfers(&[payment.out]).unwrap();
+                ledger.mark_transfers(&[payment.out], None).unwrap();
             },
         ),
         (
             "a mark taken off and given a category",
             marked,
             |ledger, payment| {
-                ledger.unmark_transfer(payment.out).unwrap();
+                ledger.unmark_transfers(&[payment.out]).unwrap();
                 categorise(ledger, payment.out, 1);
             },
         ),
@@ -752,7 +755,7 @@ fn an_undo_is_refused_once_anything_it_would_touch_has_changed() {
             "a transaction marked after its mark came off",
             unlinked,
             |ledger, payment| {
-                ledger.mark_transfer(payment.into, None).unwrap();
+                ledger.mark_transfers(&[payment.into], None).unwrap();
             },
         ),
         (
@@ -778,10 +781,10 @@ fn an_undo_is_refused_once_anything_it_would_touch_has_changed() {
         since(&Ledger::open(&app.path).unwrap(), &payment);
         let before = everything(&app.ledger);
 
-        let refused = app.ledger.undo_transfer_change(&change);
+        let refused = app.ledger.undo_change(&change);
 
         assert!(
-            matches!(refused, Err(Error::TransferChangeOutdated)),
+            matches!(refused, Err(Error::ChangeOutdated)),
             "{case}: {refused:?}"
         );
         assert_eq!(everything(&app.ledger), before, "{case}");
@@ -795,13 +798,10 @@ fn a_change_can_be_undone_only_once() {
     let ledger = &payment.ledger;
     categorise(ledger, payment.out, 5);
     let change = linked(&payment);
-    ledger.undo_transfer_change(&change).unwrap();
+    ledger.undo_change(&change).unwrap();
     let before = everything(ledger);
-    let again = ledger.undo_transfer_change(&change);
-    assert!(
-        matches!(again, Err(Error::TransferChangeOutdated)),
-        "{again:?}"
-    );
+    let again = ledger.undo_change(&change);
+    assert!(matches!(again, Err(Error::ChangeOutdated)), "{again:?}");
     assert_eq!(everything(ledger), before);
 }
 
@@ -810,8 +810,8 @@ fn a_link_that_fails_part_way_leaves_everything_as_it_was() {
     let CardPayment {
         ledger, out, into, ..
     } = a_card_payment();
-    ledger.mark_transfer(out, None).unwrap();
-    ledger.mark_transfer(into, None).unwrap();
+    ledger.mark_transfers(&[out], None).unwrap();
+    ledger.mark_transfers(&[into], None).unwrap();
     ledger
         .write(|tx| {
             Ok(tx.execute_batch(
