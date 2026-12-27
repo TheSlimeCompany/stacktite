@@ -1,6 +1,110 @@
-use gpui::{BoxShadow, Div, ElementId, Hsla, Rgba, Stateful, div, point, prelude::*, px, rgba};
+use std::cell::Cell;
+use std::rc::Rc;
+
+use gpui::{
+    Anchor, AnchoredPositionMode, App, Bounds, BoxShadow, Context, Div, ElementId, Hsla, Pixels,
+    Point, Rgba, Stateful, anchored, canvas, deferred, div, point, prelude::*, px, rgba, size,
+};
 
 use crate::theme;
+
+pub(crate) const GAP: Pixels = theme::SPACING_1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Below,
+    Above,
+}
+
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Placement {
+    field: Rc<Cell<Option<Bounds<Pixels>>>>,
+    popover: Rc<Cell<Option<Bounds<Pixels>>>>,
+}
+
+impl Placement {
+    pub(crate) fn field(&self) -> Option<Bounds<Pixels>> {
+        self.field.get()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn popover(&self) -> Option<Bounds<Pixels>> {
+        self.popover.get()
+    }
+
+    pub(crate) fn reopened(&mut self) {
+        self.popover = Rc::default();
+    }
+
+    fn side(&self) -> Side {
+        match (self.field.get(), self.popover.get()) {
+            (Some(field), Some(popover)) if popover.top() < field.top() => Side::Above,
+            _ => Side::Below,
+        }
+    }
+
+    pub(crate) fn measure_field(&self) -> impl IntoElement + use<> {
+        let field = self.field.clone();
+        measure(move |bounds, _| field.set(Some(bounds)))
+    }
+
+    pub(crate) fn follow_field<V: 'static>(
+        &self,
+        cx: &mut Context<V>,
+    ) -> impl IntoElement + use<V> {
+        let field = self.field.clone();
+        let view = cx.weak_entity();
+        measure(move |bounds, cx| {
+            if field.replace(Some(bounds)) != Some(bounds) {
+                let view = view.clone();
+                cx.defer(move |cx| {
+                    view.update(cx, |_, cx| cx.notify()).ok();
+                });
+            }
+        })
+    }
+
+    pub(crate) fn beside_field(&self, field_height: Pixels, panel: Stateful<Div>) -> Div {
+        let (corner, anchor, gap) = match self.side() {
+            Side::Below => (Anchor::BottomLeft, Anchor::TopLeft, GAP),
+            Side::Above => (Anchor::TopLeft, Anchor::BottomLeft, -GAP),
+        };
+        let target = Bounds::new(Point::default(), size(px(0.), field_height));
+        let popover = self.popover.clone();
+        div().absolute().top_0().left_0().size_0().child(deferred(
+            anchored()
+                .position_mode(AnchoredPositionMode::Local)
+                .anchor(anchor)
+                .attach(target, corner)
+                .offset(point(px(0.), gap))
+                .snap_to_window_with_margin(theme::SPACING_2)
+                .child(
+                    panel
+                        .relative()
+                        .child(measure(move |bounds, _| popover.set(Some(bounds)))),
+                ),
+        ))
+    }
+}
+
+fn measure(report: impl Fn(Bounds<Pixels>, &mut App) + 'static) -> impl IntoElement {
+    canvas(
+        move |bounds, _window, cx| report(bounds, cx),
+        |_bounds, (), _window, _cx| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+pub(crate) fn separator() -> Div {
+    div()
+        .flex_none()
+        .h(px(1.))
+        .my(theme::SPACING_1)
+        .bg(theme::COLOR_HAIRLINE)
+}
 
 pub(crate) fn panel(id: impl Into<ElementId>) -> Stateful<Div> {
     div()

@@ -18,6 +18,7 @@ pub mod segmented;
 pub mod select;
 pub mod settings;
 pub mod sidebar;
+mod swatch;
 #[cfg(all(test, target_os = "linux"))]
 mod synthetic;
 pub mod theme;
