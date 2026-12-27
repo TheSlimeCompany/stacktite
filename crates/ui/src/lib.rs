@@ -10,12 +10,16 @@ pub mod import_sheet;
 pub mod input;
 pub mod money;
 mod outdated;
+pub mod period;
+pub mod period_picker;
 pub mod places;
 mod popover;
 pub mod segmented;
 pub mod select;
 pub mod settings;
 pub mod sidebar;
+#[cfg(all(test, target_os = "linux"))]
+mod synthetic;
 pub mod theme;
 mod unopened;
 pub mod watch;
@@ -37,6 +41,8 @@ use stacktite_ledger::Ledger;
 use button::Button;
 use empty_state::EmptyState;
 use import_sheet::{ImportSheet, ImportSheetEvent};
+use period::{AppPeriod, Step};
+use period_picker::{PeriodPicker, StepBack, StepForward};
 use places::accounts::{AccountOpened, AccountsView};
 use places::ledger::{AccountDeleted, Drill, LedgerView};
 use places::not_built::NotBuiltView;
@@ -161,6 +167,7 @@ pub fn bind_all_keys(cx: &mut App) {
     segmented::bind_keys(cx);
     select::bind_keys(cx);
     category_combobox::bind_keys(cx);
+    period_picker::bind_keys(cx);
     places::bind_keys(cx);
     places::accounts::bind_keys(cx);
     sidebar::bind_keys(cx);
@@ -192,6 +199,8 @@ struct Shell {
     settings: Option<Entity<Settings>>,
     settings_focus: FocusHandle,
     focus_before_settings: Option<FocusHandle>,
+    period: Entity<AppPeriod>,
+    period_picker: Entity<PeriodPicker>,
     ledger: Entity<LedgerView>,
     drilled: Option<Entity<LedgerView>>,
     accounts: Entity<AccountsView>,
@@ -218,6 +227,8 @@ impl Shell {
                 cx.notify();
             }
         });
+        let period = cx.new(|cx| AppPeriod::new(watch.clone(), cx));
+        let period_picker = cx.new(|cx| PeriodPicker::new(period.clone(), window, cx));
         let accounts = cx.new(|cx| AccountsView::new(watch.clone(), cx));
         let account_opened = cx.subscribe_in(
             &accounts,
@@ -227,7 +238,9 @@ impl Shell {
             },
         );
         Shell {
-            ledger: cx.new(|cx| LedgerView::new(watch.clone(), cx)),
+            ledger: cx.new(|cx| {
+                LedgerView::new(watch.clone(), period.clone(), period_picker.clone(), cx)
+            }),
             drilled: None,
             accounts,
             not_built: cx.new(|cx| NotBuiltView::new(watch.clone(), Place::FIRST, cx)),
@@ -240,6 +253,8 @@ impl Shell {
             settings: None,
             settings_focus: cx.focus_handle(),
             focus_before_settings: None,
+            period,
+            period_picker,
             focus,
             nav_focus: std::array::from_fn(|_| cx.focus_handle()),
             quit_focus: cx.focus_handle(),
@@ -353,6 +368,7 @@ impl Shell {
         {
             window.focus(&self.nav_focus[place.index()], cx);
         }
+        self.period_picker.update(cx, |picker, cx| picker.close(cx));
         let cleared = self.drilled.take().is_some();
         if self.current != place {
             self.current = place;
@@ -367,8 +383,10 @@ impl Shell {
         if self.is_covered(cx) {
             return;
         }
+        self.period_picker.update(cx, |picker, cx| picker.close(cx));
         let watch = self.watch.clone();
-        let view = cx.new(|cx| LedgerView::drilled(watch, drill, cx));
+        let (period, picker) = (self.period.clone(), self.period_picker.clone());
+        let view = cx.new(|cx| LedgerView::drilled(watch, period, picker, drill, cx));
         cx.subscribe_in(
             &view,
             window,
@@ -383,6 +401,10 @@ impl Shell {
         self.drilled = Some(view);
         self.current = Place::Ledger;
         cx.notify();
+    }
+
+    fn step_period(&self, step: Step, cx: &mut Context<Self>) {
+        self.period.update(cx, |period, cx| period.step(step, cx));
     }
 
     fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -420,6 +442,7 @@ impl Render for Shell {
         let ledger = self.drilled.as_ref().unwrap_or(&self.ledger);
         let content = ground()
             .track_focus(&self.focus)
+            .key_context(places::KEY_CONTEXT)
             .on_action(
                 cx.listener(|this, _: &OpenHome, window, cx| this.open(Place::Home, window, cx)),
             )
@@ -441,7 +464,16 @@ impl Render for Shell {
             .on_action(
                 cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
             )
-            .when(sheet_top.is_none(), |content| content.child(title_strip()))
+            .when(sheet_top.is_none(), |content| {
+                content
+                    .on_action(
+                        cx.listener(|this, _: &StepBack, _, cx| this.step_period(Step::Back, cx)),
+                    )
+                    .on_action(cx.listener(|this, _: &StepForward, _, cx| {
+                        this.step_period(Step::Forward, cx)
+                    }))
+                    .child(title_strip())
+            })
             .child(
                 Sidebar::new(
                     self.current,
@@ -453,6 +485,7 @@ impl Render for Shell {
             )
             .child(main(
                 self.current,
+                &self.period_picker,
                 content(self.current, ledger, &self.accounts, &self.not_built),
             ))
             .children(dialog)
@@ -510,7 +543,7 @@ pub(crate) fn import_button(id: &'static str, focus: &FocusHandle) -> Button {
         .on_press(|window, cx| window.dispatch_action(Box::new(ImportFile), cx))
 }
 
-fn main(place: Place, content: AnyElement) -> impl IntoElement {
+fn main(place: Place, period: &Entity<PeriodPicker>, content: AnyElement) -> impl IntoElement {
     div()
         .flex_1()
         .min_w_0()
@@ -520,7 +553,7 @@ fn main(place: Place, content: AnyElement) -> impl IntoElement {
         .px(theme::SPACING_8)
         .overflow_hidden()
         .when(place != Place::Ledger, |main| {
-            main.child(places::title_area().child(place.title()))
+            main.child(places::titled(place, period))
         })
         .child(content)
 }
@@ -553,7 +586,7 @@ mod tests {
 
     pub(crate) struct Open {
         pub(crate) ledger: Ledger,
-        shell: Entity<Shell>,
+        pub(crate) shell: Entity<Shell>,
         pub(crate) window: AnyWindowHandle,
     }
 
@@ -591,7 +624,7 @@ mod tests {
             shortcuts.iter().any(|action| self.takes(*action, cx))
         }
 
-        fn open_sheet(&self, cx: &mut AsyncApp) {
+        pub(crate) fn open_sheet(&self, cx: &mut AsyncApp) {
             self.window
                 .update(cx, |_, window, cx| {
                     self.shell.update(cx, |shell, cx| {
@@ -653,17 +686,23 @@ mod tests {
             panic!("the account never loaded");
         }
 
-        fn upgrade_and_refuse_one_read(&self) {
+        pub(crate) fn upgrade_and_refuse_one_read(&self) {
             self.ledger.upgrade_as_a_newer_build_would().unwrap();
             self.ledger.list_accounts().unwrap_err();
         }
     }
 
     pub(crate) fn in_a_window(test: impl AsyncFnOnce(Open, &mut AsyncApp) + 'static) {
-        gpui_platform::headless().run(|cx| {
+        in_a_window_over(Ledger::open_in_memory().unwrap(), test);
+    }
+
+    pub(crate) fn in_a_window_over(
+        ledger: Ledger,
+        test: impl AsyncFnOnce(Open, &mut AsyncApp) + 'static,
+    ) {
+        gpui_platform::headless().run(move |cx| {
             bind_all_keys(cx);
             cx.spawn(async move |cx| {
-                let ledger = Ledger::open_in_memory().unwrap();
                 let shown = ledger.clone();
                 let opening = cx.update(|cx| {
                     cx.open_window(WindowOptions::default(), |window, cx| {

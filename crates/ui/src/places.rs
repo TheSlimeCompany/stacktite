@@ -2,10 +2,15 @@ pub mod accounts;
 pub mod ledger;
 pub mod not_built;
 
-use gpui::{Action, Div, KeyBinding, actions, div, prelude::*};
+use gpui::{Action, Div, Entity, KeyBinding, actions, div, prelude::*};
 
 use crate::icon::Icon;
+use crate::period_picker::{PeriodPicker, StepBack, StepForward};
 use crate::theme;
+
+pub const KEY_CONTEXT: &str = "Places";
+
+const NOT_TYPING: &str = "Places && !TextInput";
 
 actions!(
     places,
@@ -84,14 +89,28 @@ pub(crate) fn title_area() -> Div {
         .font_weight(theme::FONT_WEIGHT_MEDIUM)
 }
 
+pub(crate) fn titled(place: Place, period: &Entity<PeriodPicker>) -> Div {
+    title_area()
+        .child(div().flex_1().min_w_0().truncate().child(place.title()))
+        .child(period.clone())
+}
+
 pub fn bind_keys(cx: &mut gpui::App) {
     let macos = cfg!(target_os = "macos");
     cx.bind_keys(key_bindings(macos));
     cx.bind_keys([back_binding(macos)]);
+    cx.bind_keys(period_bindings());
 }
 
 fn back_binding(macos: bool) -> KeyBinding {
     KeyBinding::new(if macos { "cmd-[" } else { "ctrl-[" }, GoBack, None)
+}
+
+fn period_bindings() -> [KeyBinding; 2] {
+    [
+        KeyBinding::new("[", StepBack, Some(NOT_TYPING)),
+        KeyBinding::new("]", StepForward, Some(NOT_TYPING)),
+    ]
 }
 
 fn key_bindings(macos: bool) -> Vec<KeyBinding> {
@@ -159,6 +178,12 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_period_keys_know_the_places_and_the_text_input_by_their_contexts() {
+        let not_typing = format!("{KEY_CONTEXT} && !{}", crate::input::KEY_CONTEXT);
+        assert_eq!(NOT_TYPING, not_typing);
     }
 
     #[test]

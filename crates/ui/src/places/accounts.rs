@@ -1192,4 +1192,49 @@ mod tests {
     fn a_list_not_laid_out_yet_keeps_its_scroll() {
         assert_eq!(offset_showing(px(-10.), px(28.), px(72.), px(0.)), px(-10.));
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_bracket_typed_in_a_text_field_is_text_and_leaves_the_period_alone() {
+        use crate::synthetic::{account, import_on};
+
+        let ledger = stacktite_ledger::Ledger::open_in_memory().unwrap();
+        let everyday = account(&ledger, "Everyday");
+        import_on(&ledger, everyday, &["2026-01-05", "2026-12-05"]);
+        crate::tests::in_a_window_over(ledger, async |open, cx| {
+            open.press("ctrl-4", cx);
+            let (accounts, period) = open.shell.read_with(cx, |shell, _| {
+                (shell.accounts.clone(), shell.period.clone())
+            });
+            for _ in 0..300 {
+                let loaded = accounts.read_with(cx, |view, _| !view.rows().is_empty())
+                    && period.read_with(cx, |period, _| period.months().is_some());
+                if loaded {
+                    break;
+                }
+                let wait = std::time::Duration::from_millis(10);
+                cx.background_executor().timer(wait).await;
+            }
+            let before = period.read_with(cx, |period, _| period.shown());
+            assert!(before.is_some());
+            open.window
+                .update(cx, |_, window, cx| {
+                    accounts.update(cx, |view, cx| view.open_form(window, cx))
+                })
+                .unwrap();
+            open.draw(cx);
+            for key in ["a", "[", "]", "["] {
+                open.press(key, cx);
+            }
+            accounts.read_with(cx, |view, cx| {
+                let form = view.form.as_ref().unwrap();
+                assert_eq!(form.name.read(cx).text(), "a[][");
+            });
+            assert_eq!(period.read_with(cx, |period, _| period.shown()), before);
+
+            open.press("escape", cx);
+            open.press("[", cx);
+            assert_ne!(period.read_with(cx, |period, _| period.shown()), before);
+        });
+    }
 }

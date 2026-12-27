@@ -4,6 +4,7 @@ use stacktite_core::Date;
 
 use super::ImportId;
 use crate::transactions::account_currency;
+use crate::transfers::delete_transfers_without_a_side;
 use crate::{AccountId, Error, Ledger, Result, Revision};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -19,6 +20,8 @@ pub struct UndoEffect {
     categorised: usize,
     bank_ids: usize,
     later_import_skipped_lines: bool,
+    transfers: usize,
+    other_sides: usize,
 }
 
 impl UndoEffect {
@@ -36,6 +39,14 @@ impl UndoEffect {
 
     pub fn later_import_skipped_lines(&self) -> bool {
         self.later_import_skipped_lines
+    }
+
+    pub fn transfers(&self) -> usize {
+        self.transfers
+    }
+
+    pub fn other_sides(&self) -> usize {
+        self.other_sides
     }
 
     pub fn is_nothing(&self) -> bool {
@@ -61,18 +72,28 @@ pub struct AccountImports {
 
 const IMPORTS: &str = "SELECT i.id, datetime(i.imported_at, 'localtime'), i.file_name,
             i.added, i.skipped, count(t.id), count(t.category_id),
-            (SELECT count(*) FROM transactions s WHERE s.bank_id_saved_by = i.id)
+            (SELECT count(*) FROM transactions s WHERE s.bank_id_saved_by = i.id),
+            count(t.transfer_id), count(o.id)
      FROM imports i
      LEFT JOIN transactions t ON t.import_id = i.id
+     LEFT JOIN transactions o ON o.transfer_id = t.transfer_id AND o.id <> t.id
      WHERE i.account_id = ?1 AND (?2 IS NULL OR i.id = ?2)
      GROUP BY i.id
      ORDER BY i.id DESC";
 
-const UNDO: [&str; 3] = [
+const TAKE_BACK: [&str; 5] = [
     "UPDATE transactions SET bank_transaction_id = NULL, bank_id_saved_by = NULL
      WHERE bank_id_saved_by = ?1",
+    "DELETE FROM dismissed_transfers
+     WHERE money_out_id IN (SELECT id FROM transactions WHERE import_id = ?1)",
+    "DELETE FROM dismissed_transfers
+     WHERE money_in_id IN (SELECT id FROM transactions WHERE import_id = ?1)",
+    "UPDATE transfers
+     SET other_account_id = (SELECT account_id FROM imports WHERE id = ?1)
+     WHERE id IN (
+         SELECT transfer_id FROM transactions WHERE import_id = ?1 AND transfer_id IS NOT NULL
+     )",
     "DELETE FROM transactions WHERE import_id = ?1",
-    "DELETE FROM imports WHERE id = ?1",
 ];
 
 impl Ledger {
@@ -106,9 +127,11 @@ impl Ledger {
             if !now.iter().any(|stored| stored.undo == *confirmed) {
                 return Err(Error::UndoEffectChanged);
             }
-            for step in UNDO {
+            for step in TAKE_BACK {
                 tx.execute(step, [import.0])?;
             }
+            delete_transfers_without_a_side(tx)?;
+            tx.execute("DELETE FROM imports WHERE id = ?1", [import.0])?;
             Ok(())
         })
     }
@@ -140,6 +163,8 @@ fn imports(
                 bank_ids: count(row, 7)?,
                 later_import_skipped_lines: transactions > 0
                     && newest_that_skipped.is_some_and(|newest| newest > id),
+                transfers: count(row, 8)?,
+                other_sides: count(row, 9)?,
             },
         })
     })?;
@@ -186,6 +211,7 @@ mod tests {
         create_account, import, import_rows, kinds, last_imported, line, prints, some, statement,
         stored,
     };
+    use crate::transfers::assert_every_transfer_is_sound;
     use crate::{Figure, ImportSource, ImportTarget, TempLedger, TransactionId};
 
     fn listed(ledger: &Ledger, account: AccountId) -> Vec<StoredImport> {
@@ -210,7 +236,13 @@ mod tests {
     }
 
     fn balance(ledger: &Ledger, account: AccountId) -> i64 {
-        match ledger.account_figures(account).unwrap().1.account.balance {
+        match ledger
+            .account_figures(account, None)
+            .unwrap()
+            .1
+            .account
+            .balance
+        {
             Figure::Exact(money) => money.minor(),
             Figure::TooLarge(_) => panic!("too large"),
         }
@@ -227,7 +259,14 @@ mod tests {
         ledger
             .read(|conn| {
                 let mut rows = Vec::new();
-                for table in ["accounts", "transactions", "imports", "csv_mappings"] {
+                for table in [
+                    "accounts",
+                    "transactions",
+                    "imports",
+                    "csv_mappings",
+                    "transfers",
+                    "dismissed_transfers",
+                ] {
                     let mut statement =
                         conn.prepare(&format!("SELECT * FROM {table} ORDER BY 1"))?;
                     let columns = statement.column_count();
@@ -331,6 +370,8 @@ mod tests {
                 categorised: 1,
                 bank_ids: 0,
                 later_import_skipped_lines: false,
+                transfers: 0,
+                other_sides: 0,
             }
         );
 
@@ -488,10 +529,21 @@ mod tests {
         let costa = |id| vec![line(1, -450, "Costa", id)];
         let a = import(ledger, account, costa(None)).import;
         let elsewhere = Ledger::open(&app.path).unwrap();
-        let changes: [&dyn Fn(); 2] = [
+        let joint = create_account(ledger, "Joint", "GBP");
+        import(ledger, joint, vec![line(1, 450, "Joint", None)]);
+        let changes: [&dyn Fn(); 4] = [
             &|| categorise(&elsewhere, stored(&elsewhere, account)[0].id),
             &|| {
                 import(&elsewhere, account, costa(Some("P")));
+            },
+            &|| {
+                let costa = stored(&elsewhere, account)[0].id;
+                elsewhere.mark_transfer(costa, None).unwrap();
+            },
+            &|| {
+                let costa = stored(&elsewhere, account)[0].id;
+                let joint = stored(&elsewhere, joint)[0].id;
+                elsewhere.link_transfer(costa, joint).unwrap();
             },
         ];
         for change in changes {
@@ -508,6 +560,119 @@ mod tests {
             assert_eq!(everything(ledger), before);
         }
         undo(ledger, account, a);
+    }
+
+    fn rows_in(ledger: &Ledger, table: &str) -> i64 {
+        ledger
+            .read(|conn| {
+                let count = format!("SELECT count(*) FROM {table}");
+                Ok(conn.query_row(&count, [], |row| row.get(0))?)
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn undoing_the_import_of_one_side_leaves_the_other_naming_the_account_it_went_into() {
+        for out_goes_first in [true, false] {
+            let ledger = Ledger::open_in_memory().unwrap();
+            let everyday = create_account(&ledger, "Everyday", "GBP");
+            let card = create_account(&ledger, "Card", "GBP");
+            let payment = line(4, -10_000, "Card payment", None);
+            let received = line(7, 10_000, "Payment received", None);
+            let mut sides = [(everyday, payment), (card, received)].map(|(account, line)| {
+                let import = import(&ledger, account, vec![line]).import;
+                (account, import, stored(&ledger, account)[0].id)
+            });
+            ledger.link_transfer(sides[0].2, sides[1].2).unwrap();
+            if !out_goes_first {
+                sides.reverse();
+            }
+            let [(gone_from, gone, _), (left_in, left, stays)] = sides;
+            let undo_gone = effect(&ledger, gone_from, gone);
+            assert_eq!((undo_gone.transfers(), undo_gone.other_sides()), (1, 1));
+
+            undo(&ledger, gone_from, gone);
+
+            let side = stored(&ledger, left_in)[0].clone();
+            assert_eq!(side.id, stays);
+            assert_eq!(side.category, None);
+            let transfer = side.transfer.unwrap();
+            assert_eq!(transfer.other_account, Some(gone_from));
+            assert_eq!(transfer.other_side, None);
+            assert_every_transfer_is_sound(&ledger);
+
+            let undo_left = effect(&ledger, left_in, left);
+            assert_eq!((undo_left.transfers(), undo_left.other_sides()), (1, 0));
+            undo(&ledger, left_in, left);
+            assert_every_transfer_is_sound(&ledger);
+            assert_eq!(rows_in(&ledger, "transfers"), 0);
+        }
+    }
+
+    #[test]
+    fn an_undo_forgets_the_dismissed_pairs_of_the_transactions_that_go() {
+        for undo_money_in in [true, false] {
+            let ledger = Ledger::open_in_memory().unwrap();
+            let everyday = create_account(&ledger, "Everyday", "GBP");
+            let card = create_account(&ledger, "Card", "GBP");
+            let payment = vec![line(4, -10_000, "Card payment", None)];
+            let received = vec![line(7, 10_000, "Payment received", None)];
+            let out = import(&ledger, everyday, payment.clone()).import;
+            let into = import(&ledger, card, received.clone()).import;
+            let pairs = || -> Vec<_> {
+                let suggested = ledger.suggested_transfers().unwrap().1;
+                suggested
+                    .iter()
+                    .map(|pair| (pair.money_out.id, pair.money_in.id))
+                    .collect()
+            };
+            let (money_out, money_in) = pairs()[0];
+            ledger
+                .dismiss_suggested_transfer(money_out, money_in)
+                .unwrap();
+            assert_eq!(pairs(), []);
+
+            if undo_money_in {
+                undo(&ledger, card, into);
+                import(&ledger, card, received);
+            } else {
+                undo(&ledger, everyday, out);
+                import(&ledger, everyday, payment);
+            }
+
+            assert_eq!(rows_in(&ledger, "dismissed_transfers"), 0);
+            assert_eq!(pairs().len(), 1);
+        }
+    }
+
+    #[test]
+    fn importing_never_links_and_a_matched_line_leaves_its_transfer_alone() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let everyday = create_account(&ledger, "Everyday", "GBP");
+        let card = create_account(&ledger, "Card", "GBP");
+        let payment = |id| vec![line(4, -10_000, "Card payment", id)];
+        import(&ledger, everyday, payment(None));
+        let marked = stored(&ledger, everyday)[0].id;
+        ledger.mark_transfer(marked, Some(card)).unwrap();
+        let before = stored(&ledger, everyday)[0].transfer;
+        let received = line(4, 10_000, "Payment received", None);
+
+        import(&ledger, card, vec![received]);
+
+        assert_eq!(stored(&ledger, everyday)[0].transfer, before);
+        assert_eq!(stored(&ledger, card)[0].transfer, None);
+        assert_eq!(ledger.suggested_transfers().unwrap().1.len(), 1);
+
+        let again = import(&ledger, everyday, payment(Some("P")));
+        assert_eq!((again.added(), again.skipped()), (0, 1));
+        assert_eq!(prints(&ledger, everyday)[0].1, some("P"));
+        assert_eq!(stored(&ledger, everyday)[0].transfer, before);
+
+        let other_side = stored(&ledger, card)[0].id;
+        ledger.link_transfer(marked, other_side).unwrap();
+        let linked = stored(&ledger, everyday)[0].transfer;
+        import(&ledger, everyday, payment(Some("P")));
+        assert_eq!(stored(&ledger, everyday)[0].transfer, linked);
     }
 
     #[test]
@@ -604,7 +769,10 @@ mod tests {
         undo(&ledger, joint, mistaken);
 
         assert_eq!(last_imported(&ledger), Some(everyday));
-        assert_eq!(ledger.account_figures(joint).unwrap().1.last_import, None);
+        assert_eq!(
+            ledger.account_figures(joint, None).unwrap().1.last_import,
+            None
+        );
         let (_, start) = ledger.import_start().unwrap();
         assert_eq!(start.csv_mappings.get(&joint), Some(&mapping()));
         assert_eq!(start.accounts.len(), 2);
@@ -769,7 +937,7 @@ mod tests {
     #[test]
     fn an_undo_finds_its_rows_through_indexes() {
         let ledger = Ledger::open_in_memory().unwrap();
-        for sql in UNDO {
+        for sql in TAKE_BACK {
             let plan: Vec<String> = ledger
                 .read(|conn| {
                     let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
@@ -779,7 +947,8 @@ mod tests {
                 .unwrap();
             assert!(!plan.is_empty());
             assert!(
-                plan.iter().all(|step| step.starts_with("SEARCH")),
+                plan.iter()
+                    .all(|step| step.starts_with("SEARCH") || step.contains("SUBQUERY")),
                 "{sql}: {plan:?}"
             );
         }

@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use rusqlite::Connection;
 use rusqlite::types::{Type, Value};
-use stacktite_core::{Currency, Date};
+use stacktite_core::{Currency, Date, MonthRange};
 
 use crate::accounts::{exact_sum, read_sum};
 use crate::{AccountId, CategoryId, Figure, Ledger, Result, Revision, TransactionCursor};
@@ -66,6 +66,15 @@ impl Period {
 
     pub fn last(&self) -> Date {
         self.last
+    }
+}
+
+impl From<MonthRange> for Period {
+    fn from(months: MonthRange) -> Self {
+        Period {
+            first: months.first().first_day(),
+            last: months.last().last_day(),
+        }
     }
 }
 
@@ -168,7 +177,7 @@ impl MatchingRows {
         }
         match filter.category {
             Some(CategoryFilter::Uncategorised) => {
-                rows.require("t.category_id IS NULL".to_owned());
+                rows.require("t.category_id IS NULL AND t.transfer_id IS NULL".to_owned());
             }
             Some(CategoryFilter::In(category)) => {
                 let category = rows.bind(category.0);
@@ -192,10 +201,16 @@ impl MatchingRows {
         self.conditions.push(condition);
     }
 
-    pub(crate) fn source(&self) -> String {
-        let mut clause = "FROM transactions AS t
-         CROSS JOIN accounts AS a ON a.id = t.account_id"
-            .to_owned();
+    fn source(&self) -> String {
+        self.source_with("")
+    }
+
+    pub(crate) fn source_with(&self, joins: &str) -> String {
+        let mut clause = format!(
+            "FROM transactions AS t
+         CROSS JOIN accounts AS a ON a.id = t.account_id
+         {joins}"
+        );
         if !self.conditions.is_empty() {
             clause.push_str("\n         WHERE ");
             clause.push_str(&self.conditions.join(" AND "));
@@ -381,6 +396,8 @@ mod tests {
             if random.below(3) > 0 {
                 let category = categories[random.below(3)].id;
                 ledger.set_transaction_category(id, Some(category)).unwrap();
+            } else if random.below(3) == 0 {
+                ledger.mark_transfer(id, None).unwrap();
             }
         }
         let everything = every_page(ledger, &TransactionFilter::everything(), 500);
@@ -398,7 +415,7 @@ mod tests {
                     None,
                     Some(CategoryFilter::Uncategorised),
                     Some(CategoryFilter::In(categories[0].id)),
-                    Some(CategoryFilter::In(categories[9].id)),
+                    Some(CategoryFilter::In(categories[8].id)),
                 ] {
                     for (text, matches) in SEARCHES {
                         let filter = TransactionFilter {
@@ -417,7 +434,9 @@ mod tests {
                             })
                             .filter(|t| match category {
                                 None => true,
-                                Some(CategoryFilter::Uncategorised) => t.category.is_none(),
+                                Some(CategoryFilter::Uncategorised) => {
+                                    t.category.is_none() && t.transfer.is_none()
+                                }
                                 Some(CategoryFilter::In(category)) => t.category == Some(category),
                             })
                             .filter(|t| matches(t))

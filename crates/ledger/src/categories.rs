@@ -3,6 +3,7 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction};
 use stacktite_core::{Category, CategoryName, Swatch};
 
 use crate::accounts::name_key;
+use crate::transfers::is_transfer;
 use crate::{Error, Ledger, Result, Revision, TransactionId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -85,6 +86,9 @@ impl Ledger {
         self.write(|tx| {
             if let Some(category) = category {
                 category_name(tx, category)?;
+                if is_transfer(tx, transaction)? {
+                    return Err(Error::TransferHasNoCategory);
+                }
             }
             let changed = tx.execute(
                 "UPDATE transactions SET category_id = ?1 WHERE id = ?2",
@@ -239,7 +243,6 @@ mod tests {
                 ("Other".to_owned(), 6),
                 ("Rent or mortgage".to_owned(), 7),
                 ("Shopping".to_owned(), 8),
-                ("Transfers".to_owned(), 1),
                 ("Transport".to_owned(), 2),
             ]
         );
@@ -257,7 +260,7 @@ mod tests {
 
         let reopened = Ledger::open(&file.path).unwrap();
         let names: Vec<String> = listed(&reopened).into_iter().map(|(n, _)| n).collect();
-        assert_eq!(names.len(), 9);
+        assert_eq!(names.len(), 8);
         assert!(!names.contains(&"Other".to_owned()));
     }
 
@@ -324,7 +327,7 @@ mod tests {
                 "{duplicate:?}: {err:?}"
             );
         }
-        assert_eq!(listed(&ledger).len(), 10);
+        assert_eq!(listed(&ledger).len(), 9);
         let err = ledger.create_category(&name("GROCERIES")).unwrap_err();
         assert_eq!(
             err.to_string(),
@@ -452,7 +455,7 @@ mod tests {
             "the category \"Groceries\" is used by 3 transactions, so it can't be deleted \
              until they are moved to another category or their category is cleared"
         );
-        assert_eq!(listed(&ledger).len(), 10);
+        assert_eq!(listed(&ledger).len(), 9);
 
         ledger.set_transaction_category(ids[0], None).unwrap();
         ledger.set_transaction_category(ids[1], None).unwrap();
@@ -464,7 +467,7 @@ mod tests {
         );
         ledger.set_transaction_category(ids[2], None).unwrap();
         ledger.delete_category(groceries).unwrap();
-        assert_eq!(listed(&ledger).len(), 9);
+        assert_eq!(listed(&ledger).len(), 8);
     }
 
     #[test]
@@ -498,7 +501,7 @@ mod tests {
         mcp.create_category(&name("Pets")).unwrap();
 
         assert_ne!(app.ledger.revision().unwrap(), before);
-        assert_eq!(listed(&app.ledger).len(), 11);
+        assert_eq!(listed(&app.ledger).len(), 10);
     }
 
     #[test]

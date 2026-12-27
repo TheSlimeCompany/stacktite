@@ -779,6 +779,21 @@ fn what_goes(effect: &UndoEffect) -> String {
     if effect.later_import_skipped_lines() {
         goes.push("That includes any a later import skipped as already here.".to_owned());
     }
+    if let Some(transfers) = transfers_among(effect.transactions(), effect.transfers()) {
+        goes.push(match (effect.transfers(), effect.other_sides()) {
+            (_, 0) => format!("{transfers}."),
+            (1, _) => {
+                format!("{transfers}, and its other side in another account stays a transfer.")
+            }
+            (_, 1) => {
+                format!("{transfers}, and 1 other side in another account stays a transfer.")
+            }
+            (_, sides) => format!(
+                "{transfers}, and {} other sides in other accounts stay transfers.",
+                number(sides)
+            ),
+        });
+    }
     match (effect.transactions(), bank_ids) {
         (0, 0) => goes.push("Everything it added is already gone.".to_owned()),
         (_, 0) => {}
@@ -797,23 +812,41 @@ fn what_goes(effect: &UndoEffect) -> String {
     goes.join(" ")
 }
 
+pub(super) fn transfers_among(transactions: usize, transfers: usize) -> Option<String> {
+    match transfers {
+        0 => None,
+        _ if transactions == 1 => Some("The transaction is a transfer".to_owned()),
+        all if all == transactions => Some("All of the transactions are transfers".to_owned()),
+        1 => Some("1 of the transactions is a transfer".to_owned()),
+        some => Some(format!(
+            "{} of the transactions are transfers",
+            number(some)
+        )),
+    }
+}
+
 fn way_back(effect: &UndoEffect) -> String {
     let files = if effect.later_import_skipped_lines() {
         "files"
     } else {
         "file"
     };
-    match (effect.transactions(), effect.categorised()) {
-        (_, 0) => format!("It can\u{2019}t be undone, except by importing the {files} again."),
-        (1, _) => format!(
-            "It can\u{2019}t be undone. Importing the {files} again brings it back, but without \
-             its category."
-        ),
-        _ => format!(
-            "It can\u{2019}t be undone. Importing the {files} again brings them back, but without \
-             their categories."
-        ),
-    }
+    let one = effect.transactions() == 1;
+    let lost = match (effect.categorised() > 0, effect.transfers() > 0, one) {
+        (false, false, _) => {
+            return format!("It can\u{2019}t be undone, except by importing the {files} again.");
+        }
+        (true, false, true) => "its category",
+        (true, false, false) => "their categories",
+        (false, true, true) => "its transfer mark",
+        (false, true, false) => "their transfer marks",
+        (true, true, _) => "their categories or transfer marks",
+    };
+    let them = if one { "it" } else { "them" };
+    format!(
+        "It can\u{2019}t be undone. Importing the {files} again brings {them} back, but without \
+         {lost}."
+    )
 }
 
 #[cfg(test)]
@@ -833,6 +866,17 @@ mod tests {
     }
 
     fn import(ledger: &Ledger, into: AccountId, name: &str, lines: Range<usize>, ids: bool) {
+        import_of(-100, ledger, into, name, lines, ids);
+    }
+
+    fn import_of(
+        minor: i64,
+        ledger: &Ledger,
+        into: AccountId,
+        name: &str,
+        lines: Range<usize>,
+        ids: bool,
+    ) {
         let gbp = Currency::new("GBP").unwrap();
         let prints = lines
             .clone()
@@ -841,7 +885,7 @@ mod tests {
         let lines = lines
             .map(|n| StatementLine {
                 posted: Date::new(2026, 12, u8::try_from(n % 28 + 1).unwrap()).unwrap(),
-                amount: Money::from_minor(-100, gbp),
+                amount: Money::from_minor(minor, gbp),
                 payee: "Corner Shop".to_owned(),
                 memo: None,
                 bank_transaction_id: ids.then(|| format!("T{n}")),
@@ -930,6 +974,91 @@ mod tests {
                 "This removes the 2 transactions it added. It also takes off the bank\u{2019}s id \
                  it saved on 1 other.\n{again}"
             )
+        );
+    }
+
+    fn body_with_transfers(added: usize, marked: usize, linked: usize) -> String {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let everyday = account(&ledger);
+        let gbp = Currency::new("GBP").unwrap();
+        let card = Account::new("Card", AccountKind::CreditCard, gbp, None).unwrap();
+        let card = ledger.create_account(&card).unwrap();
+        import(&ledger, everyday, "nov.csv", 0..added, false);
+        import_of(100, &ledger, card, "card.csv", 0..added, false);
+        let rows = |account| {
+            let filter = TransactionFilter::account(account);
+            let (_, page) = ledger
+                .list_transactions(&filter, None, MAX_PAGE_SIZE)
+                .unwrap();
+            page.transactions
+        };
+        for (n, (out, into)) in rows(everyday).iter().zip(rows(card)).enumerate() {
+            if n < linked {
+                ledger.link_transfer(out.id, into.id).unwrap();
+            } else if n < linked + marked {
+                ledger.mark_transfer(out.id, None).unwrap();
+            }
+        }
+        let row = &listed(&ledger, everyday).rows[0];
+        question(&row.file_name, &row.undo).body.to_string()
+    }
+
+    #[test]
+    fn the_question_counts_the_transfers_that_go_and_the_sides_that_stay() {
+        let said = |added, marked, linked| {
+            let body = body_with_transfers(added, marked, linked);
+            let (goes, way_back) = body.split_once('\n').unwrap();
+            let marks = if added == 1 {
+                "brings it back, but without its transfer mark."
+            } else {
+                "brings them back, but without their transfer marks."
+            };
+            assert!(way_back.ends_with(marks), "{way_back}");
+            let (_, transfers) = goes.split_once("it added. ").unwrap();
+            transfers.to_owned()
+        };
+        assert_eq!(said(1, 1, 0), "The transaction is a transfer.");
+        assert_eq!(
+            said(1, 0, 1),
+            "The transaction is a transfer, and its other side in another account stays a \
+             transfer."
+        );
+        assert_eq!(said(3, 1, 0), "1 of the transactions is a transfer.");
+        assert_eq!(
+            said(3, 0, 1),
+            "1 of the transactions is a transfer, and its other side in another account stays a \
+             transfer."
+        );
+        assert_eq!(said(3, 2, 0), "2 of the transactions are transfers.");
+        assert_eq!(
+            said(3, 1, 1),
+            "2 of the transactions are transfers, and 1 other side in another account stays a \
+             transfer."
+        );
+        assert_eq!(
+            said(4, 1, 2),
+            "3 of the transactions are transfers, and 2 other sides in other accounts stay \
+             transfers."
+        );
+        assert_eq!(said(2, 2, 0), "All of the transactions are transfers.");
+        assert!(!body_with_transfers(3, 0, 0).contains("transfer"));
+    }
+
+    #[test]
+    fn the_question_says_when_categories_and_transfer_marks_are_both_lost() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let account = account(&ledger);
+        import(&ledger, account, "nov.csv", 0..2, false);
+        categorise(&ledger, account, 2);
+        let filter = TransactionFilter::account(account);
+        let (_, page) = ledger.list_transactions(&filter, None, 1).unwrap();
+        ledger.mark_transfer(page.transactions[0].id, None).unwrap();
+        let row = &listed(&ledger, account).rows[0];
+        assert_eq!(
+            question(&row.file_name, &row.undo).body,
+            "This removes the 2 transactions it added, 1 with a category. 1 of the transactions \
+             is a transfer.\nIt can\u{2019}t be undone. Importing the file again brings them \
+             back, but without their categories or transfer marks."
         );
     }
 

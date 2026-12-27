@@ -19,6 +19,7 @@ pub enum Icon {
     Close,
     ChevronDown,
     ChevronLeft,
+    ChevronRight,
     Transfer,
     WindowClose,
     WindowMinimise,
@@ -27,7 +28,7 @@ pub enum Icon {
 
 impl Icon {
     #[cfg(test)]
-    const ALL: [Icon; 21] = [
+    const ALL: [Icon; 22] = [
         Icon::Mark,
         Icon::Home,
         Icon::Ledger,
@@ -45,6 +46,7 @@ impl Icon {
         Icon::Close,
         Icon::ChevronDown,
         Icon::ChevronLeft,
+        Icon::ChevronRight,
         Icon::Transfer,
         Icon::WindowClose,
         Icon::WindowMinimise,
@@ -70,6 +72,7 @@ impl Icon {
             Icon::Close => include_bytes!("../assets/icons/close.svg"),
             Icon::ChevronDown => include_bytes!("../assets/icons/chevron-down.svg"),
             Icon::ChevronLeft => include_bytes!("../assets/icons/chevron-left.svg"),
+            Icon::ChevronRight => include_bytes!("../assets/icons/chevron-right.svg"),
             Icon::Transfer => include_bytes!("../assets/icons/transfer.svg"),
             Icon::WindowClose => include_bytes!("../assets/icons/window-close.svg"),
             Icon::WindowMinimise => include_bytes!("../assets/icons/window-minimise.svg"),

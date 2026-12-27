@@ -3,6 +3,7 @@ mod category;
 mod csv_mapping;
 mod date;
 mod money;
+mod month;
 mod name;
 mod statement;
 mod transaction;
@@ -14,5 +15,6 @@ pub use csv_mapping::{
 };
 pub use date::{Date, DateError};
 pub use money::{Currency, CurrencyError, Money, MoneyError, ParseAmountError};
+pub use month::{Month, MonthError, MonthRange};
 pub use statement::{Fingerprint, Statement, StatementAccount, StatementError, StatementLine};
 pub use transaction::Transaction;
