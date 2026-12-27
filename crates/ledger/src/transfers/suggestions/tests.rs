@@ -242,11 +242,19 @@ fn a_dismissed_pair_stays_away_until_it_is_restored() {
     let into = add(&ledger, card, "2026-12-07", 10_000);
     let before = everything(&ledger);
 
-    ledger.dismiss_suggested_transfer(out, into).unwrap();
+    let change = ledger.dismiss_suggested_transfer(out, into).unwrap();
+    assert!(!change.is_empty());
     assert_eq!(pairs(&ledger), []);
     let dismissed = everything(&ledger);
-    ledger.dismiss_suggested_transfer(out, into).unwrap();
+    let again = ledger.dismiss_suggested_transfer(out, into).unwrap();
+    assert!(again.is_empty());
     assert_eq!(everything(&ledger), dismissed);
+
+    ledger.undo_change(&change).unwrap();
+    assert_eq!(everything(&ledger), before);
+    assert_eq!(pairs(&ledger), [(out, into)]);
+    let undone = ledger.undo_change(&change);
+    assert!(matches!(undone, Err(Error::ChangeOutdated)), "{undone:?}");
 
     for _ in 0..2 {
         ledger.restore_suggested_transfer(out, into).unwrap();

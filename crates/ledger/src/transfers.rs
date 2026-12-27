@@ -34,8 +34,8 @@ pub(crate) struct StoredTransfer {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Pair {
-    money_out: TransactionId,
-    money_in: TransactionId,
+    pub(crate) money_out: TransactionId,
+    pub(crate) money_in: TransactionId,
 }
 
 #[derive(Clone, Copy)]

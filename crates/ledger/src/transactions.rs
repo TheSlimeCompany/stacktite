@@ -198,11 +198,11 @@ pub(crate) fn page_query(
     (sql, rows.values)
 }
 
-const STORED_COLUMNS: &str = "t.id, t.account_id, t.posted, t.amount_minor, a.currency,
+pub(crate) const STORED_COLUMNS: &str = "t.id, t.account_id, t.posted, t.amount_minor, a.currency,
                 t.payee, t.memo, t.fingerprint, t.bank_transaction_id, t.category_id,
                 t.transfer_id, coalesce(o.account_id, f.other_account_id), o.id";
 
-const OTHER_SIDE: &str = "LEFT JOIN transactions AS o
+pub(crate) const OTHER_SIDE: &str = "LEFT JOIN transactions AS o
              ON o.transfer_id = t.transfer_id AND o.id <> t.id
          LEFT JOIN transfers AS f ON f.id = t.transfer_id";
 
@@ -220,7 +220,7 @@ pub(crate) fn find_transaction(conn: &Connection, id: TransactionId) -> Result<S
         .ok_or(Error::UnknownTransaction(id))
 }
 
-fn stored_transaction(row: &Row<'_>) -> rusqlite::Result<StoredTransaction> {
+pub(crate) fn stored_transaction(row: &Row<'_>) -> rusqlite::Result<StoredTransaction> {
     let invalid = |column: usize, error: Box<dyn std::error::Error + Send + Sync>| {
         rusqlite::Error::FromSqlConversionFailure(column, Type::Text, error)
     };

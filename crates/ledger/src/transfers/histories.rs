@@ -467,11 +467,13 @@ fn check_a_random_history(seed: u64, steps: usize, succeeded: &mut BTreeMap<&str
                     (likely && model.link(out, into), happened)
                 } else {
                     let result = ledger.dismiss_suggested_transfer(out, into);
+                    let happened = result.is_ok();
+                    change = result.ok().map(|change| (change, Vec::new()));
                     let allowed = likely || model.dismissed.contains(&(out, into));
                     if allowed {
                         model.dismissed.insert((out, into));
                     }
-                    (allowed, result.is_ok())
+                    (allowed, happened)
                 }
             }
             "restore" => {

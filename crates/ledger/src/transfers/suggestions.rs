@@ -1,9 +1,10 @@
 use std::cmp::Reverse;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use rusqlite::{Connection, Transaction, params};
 
 use super::{Pair, link};
+use crate::changes::{Besides, changing};
 use crate::transactions::find_transaction;
 use crate::{Change, Error, Ledger, Result, Revision, StoredTransaction, TransactionId};
 
@@ -20,12 +21,7 @@ impl Ledger {
         self.read_with_revision(|conn| {
             chosen_pairs(conn)?
                 .into_iter()
-                .map(|pair| {
-                    Ok(SuggestedTransfer {
-                        money_out: find_transaction(conn, pair.money_out)?,
-                        money_in: find_transaction(conn, pair.money_in)?,
-                    })
-                })
+                .map(|likely| find_suggested(conn, likely.pair))
                 .collect()
         })
     }
@@ -51,20 +47,22 @@ impl Ledger {
         &self,
         money_out: TransactionId,
         money_in: TransactionId,
-    ) -> Result<()> {
+    ) -> Result<Change> {
         self.write(|tx| {
             let pair = Pair {
                 money_out,
                 money_in,
             };
-            if is_dismissed(tx, pair)? {
-                return Ok(());
-            }
-            if !is_likely(tx, pair)? {
+            if !is_dismissed(tx, pair)? && !is_likely(tx, pair)? {
                 return Err(Error::SuggestedChanged);
             }
-            dismiss(tx, pair)?;
-            Ok(())
+            changing(tx, &BTreeSet::new(), || {
+                let added = dismiss(tx, pair)?;
+                Ok(Besides {
+                    dismissed: added.then_some(pair).into_iter().collect(),
+                    ..Besides::default()
+                })
+            })
         })
     }
 
@@ -85,13 +83,22 @@ impl Ledger {
     }
 }
 
-struct LikelyPair {
-    pair: Pair,
-    out_day: i64,
-    in_day: i64,
+pub(crate) struct LikelyPair {
+    pub(crate) pair: Pair,
+    pub(crate) out_day: i64,
+    pub(crate) in_day: i64,
+    pub(crate) out_uncategorised: bool,
+    pub(crate) in_uncategorised: bool,
 }
 
-fn chosen_pairs(conn: &Connection) -> Result<Vec<Pair>> {
+pub(crate) fn find_suggested(conn: &Connection, pair: Pair) -> Result<SuggestedTransfer> {
+    Ok(SuggestedTransfer {
+        money_out: find_transaction(conn, pair.money_out)?,
+        money_in: find_transaction(conn, pair.money_in)?,
+    })
+}
+
+pub(crate) fn chosen_pairs(conn: &Connection) -> Result<Vec<LikelyPair>> {
     let mut statement = conn.prepare(&likely_pairs(""))?;
     let rows = statement.query_map([], |row| {
         Ok(LikelyPair {
@@ -101,6 +108,8 @@ fn chosen_pairs(conn: &Connection) -> Result<Vec<Pair>> {
             },
             out_day: row.get(2)?,
             in_day: row.get(3)?,
+            out_uncategorised: row.get(4)?,
+            in_uncategorised: row.get(5)?,
         })
     })?;
     let mut likely = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -124,7 +133,7 @@ fn chosen_pairs(conn: &Connection) -> Result<Vec<Pair>> {
     likely.sort_unstable_by_key(|likely| {
         Reverse((likely.out_day.max(likely.in_day), likely.pair.money_out))
     });
-    Ok(likely.into_iter().map(|likely| likely.pair).collect())
+    Ok(likely)
 }
 
 fn is_likely(conn: &Connection, pair: Pair) -> Result<bool> {
@@ -148,7 +157,9 @@ fn likely_pairs(only: &str) -> String {
         )
     };
     format!(
-        "SELECT o.id, i.id, unixepoch(o.posted) / 86400, unixepoch(i.posted) / 86400
+        "SELECT o.id, i.id, unixepoch(o.posted) / 86400, unixepoch(i.posted) / 86400,
+                o.category_id IS NULL AND o.transfer_id IS NULL,
+                i.category_id IS NULL AND i.transfer_id IS NULL
          FROM transactions i
          CROSS JOIN transactions o
              ON o.amount_minor = -i.amount_minor

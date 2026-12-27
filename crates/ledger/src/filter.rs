@@ -12,6 +12,8 @@ use stacktite_core::{Currency, Date, MonthRange};
 use crate::accounts::{exact_sum, read_sum};
 use crate::{AccountId, CategoryId, Figure, Ledger, Result, Revision, TransactionCursor};
 
+pub(crate) const UNCATEGORISED: &str = "t.category_id IS NULL AND t.transfer_id IS NULL";
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TransactionFilter {
     pub account: Option<AccountId>,
@@ -177,7 +179,7 @@ impl MatchingRows {
         }
         match filter.category {
             Some(CategoryFilter::Uncategorised) => {
-                rows.require("t.category_id IS NULL AND t.transfer_id IS NULL".to_owned());
+                rows.require(UNCATEGORISED.to_owned());
             }
             Some(CategoryFilter::In(category)) => {
                 let category = rows.bind(category.0);
