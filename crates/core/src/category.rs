@@ -1,5 +1,6 @@
 use std::fmt;
 
+use crate::Money;
 use crate::name::{NameProblem, check_name};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -67,9 +68,45 @@ pub struct Category {
     pub swatch: Swatch,
 }
 
+#[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
+#[error("a monthly target must be more than zero")]
+pub struct TargetNotPositive;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct MonthlyTarget(Money);
+
+impl MonthlyTarget {
+    pub fn new(amount: Money) -> Result<Self, TargetNotPositive> {
+        if amount.minor() <= 0 {
+            return Err(TargetNotPositive);
+        }
+        Ok(Self(amount))
+    }
+
+    pub fn amount(self) -> Money {
+        self.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Currency;
+
+    #[test]
+    fn a_target_is_more_than_zero_in_any_currency() {
+        for code in ["GBP", "JPY", "KWD"] {
+            let currency = Currency::new(code).unwrap();
+            for minor in [1, 45_000, i64::MAX] {
+                let amount = Money::from_minor(minor, currency);
+                assert_eq!(MonthlyTarget::new(amount).unwrap().amount(), amount);
+            }
+            for minor in [0, -1, i64::MIN] {
+                let amount = Money::from_minor(minor, currency);
+                assert_eq!(MonthlyTarget::new(amount), Err(TargetNotPositive));
+            }
+        }
+    }
 
     #[test]
     fn only_swatches_one_to_eight_exist() {

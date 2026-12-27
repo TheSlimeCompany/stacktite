@@ -22,7 +22,7 @@ pub use accounts::{
 };
 pub use app_settings::{ChosenPeriod, LedgerPeriod};
 pub use backup::ExistingFile;
-pub use categories::{CategoryId, StoredCategory, same_category_name};
+pub use categories::{CategoryId, CategoryRows, StoredCategory, same_category_name};
 pub use changes::Change;
 pub use filter::{
     CategoryFilter, MAX_SEARCH_LENGTH, Period, PeriodEndsBeforeItStarts, Search, SearchTooLong,
@@ -95,6 +95,8 @@ pub enum Error {
         }
     )]
     CategoryInUse { name: String, transactions: usize },
+    #[error("the category {name:?} is being deleted, so its transactions can't be moved to it")]
+    MovedToDeletedCategory { name: String },
     #[error("there is no transaction with id {0}")]
     UnknownTransaction(TransactionId),
     #[error(
@@ -529,6 +531,9 @@ mod tests {
             Error::CategoryInUse {
                 name: "Groceries".to_owned(),
                 transactions: 3,
+            },
+            Error::MovedToDeletedCategory {
+                name: "Groceries".to_owned(),
             },
             Error::UnknownTransaction(TransactionId(9)),
             Error::TransactionCurrency {

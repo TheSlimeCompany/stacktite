@@ -1,12 +1,14 @@
 use std::collections::BTreeSet;
 
 use rusqlite::types::Type;
-use rusqlite::{Connection, OptionalExtension, Row, Transaction};
-use stacktite_core::{Category, CategoryName, Swatch};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+use stacktite_core::{Category, CategoryName, Currency, Money, MonthlyTarget, Swatch};
 
 use crate::accounts::name_key;
 use crate::changes::{Besides, Marks, changing, find_marks, set_marks};
-use crate::{Change, Error, Ledger, Result, Revision, TransactionId};
+use crate::{Change, Error, Ledger, Period, Result, Revision, TransactionId};
+
+const CATEGORY_COLUMNS: &str = "c.id, c.name, c.swatch, c.target_minor, c.target_currency";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CategoryId(pub(crate) i64);
@@ -21,6 +23,13 @@ impl std::fmt::Display for CategoryId {
 pub struct StoredCategory {
     pub id: CategoryId,
     pub category: Category,
+    pub target: Option<MonthlyTarget>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CategoryRows {
+    pub stored: StoredCategory,
+    pub transactions: usize,
 }
 
 pub fn same_category_name(a: &CategoryName, b: &CategoryName) -> bool {
@@ -34,29 +43,117 @@ impl Ledger {
 
     pub fn list_categories(&self) -> Result<(Revision, Vec<StoredCategory>)> {
         self.read_with_revision(|conn: &Connection| {
-            let mut statement =
-                conn.prepare("SELECT id, name, swatch FROM categories ORDER BY name_key, id")?;
+            let mut statement = conn.prepare(&format!(
+                "SELECT {CATEGORY_COLUMNS} FROM categories AS c ORDER BY c.name_key, c.id"
+            ))?;
             let rows = statement.query_map([], stored_category)?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub fn list_category_rows(&self, period: Period) -> Result<(Revision, Vec<CategoryRows>)> {
+        let first = period.first().to_iso_string();
+        let last = period.last().to_iso_string();
+        self.read_with_revision(|conn: &Connection| {
+            let mut statement = conn.prepare(&format!(
+                "SELECT {CATEGORY_COLUMNS}, count(t.id)
+                 FROM categories AS c
+                 LEFT JOIN transactions AS t
+                     ON t.category_id = c.id AND t.posted >= ?1 AND t.posted <= ?2
+                 GROUP BY c.id
+                 ORDER BY c.name_key, c.id"
+            ))?;
+            let rows = statement.query_map([&first, &last], |row| {
+                let transactions: i64 = row.get(5)?;
+                Ok(CategoryRows {
+                    stored: stored_category(row)?,
+                    transactions: usize::try_from(transactions).unwrap_or(usize::MAX),
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub fn rename_category(&self, id: CategoryId, name: &CategoryName) -> Result<()> {
+        self.write(|tx| {
+            category_name(tx, id)?;
+            let key = free_name_key(tx, name, Some(id))?;
+            tx.execute(
+                "UPDATE categories SET name = ?2, name_key = ?3 WHERE id = ?1",
+                params![id.0, name.as_str(), key],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn set_category_target(&self, id: CategoryId, target: Option<MonthlyTarget>) -> Result<()> {
+        let amount = target.map(MonthlyTarget::amount);
+        self.write(|tx| {
+            category_name(tx, id)?;
+            tx.execute(
+                "UPDATE categories SET target_minor = ?2, target_currency = ?3 WHERE id = ?1",
+                params![
+                    id.0,
+                    amount.map(|amount| amount.minor()),
+                    amount.map(|amount| amount.currency().code().to_owned()),
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn move_category_rows(&self, from: CategoryId, to: Option<CategoryId>) -> Result<Change> {
+        self.write(|tx| {
+            category_name(tx, from)?;
+            if let Some(to) = to {
+                category_name(tx, to)?;
+            }
+            let transactions = if to == Some(from) {
+                BTreeSet::new()
+            } else {
+                transactions_in(tx, from)?
+            };
+            changing(tx, &transactions, || {
+                move_rows(tx, from, to)?;
+                Ok(Besides::default())
+            })
         })
     }
 
     pub fn delete_category(&self, id: CategoryId) -> Result<()> {
         self.write(|tx| {
             let name = category_name(tx, id)?;
+            if delete_if_unused(tx, id)? {
+                return Ok(());
+            }
             let used: i64 = tx.query_row(
                 "SELECT count(*) FROM transactions WHERE category_id = ?1",
                 [id.0],
                 |row| row.get(0),
             )?;
-            if used > 0 {
-                return Err(Error::CategoryInUse {
-                    name,
-                    transactions: usize::try_from(used).unwrap_or(usize::MAX),
-                });
+            Err(Error::CategoryInUse {
+                name,
+                transactions: usize::try_from(used).unwrap_or(usize::MAX),
+            })
+        })
+    }
+
+    pub fn delete_category_moving_rows(
+        &self,
+        id: CategoryId,
+        to: Option<CategoryId>,
+    ) -> Result<usize> {
+        self.write(|tx| {
+            let name = category_name(tx, id)?;
+            if let Some(to) = to {
+                category_name(tx, to)?;
             }
+            if to == Some(id) {
+                return Err(Error::MovedToDeletedCategory { name });
+            }
+            let moved = move_rows(tx, id, to)?;
             tx.execute("DELETE FROM categories WHERE id = ?1", [id.0])?;
-            Ok(())
+            Ok(moved)
         })
     }
 
@@ -90,7 +187,7 @@ impl Ledger {
             let change = changing(tx, &transactions, || {
                 assign(tx, &transactions, Some(created.id))?;
                 Ok(Besides {
-                    created: Some(created.id),
+                    created: Some(created.clone()),
                     ..Besides::default()
                 })
             })?;
@@ -100,17 +197,11 @@ impl Ledger {
 }
 
 fn insert_category(tx: &Transaction<'_>, name: &CategoryName) -> Result<StoredCategory> {
-    let key = name_key(name.as_str());
-    if let Some(existing) = name_taken(tx, &key)? {
-        return Err(Error::DuplicateCategoryName {
-            name: name.as_str().to_owned(),
-            existing,
-        });
-    }
+    let key = free_name_key(tx, name, None)?;
     let swatch = next_swatch(tx)?;
     tx.execute(
         "INSERT INTO categories (name, name_key, swatch) VALUES (?1, ?2, ?3)",
-        rusqlite::params![name.as_str(), key, swatch.number()],
+        params![name.as_str(), key, swatch.number()],
     )?;
     Ok(StoredCategory {
         id: CategoryId(tx.last_insert_rowid()),
@@ -118,7 +209,31 @@ fn insert_category(tx: &Transaction<'_>, name: &CategoryName) -> Result<StoredCa
             name: name.clone(),
             swatch,
         },
+        target: None,
     })
+}
+
+fn transactions_in(tx: &Transaction<'_>, category: CategoryId) -> Result<BTreeSet<TransactionId>> {
+    let mut statement = tx.prepare("SELECT id FROM transactions WHERE category_id = ?1")?;
+    let rows = statement.query_map([category.0], |row| Ok(TransactionId(row.get(0)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn move_rows(tx: &Transaction<'_>, from: CategoryId, to: Option<CategoryId>) -> Result<usize> {
+    Ok(tx.execute(
+        "UPDATE transactions SET category_id = ?2 WHERE category_id = ?1",
+        params![from.0, to.map(|to| to.0)],
+    )?)
+}
+
+pub(crate) fn delete_if_unused(tx: &Transaction<'_>, id: CategoryId) -> Result<bool> {
+    let deleted = tx.execute(
+        "DELETE FROM categories
+         WHERE id = ?1
+           AND NOT EXISTS (SELECT 1 FROM transactions WHERE category_id = ?1)",
+        [id.0],
+    )?;
+    Ok(deleted > 0)
 }
 
 fn without_category(
@@ -154,12 +269,34 @@ fn assign(
     Ok(())
 }
 
-fn name_taken(tx: &Transaction<'_>, key: &str) -> Result<Option<String>> {
-    Ok(tx
+fn free_name_key(
+    tx: &Transaction<'_>,
+    name: &CategoryName,
+    renaming: Option<CategoryId>,
+) -> Result<String> {
+    let key = name_key(name.as_str());
+    let taken: Option<String> = tx
         .query_row(
-            "SELECT name FROM categories WHERE name_key = ?1",
-            [key],
+            "SELECT name FROM categories WHERE name_key = ?1 AND id IS NOT ?2",
+            params![key, renaming.map(|id| id.0)],
             |row| row.get(0),
+        )
+        .optional()?;
+    match taken {
+        Some(existing) => Err(Error::DuplicateCategoryName {
+            name: name.as_str().to_owned(),
+            existing,
+        }),
+        None => Ok(key),
+    }
+}
+
+pub(crate) fn find_category(conn: &Connection, id: CategoryId) -> Result<Option<StoredCategory>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {CATEGORY_COLUMNS} FROM categories AS c WHERE c.id = ?1"),
+            [id.0],
+            stored_category,
         )
         .optional()?)
 }
@@ -197,9 +334,22 @@ fn stored_category(row: &Row<'_>) -> rusqlite::Result<StoredCategory> {
         .ok()
         .and_then(Swatch::new)
         .ok_or_else(|| invalid(2, Type::Integer, format!("no swatch {number}").into()))?;
+    let target = match (
+        row.get::<_, Option<i64>>(3)?,
+        row.get::<_, Option<String>>(4)?,
+    ) {
+        (Some(minor), Some(code)) => {
+            let currency = Currency::new(&code).map_err(|e| invalid(4, Type::Text, e.into()))?;
+            let target = MonthlyTarget::new(Money::from_minor(minor, currency))
+                .map_err(|e| invalid(3, Type::Integer, e.into()))?;
+            Some(target)
+        }
+        _ => None,
+    };
     Ok(StoredCategory {
         id: CategoryId(row.get(0)?),
         category: Category { name, swatch },
+        target,
     })
 }
 
@@ -522,6 +672,236 @@ mod tests {
             matches!(err, Error::UnknownCategory(id) if id == other),
             "{err:?}"
         );
+    }
+
+    fn target(minor: i64, code: &str) -> MonthlyTarget {
+        MonthlyTarget::new(Money::from_minor(minor, Currency::new(code).unwrap())).unwrap()
+    }
+
+    fn stored(ledger: &Ledger, id: CategoryId) -> StoredCategory {
+        ledger
+            .read(|conn| find_category(conn, id))
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_target_can_be_set_changed_and_removed() {
+        let file = TempLedger::new();
+        let groceries = id_of(&file.ledger, "Groceries");
+        assert!(
+            file.ledger
+                .list_categories()
+                .unwrap()
+                .1
+                .iter()
+                .all(|category| category.target.is_none())
+        );
+
+        for wanted in [
+            Some(target(45_000, "GBP")),
+            Some(target(30_000, "JPY")),
+            Some(target(1, "KWD")),
+            Some(target(i64::MAX, "GBP")),
+            None,
+        ] {
+            let before = file.ledger.revision().unwrap();
+            file.ledger.set_category_target(groceries, wanted).unwrap();
+            assert_ne!(file.ledger.revision().unwrap(), before);
+
+            let reopened = Ledger::open(&file.path).unwrap();
+            let (_, categories) = reopened.list_categories().unwrap();
+            for category in categories {
+                let expected = wanted.filter(|_| category.id == groceries);
+                assert_eq!(category.target, expected, "{category:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_renamed_category_keeps_its_id_swatch_target_and_transactions() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let account = account(&ledger);
+        let ids = transactions(&ledger, account, 1);
+        let bills = id_of(&ledger, "Bills");
+        ledger.set_category(&ids, Some(bills)).unwrap();
+        ledger
+            .set_category_target(bills, Some(target(9_000, "GBP")))
+            .unwrap();
+        let before = stored(&ledger, bills);
+
+        ledger
+            .rename_category(bills, &name("  Utilities "))
+            .unwrap();
+
+        let mut expected = before;
+        expected.category.name = name("Utilities");
+        assert_eq!(stored(&ledger, bills), expected);
+        assert_eq!(category_of(&ledger, ids[0]), Some(bills));
+        assert_eq!(listed(&ledger).last().unwrap().0, "Utilities");
+        ledger.create_category(&name("Bills")).unwrap();
+    }
+
+    #[test]
+    fn renaming_refuses_another_categorys_name_but_not_a_new_spelling_of_its_own() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let bills = id_of(&ledger, "Bills");
+        for taken in ["groceries", "GROCERIES", "Eating  out"] {
+            let before = listed(&ledger);
+            let err = ledger.rename_category(bills, &name(taken)).unwrap_err();
+            assert!(
+                matches!(&err, Error::DuplicateCategoryName { name, .. } if name == taken),
+                "{taken:?}: {err:?}"
+            );
+            assert_eq!(listed(&ledger), before);
+        }
+        for own in ["BILLS", "bills", "Bills"] {
+            ledger.rename_category(bills, &name(own)).unwrap();
+            assert_eq!(id_of(&ledger, own), bills);
+        }
+        let refused = ledger.create_category(&name("Bills"));
+        assert!(
+            matches!(refused, Err(Error::DuplicateCategoryName { .. })),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn moving_every_transaction_is_one_change_that_can_be_undone() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let account = account(&ledger);
+        let ids = transactions(&ledger, account, 5);
+        let groceries = id_of(&ledger, "Groceries");
+        let eating_out = id_of(&ledger, "Eating out");
+        ledger.set_category(&ids[..3], Some(groceries)).unwrap();
+        ledger.set_category(&ids[3..4], Some(eating_out)).unwrap();
+        let categories = || {
+            ids.iter()
+                .map(|&id| category_of(&ledger, id))
+                .collect::<Vec<_>>()
+        };
+        let before = categories();
+
+        for to in [Some(eating_out), None] {
+            let change = ledger.move_category_rows(groceries, to).unwrap();
+            assert_eq!(change.transactions().collect::<Vec<_>>(), ids[..3]);
+            assert_eq!(categories(), [to, to, to, Some(eating_out), None]);
+            assert_eq!(listed(&ledger).len(), 9);
+
+            ledger.undo_change(&change).unwrap();
+            assert_eq!(categories(), before);
+        }
+
+        let nowhere = ledger
+            .move_category_rows(groceries, Some(groceries))
+            .unwrap();
+        assert!(nowhere.is_empty());
+        assert_eq!(categories(), before);
+    }
+
+    #[test]
+    fn a_category_in_use_can_be_deleted_as_its_transactions_move_in_one_write() {
+        for clearing in [false, true] {
+            let ledger = Ledger::open_in_memory().unwrap();
+            let account = account(&ledger);
+            let ids = transactions(&ledger, account, 3);
+            let groceries = id_of(&ledger, "Groceries");
+            let to = (!clearing).then(|| id_of(&ledger, "Shopping"));
+            ledger.set_category(&ids[..2], Some(groceries)).unwrap();
+            let commits = ledger.revision().unwrap().own_commits;
+
+            let moved = ledger.delete_category_moving_rows(groceries, to).unwrap();
+
+            assert_eq!(moved, 2);
+            assert_eq!(ledger.revision().unwrap().own_commits, commits + 1);
+            assert_eq!(category_of(&ledger, ids[0]), to);
+            assert_eq!(category_of(&ledger, ids[1]), to);
+            assert_eq!(category_of(&ledger, ids[2]), None);
+            assert!(!listed(&ledger).iter().any(|(n, _)| n == "Groceries"));
+        }
+    }
+
+    #[test]
+    fn a_category_cannot_be_deleted_into_itself_or_a_missing_one() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let account = account(&ledger);
+        let ids = transactions(&ledger, account, 1);
+        let groceries = id_of(&ledger, "Groceries");
+        let missing = CategoryId(404);
+        ledger.set_category(&ids, Some(groceries)).unwrap();
+
+        let err = ledger
+            .delete_category_moving_rows(groceries, Some(groceries))
+            .unwrap_err();
+        assert!(
+            matches!(&err, Error::MovedToDeletedCategory { name } if name == "Groceries"),
+            "{err:?}"
+        );
+        for result in [
+            ledger
+                .delete_category_moving_rows(groceries, Some(missing))
+                .map(drop),
+            ledger.delete_category_moving_rows(missing, None).map(drop),
+            ledger
+                .move_category_rows(groceries, Some(missing))
+                .map(drop),
+            ledger.move_category_rows(missing, None).map(drop),
+            ledger.rename_category(missing, &name("Pets")),
+            ledger.set_category_target(missing, Some(target(1, "GBP"))),
+        ] {
+            assert!(
+                matches!(result, Err(Error::UnknownCategory(id)) if id == missing),
+                "{result:?}"
+            );
+        }
+        assert_eq!(category_of(&ledger, ids[0]), Some(groceries));
+        assert_eq!(listed(&ledger).len(), 9);
+    }
+
+    #[test]
+    fn counts_each_categorys_transactions_in_the_period_with_none_as_zero() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let account = account(&ledger);
+        let gbp = Currency::new("GBP").unwrap();
+        let rows: Vec<Txn> = ["2025-12-31", "2026-01-01", "2026-12-31", "2027-01-01"]
+            .into_iter()
+            .map(|posted| Txn {
+                posted: Date::from_iso(posted).unwrap(),
+                amount: Money::from_minor(-450, gbp),
+                payee: "Corner Shop".to_owned(),
+                memo: None,
+                fingerprint: Fingerprint::from_text(format!("{posted}|-4.50|corner shop|0")),
+                bank_transaction_id: None,
+            })
+            .collect();
+        let ids = ledger
+            .write(|tx| crate::transactions::insert_transactions(tx, account, None, &rows))
+            .unwrap();
+        let groceries = id_of(&ledger, "Groceries");
+        let wanted = Some(target(45_000, "GBP"));
+        ledger.set_category(&ids, Some(groceries)).unwrap();
+        ledger.set_category_target(groceries, wanted).unwrap();
+
+        let year = Period::new(
+            Date::new(2026, 1, 1).unwrap(),
+            Date::new(2026, 12, 31).unwrap(),
+        )
+        .unwrap();
+        let (revision, counted) = ledger.list_category_rows(year).unwrap();
+
+        assert_eq!(revision, ledger.revision().unwrap());
+        let (_, categories) = ledger.list_categories().unwrap();
+        assert_eq!(
+            counted
+                .iter()
+                .map(|row| row.stored.clone())
+                .collect::<Vec<_>>(),
+            categories
+        );
+        for row in counted {
+            let expected = if row.stored.id == groceries { 2 } else { 0 };
+            assert_eq!(row.transactions, expected, "{row:?}");
+        }
     }
 
     #[test]
