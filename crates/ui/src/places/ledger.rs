@@ -1,41 +1,36 @@
+mod empty;
+mod rows;
+
 use std::collections::HashMap;
 use std::ops::Range;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    AnyElement, AnyView, Context, Entity, EventEmitter, FocusHandle, Pixels, SharedString,
-    Subscription, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+    AnyElement, AnyView, Context, Entity, EventEmitter, FocusHandle, Pixels, ScrollStrategy,
+    SharedString, Subscription, UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
-use stacktite_core::{Account, Date, Transaction};
+use stacktite_core::{Account, Date, Month, MonthRange, Transaction};
 use stacktite_ledger::{
-    AccountFigures, AccountId, Error as LedgerError, Ledger, MAX_PAGE_SIZE, Revision,
-    StoredTransaction, TransactionCursor, TransactionFilter,
+    AccountFigures, AccountId, ChosenPeriod, Error as LedgerError, Ledger, MAX_PAGE_SIZE, Period,
+    Revision, StoredTransaction, TransactionCursor, TransactionFilter,
 };
 
 use super::accounts::edit::{EditAccount, EditAccountEvent};
 use super::accounts::imports::{ImportsDialog, ImportsEvent};
 use super::accounts::{self, AccountOpened, centred, error_line};
-use super::{GoBack, Place, title_area};
+use super::{GoBack, Place, title_area, titled};
 use crate::button::{self, Button};
-use crate::empty_state::EmptyState;
-use crate::icon::Icon;
 use crate::money;
+use crate::period::{AppPeriod, Shown};
+use crate::period_picker::PeriodPicker;
 use crate::theme;
 use crate::watch::{Freshness, LedgerWatch};
+use rows::{column_heads, ledger_row, stalled_row};
 
 const PAGE_SIZE: usize = MAX_PAGE_SIZE;
 
 const FETCH_AHEAD: usize = 100;
 
 pub(crate) const DATE_COLUMN: Pixels = px(88.);
-
-const SORT_ICON: Pixels = px(10.);
-
-const ACCOUNTS_KEY: &str = if cfg!(target_os = "macos") {
-    "\u{2318}4"
-} else {
-    "Ctrl 4"
-};
 
 pub(crate) const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -85,22 +80,11 @@ pub(crate) fn description(transaction: &Transaction) -> SharedString {
 }
 
 pub(crate) fn current_year() -> u16 {
-    let days = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs() / 86_400);
-    year_of_day(days)
+    current_month().year()
 }
 
-fn year_of_day(days: u64) -> u16 {
-    let days = days + 719_468;
-    let era = days / 146_097;
-    let day_of_era = days % 146_097;
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_from_march = (5 * day_of_year + 2) / 153;
-    let year = era * 400 + year_of_era + u64::from(month_from_march >= 10);
-    u16::try_from(year).unwrap_or(u16::MAX)
+pub(crate) fn current_month() -> Month {
+    stacktite_ledger::today().map_or(Month::MAX, Month::from)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -153,6 +137,7 @@ struct Register {
     figures: Option<Figures>,
     revision: Revision,
     rows: Vec<Row>,
+    outside_period: bool,
     next: Option<TransactionCursor>,
     accounts: HashMap<AccountId, SharedString>,
     this_year: u16,
@@ -182,12 +167,15 @@ impl Register {
         }
         let (account, figures) = match filter.account {
             Some(account) => {
-                let (_, figures) = ledger.account_figures(account, None)?;
+                let (_, figures) = ledger.account_figures(account, filter.period)?;
                 let shown = Figures::new(&figures, this_year);
                 (Some(figures.account.account), Some(shown))
             }
             None => (None, None),
         };
+        let outside_period = transactions.is_empty()
+            && filter.period.is_some()
+            && has_transactions_in_any_month(ledger, &filter)?;
         let (_, accounts) = ledger.list_accounts()?;
         let accounts: HashMap<_, _> = accounts
             .into_iter()
@@ -208,12 +196,25 @@ impl Register {
             figures,
             revision,
             rows,
+            outside_period,
             next,
             accounts,
             this_year,
             stalled: None,
             stale: false,
         })
+    }
+
+    fn is_ahead_of_the_period(&self) -> bool {
+        self.filter.period.is_none() && !self.rows.is_empty()
+    }
+
+    fn months(&self) -> Option<MonthRange> {
+        let period = self.filter.period?;
+        Some(MonthRange::between(
+            Month::from(period.first()),
+            Month::from(period.last()),
+        ))
     }
 
     fn wants_more(&self) -> bool {
@@ -240,6 +241,18 @@ impl Register {
     }
 }
 
+fn has_transactions_in_any_month(
+    ledger: &Ledger,
+    filter: &TransactionFilter,
+) -> stacktite_ledger::Result<bool> {
+    let any_month = TransactionFilter {
+        period: None,
+        ..filter.clone()
+    };
+    let (_, page) = ledger.list_transactions(&any_month, None, 1)?;
+    Ok(!page.transactions.is_empty())
+}
+
 enum Load {
     Loading,
     Loaded(Box<Register>),
@@ -252,7 +265,10 @@ pub struct AccountDeleted(pub AccountId);
 
 pub struct LedgerView {
     watch: Entity<LedgerWatch>,
+    period: Entity<AppPeriod>,
+    period_picker: Entity<PeriodPicker>,
     drill: Option<Drill>,
+    wanted: Option<Shown>,
     load: Load,
     freshness: Freshness,
     generation: u64,
@@ -264,18 +280,29 @@ pub struct LedgerView {
     edit_focus: FocusHandle,
     accounts_focus: FocusHandle,
     dialog: Option<AnyView>,
-    _watch: Subscription,
+    _subscriptions: [Subscription; 2],
 }
 
 impl EventEmitter<AccountDeleted> for LedgerView {}
 
 impl LedgerView {
-    pub fn new(watch: Entity<LedgerWatch>, cx: &mut Context<Self>) -> Self {
-        Self::showing(None, watch, cx)
+    pub fn new(
+        watch: Entity<LedgerWatch>,
+        period: Entity<AppPeriod>,
+        period_picker: Entity<PeriodPicker>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::showing(None, watch, period, period_picker, cx)
     }
 
-    pub fn drilled(watch: Entity<LedgerWatch>, drill: Drill, cx: &mut Context<Self>) -> Self {
-        Self::showing(Some(drill), watch, cx)
+    pub fn drilled(
+        watch: Entity<LedgerWatch>,
+        period: Entity<AppPeriod>,
+        period_picker: Entity<PeriodPicker>,
+        drill: Drill,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::showing(Some(drill), watch, period, period_picker, cx)
     }
 
     pub fn drill(&self) -> Option<&Drill> {
@@ -286,17 +313,30 @@ impl LedgerView {
         self.dialog.clone()
     }
 
-    fn showing(drill: Option<Drill>, watch: Entity<LedgerWatch>, cx: &mut Context<Self>) -> Self {
-        let subscription = cx.observe(&watch, |view: &mut Self, watch, cx| {
-            if let Some(latest) = watch.read(cx).revision()
-                && view.freshness.changed(latest)
-            {
-                view.load(cx);
-            }
-        });
+    fn showing(
+        drill: Option<Drill>,
+        watch: Entity<LedgerWatch>,
+        period: Entity<AppPeriod>,
+        period_picker: Entity<PeriodPicker>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let subscriptions = [
+            cx.observe(&watch, |view: &mut Self, watch, cx| {
+                if view.wanted.is_some()
+                    && let Some(latest) = watch.read(cx).revision()
+                    && view.freshness.changed(latest)
+                {
+                    view.load(cx);
+                }
+            }),
+            cx.observe(&period, |view: &mut Self, _, cx| view.follow_period(cx)),
+        ];
         let mut view = LedgerView {
             watch,
+            period,
+            period_picker,
             drill,
+            wanted: None,
             load: Load::Loading,
             freshness: Freshness::default(),
             generation: 0,
@@ -308,22 +348,44 @@ impl LedgerView {
             edit_focus: cx.focus_handle(),
             accounts_focus: cx.focus_handle(),
             dialog: None,
-            _watch: subscription,
+            _subscriptions: subscriptions,
         };
-        if view.freshness.start() {
-            view.load(cx);
-        }
+        view.follow_period(cx);
         view
+    }
+
+    fn follow_period(&mut self, cx: &mut Context<Self>) {
+        let (shown, problem) = {
+            let period = self.period.read(cx);
+            (period.shown(), period.problem().cloned())
+        };
+        if let Some(problem) = problem {
+            self.load = Load::Failed(problem);
+            cx.notify();
+        }
+        if shown.is_some() && self.wanted != shown {
+            self.wanted = shown;
+            if self.freshness.start() {
+                self.load(cx);
+            }
+        }
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
         let ledger = self.watch.read(cx).ledger().clone();
-        let filter = match &self.drill {
-            Some(drill) => TransactionFilter::account(drill.account),
-            None => TransactionFilter::everything(),
+        let asked = self.wanted;
+        let filter = TransactionFilter {
+            account: self.drill.as_ref().map(|drill| drill.account),
+            period: match asked {
+                Some(Shown::Months(months)) => Some(Period::from(months)),
+                Some(Shown::NoTransactions) | None => None,
+            },
+            ..TransactionFilter::everything()
         };
         let at_least = match &self.load {
-            Load::Loaded(register) => register.rows.len().max(PAGE_SIZE),
+            Load::Loaded(register) if register.filter == filter => {
+                register.rows.len().max(PAGE_SIZE)
+            }
             _ => PAGE_SIZE,
         };
         cx.spawn(async move |this, cx| {
@@ -343,12 +405,22 @@ impl LedgerView {
                     Err(error) => (before, Load::Failed(error.to_string().into())),
                 };
                 let again = view.freshness.loaded(read_at);
+                if view.wanted != asked {
+                    if again || view.freshness.start() {
+                        view.load(cx);
+                    }
+                    return;
+                }
                 let unchanged = match (&view.load, &load) {
+                    (_, Load::Loaded(register)) => register.is_ahead_of_the_period(),
                     (Load::Failed(shown), Load::Failed(message)) => shown == message,
                     (Load::AccountGone, Load::AccountGone) => true,
                     _ => false,
                 };
                 if !unchanged {
+                    if !view.shows_the_period_of(&load) {
+                        view.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
+                    }
                     view.load = load;
                     view.generation += 1;
                     cx.notify();
@@ -360,6 +432,13 @@ impl LedgerView {
             .ok();
         })
         .detach();
+    }
+
+    fn shows_the_period_of(&self, load: &Load) -> bool {
+        match (&self.load, load) {
+            (Load::Loaded(shown), Load::Loaded(next)) => shown.filter == next.filter,
+            _ => false,
+        }
     }
 
     fn fetch_more(&mut self, cx: &mut Context<Self>) {
@@ -484,39 +563,10 @@ impl Render for LedgerView {
         let content = match &self.load {
             Load::Loading => div().into_any_element(),
             Load::Failed(message) => failed(message.clone()).into_any_element(),
-            Load::AccountGone => centred(
-                EmptyState::new(
-                    Icon::Accounts,
-                    "This account has been deleted",
-                    "It was deleted somewhere else, with its transactions and imports.",
-                )
-                .action(
-                    Button::primary("open-accounts", "Open Accounts", &self.accounts_focus)
-                        .key(ACCOUNTS_KEY)
-                        .on_press(|window, cx| {
-                            window.dispatch_action(Place::Accounts.open_action(), cx)
-                        }),
-                ),
-            )
-            .into_any_element(),
-            Load::Loaded(register) if register.rows.is_empty() => centred(
-                EmptyState::new(
-                    Icon::Import,
-                    "No transactions yet",
-                    if self.drill.is_some() {
-                        "Import a CSV export from your bank into this account. The file is read \
-                         here and never leaves this computer."
-                    } else {
-                        "Import a CSV export from your bank. The file is read here and never \
-                         leaves this computer."
-                    },
-                )
-                .action(crate::import_button(
-                    "import-into-ledger",
-                    &self.import_focus,
-                )),
-            )
-            .into_any_element(),
+            Load::AccountGone => empty::account_gone(&self.accounts_focus).into_any_element(),
+            Load::Loaded(register) if register.rows.is_empty() => {
+                self.render_empty(register).into_any_element()
+            }
             Load::Loaded(register) => {
                 let count = register.rows.len() + usize::from(register.stalled.is_some());
                 div()
@@ -564,6 +614,20 @@ impl LedgerView {
         }
     }
 
+    fn render_empty(&self, register: &Register) -> impl IntoElement + use<> {
+        let in_an_account = self.drill.is_some();
+        match register.months().filter(|_| register.outside_period) {
+            Some(months) => {
+                let period = self.period.clone();
+                empty::nothing_in(months, in_an_account, &self.import_focus, move |_, cx| {
+                    period.update(cx, |period, cx| period.choose(ChosenPeriod::AllTime, cx))
+                })
+                .into_any_element()
+            }
+            None => empty::no_transactions(in_an_account, &self.import_focus).into_any_element(),
+        }
+    }
+
     fn render_actions(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let edit = cx.listener(|view, _: &(), window, cx| view.edit_account(window, cx));
         let imports = cx.listener(|view, _: &(), window, cx| view.show_imports(window, cx));
@@ -583,7 +647,7 @@ impl LedgerView {
 
     fn render_title(&self) -> impl IntoElement {
         let Some(drill) = &self.drill else {
-            return title_area().child(Place::Ledger.title());
+            return titled(Place::Ledger, &self.period_picker);
         };
         let figures = self.figures();
         let name = figures.map_or(&drill.name, |figures| &figures.name);
@@ -606,11 +670,18 @@ impl LedgerView {
                     .flex()
                     .items_center()
                     .gap(theme::SPACING_2_5)
-                    .child(div().min_w_0().truncate().child(name.clone()))
-                    .children(figures.map(|figures| {
+                    .overflow_hidden()
+                    .child(
                         div()
                             .flex_none()
-                            .whitespace_nowrap()
+                            .max_w_full()
+                            .truncate()
+                            .child(name.clone()),
+                    )
+                    .children(figures.map(|figures| {
+                        div()
+                            .min_w_0()
+                            .truncate()
                             .text_size(theme::TEXT_LABEL)
                             .line_height(theme::LEADING_LABEL)
                             .font_weight(theme::FONT_WEIGHT_REGULAR)
@@ -618,6 +689,7 @@ impl LedgerView {
                             .child(figures.detail.clone())
                     })),
             )
+            .child(self.period_picker.clone())
     }
 }
 
@@ -692,112 +764,8 @@ pub(super) fn failed(message: SharedString) -> impl IntoElement {
     )
 }
 
-fn frame() -> gpui::Div {
-    div()
-        .w_full()
-        .h(theme::SPACING_ROW)
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(theme::SPACING_4)
-        .px(theme::SPACING_8)
-        .border_b_1()
-}
-
-fn select_slot() -> impl IntoElement {
-    div().w(theme::SPACING_4).flex_none()
-}
-
-fn column_heads() -> impl IntoElement {
-    frame()
-        .border_color(theme::COLOR_HAIRLINE)
-        .text_size(theme::TEXT_META)
-        .line_height(theme::LEADING_LABEL)
-        .text_color(theme::COLOR_FAINT)
-        .child(select_slot())
-        .child(
-            div()
-                .w(DATE_COLUMN)
-                .flex_none()
-                .flex()
-                .items_center()
-                .gap(theme::SPACING_1)
-                .text_color(theme::COLOR_INK_2)
-                .child("Date")
-                .child(Icon::SortDown.render(SORT_ICON, theme::COLOR_INK_2)),
-        )
-        .child(div().flex_1().min_w_0().child("Description"))
-        .child(
-            div()
-                .w(theme::CONTAINER_COLUMN_ACCOUNT)
-                .flex_none()
-                .child("Account"),
-        )
-        .child(
-            div()
-                .w(theme::CONTAINER_COLUMN_AMOUNT)
-                .flex_none()
-                .text_right()
-                .child("Amount"),
-        )
-}
-
-fn ledger_row(row: &Row) -> impl IntoElement {
-    let weight = if row.money_in {
-        theme::FONT_WEIGHT_MEDIUM
-    } else {
-        theme::FONT_WEIGHT_REGULAR
-    };
-    frame()
-        .border_color(theme::COLOR_HAIRLINE_SOFT)
-        .text_size(theme::TEXT_LABEL)
-        .line_height(theme::LEADING_LABEL)
-        .child(select_slot())
-        .child(
-            div()
-                .w(DATE_COLUMN)
-                .flex_none()
-                .text_color(theme::COLOR_MUTED)
-                .child(row.date.clone()),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_color(theme::COLOR_INK)
-                .child(row.description.clone()),
-        )
-        .child(
-            div()
-                .w(theme::CONTAINER_COLUMN_ACCOUNT)
-                .flex_none()
-                .truncate()
-                .text_color(theme::COLOR_MUTED)
-                .child(row.account.clone()),
-        )
-        .child(
-            div()
-                .min_w(theme::CONTAINER_COLUMN_AMOUNT)
-                .flex_none()
-                .text_right()
-                .whitespace_nowrap()
-                .font_family(theme::FONT_MONO)
-                .font_weight(weight)
-                .text_color(theme::COLOR_INK)
-                .child(row.amount.clone()),
-        )
-}
-
-fn stalled_row(message: SharedString) -> impl IntoElement {
-    frame()
-        .border_color(theme::COLOR_HAIRLINE_SOFT)
-        .child(select_slot())
-        .child(div().flex_1().min_w_0().child(error_line(format!(
-            "Stacktite couldn\u{2019}t read more transactions: {message}. Stacktite tries \
-             again when your data changes."
-        ))))
-}
+#[cfg(all(test, target_os = "linux"))]
+mod period_tests;
 
 #[cfg(test)]
 mod tests {
@@ -890,20 +858,6 @@ mod tests {
                 "1 Oct", "1 Nov", "1 Dec"
             ]
         );
-    }
-
-    #[test]
-    fn the_year_comes_from_days_since_the_epoch() {
-        assert_eq!(year_of_day(0), 1970);
-        assert_eq!(year_of_day(364), 1970);
-        assert_eq!(year_of_day(365), 1971);
-        assert_eq!(year_of_day(11_016), 2000);
-        assert_eq!(year_of_day(11_322), 2000);
-        assert_eq!(year_of_day(11_323), 2001);
-        assert_eq!(year_of_day(20_453), 2025);
-        assert_eq!(year_of_day(20_454), 2026);
-        assert_eq!(year_of_day(20_818), 2026);
-        assert_eq!(year_of_day(20_819), 2027);
     }
 
     #[test]
@@ -1141,11 +1095,6 @@ mod tests {
     }
 
     #[test]
-    fn the_accounts_key_is_the_accounts_places_digit() {
-        assert!(ACCOUNTS_KEY.ends_with(&Place::Accounts.digit().to_string()));
-    }
-
-    #[test]
     fn the_unfiltered_ledger_has_no_figures() {
         let register = read(&ledger_with(3), PAGE_SIZE, 2026).unwrap();
         assert_eq!(register.figures, None);
@@ -1183,6 +1132,7 @@ mod tests {
                 let account = accounts[0].id;
                 let more = [(date(2026, 12, 24), -500, "Bakery"); 4];
                 import(&ledger, account, "GBP", &more);
+                ledger.choose_period(ChosenPeriod::AllTime).unwrap();
                 let drill = Drill {
                     account,
                     name: "Everyday".into(),
@@ -1191,8 +1141,10 @@ mod tests {
                 let watch = cx.new(|cx| LedgerWatch::new(ledger.clone(), cx));
                 let shown = watch.clone();
                 let opening = cx.update(|cx| {
-                    cx.open_window(WindowOptions::default(), |_, cx| {
-                        cx.new(|cx| LedgerView::drilled(shown, drill, cx))
+                    cx.open_window(WindowOptions::default(), |window, cx| {
+                        let period = cx.new(|cx| AppPeriod::new(shown.clone(), cx));
+                        let picker = cx.new(|cx| PeriodPicker::new(period.clone(), window, cx));
+                        cx.new(|cx| LedgerView::drilled(shown, period, picker, drill, cx))
                     })
                 });
                 let window = opening.await.unwrap();

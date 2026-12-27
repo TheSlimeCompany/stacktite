@@ -1,4 +1,5 @@
 mod accounts;
+mod app_settings;
 mod backup;
 mod categories;
 mod csv_mappings;
@@ -9,6 +10,7 @@ mod month_ends;
 mod open_failure;
 mod storage;
 mod text_form;
+mod today;
 mod transactions;
 mod transfers;
 
@@ -16,6 +18,7 @@ pub use accounts::{
     AccountBalance, AccountBalances, AccountContents, AccountDetails, AccountFigures, AccountId,
     CurrencyTotal, Figure, StoredAccount,
 };
+pub use app_settings::{ChosenPeriod, LedgerPeriod};
 pub use backup::ExistingFile;
 pub use categories::{CategoryId, StoredCategory, same_category_name};
 pub use filter::{
@@ -30,6 +33,7 @@ pub use month_ends::{AccountMonthEnds, CurrencyMonthEnds, MonthEndBalances, Tota
 pub use open_failure::OpenFailure;
 pub use storage::Storage;
 pub use text_form::{TextFormError, TextPart};
+pub use today::today;
 pub use transactions::{
     MAX_PAGE_SIZE, StoredTransaction, TransactionCursor, TransactionId, TransactionPage,
 };

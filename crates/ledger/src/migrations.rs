@@ -180,6 +180,10 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     UPDATE transactions SET transfer_id = id, category_id = NULL
         WHERE id IN (SELECT id FROM transfers);
     DELETE FROM categories WHERE id = 9 AND name = 'Transfers' AND name_key = 'transfers';",
+    "CREATE TABLE app_settings (
+        name TEXT PRIMARY KEY CHECK (name <> ''),
+        value TEXT NOT NULL
+    ) STRICT, WITHOUT ROWID;",
 ];
 
 pub(crate) fn user_version(conn: &Connection) -> Result<usize> {
