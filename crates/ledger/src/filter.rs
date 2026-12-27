@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 
 use rusqlite::Connection;
 use rusqlite::types::{Type, Value};
-use stacktite_core::{Currency, Date};
+use stacktite_core::{Currency, Date, MonthRange};
 
 use crate::accounts::{exact_sum, read_sum};
 use crate::{AccountId, CategoryId, Figure, Ledger, Result, Revision, TransactionCursor};
@@ -66,6 +66,15 @@ impl Period {
 
     pub fn last(&self) -> Date {
         self.last
+    }
+}
+
+impl From<MonthRange> for Period {
+    fn from(months: MonthRange) -> Self {
+        Period {
+            first: months.first().first_day(),
+            last: months.last().last_day(),
+        }
     }
 }
 

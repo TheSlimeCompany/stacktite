@@ -182,7 +182,7 @@ impl Register {
         }
         let (account, figures) = match filter.account {
             Some(account) => {
-                let (_, figures) = ledger.account_figures(account)?;
+                let (_, figures) = ledger.account_figures(account, None)?;
                 let shown = Figures::new(&figures, this_year);
                 (Some(figures.account.account), Some(shown))
             }

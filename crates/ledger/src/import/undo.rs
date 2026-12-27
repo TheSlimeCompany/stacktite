@@ -210,7 +210,13 @@ mod tests {
     }
 
     fn balance(ledger: &Ledger, account: AccountId) -> i64 {
-        match ledger.account_figures(account).unwrap().1.account.balance {
+        match ledger
+            .account_figures(account, None)
+            .unwrap()
+            .1
+            .account
+            .balance
+        {
             Figure::Exact(money) => money.minor(),
             Figure::TooLarge(_) => panic!("too large"),
         }
@@ -604,7 +610,10 @@ mod tests {
         undo(&ledger, joint, mistaken);
 
         assert_eq!(last_imported(&ledger), Some(everyday));
-        assert_eq!(ledger.account_figures(joint).unwrap().1.last_import, None);
+        assert_eq!(
+            ledger.account_figures(joint, None).unwrap().1.last_import,
+            None
+        );
         let (_, start) = ledger.import_start().unwrap();
         assert_eq!(start.csv_mappings.get(&joint), Some(&mapping()));
         assert_eq!(start.accounts.len(), 2);

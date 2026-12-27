@@ -5,7 +5,7 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use stacktite_core::{Account, AccountKind, Currency, Date, Money, OpeningBalance};
 use unicode_normalization::UnicodeNormalization;
 
-use crate::{Error, Ledger, Result, Revision};
+use crate::{Error, Ledger, Period, Result, Revision};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct AccountId(pub(crate) i64);
@@ -98,6 +98,8 @@ impl AccountContents {
 const COUNTS_TOWARDS_BALANCE: &str =
     "(a.opening_balance_on IS NULL OR t.posted > a.opening_balance_on)";
 
+const IN_PERIOD: &str = "(?2 IS NULL OR t.posted BETWEEN ?2 AND ?3)";
+
 impl Ledger {
     pub fn create_account(&self, account: &Account) -> Result<AccountId> {
         let row = AccountRow::new(account);
@@ -183,9 +185,15 @@ impl Ledger {
         })
     }
 
-    pub fn account_figures(&self, account: AccountId) -> Result<(Revision, AccountFigures)> {
+    pub fn account_figures(
+        &self,
+        account: AccountId,
+        period: Option<Period>,
+    ) -> Result<(Revision, AccountFigures)> {
+        let first = period.map(|period| period.first().to_iso_string());
+        let last = period.map(|period| period.last().to_iso_string());
         self.read_with_revision(|conn: &Connection| {
-            conn.query_row(&figures_query(), [account.0], |row| {
+            conn.query_row(&figures_query(), params![account.0, first, last], |row| {
                 let stored = stored_account(row)?;
                 let currency = stored.account.currency();
                 let minor = balance_minor(&stored.account, read_sum(row, 6)?);
@@ -248,8 +256,12 @@ fn figures_query() -> String {
         exact_sum(&format!(
             "CASE WHEN {COUNTS_TOWARDS_BALANCE} THEN t.amount_minor END"
         )),
-        exact_sum("max(t.amount_minor, 0)"),
-        exact_sum("min(t.amount_minor, 0)"),
+        exact_sum(&format!(
+            "CASE WHEN {IN_PERIOD} THEN max(t.amount_minor, 0) END"
+        )),
+        exact_sum(&format!(
+            "CASE WHEN {IN_PERIOD} THEN min(t.amount_minor, 0) END"
+        )),
     )
 }
 
@@ -1165,7 +1177,10 @@ mod tests {
     #[test]
     fn balances_and_figures_add_up_amounts_without_reading_the_transactions_table() {
         let ledger = Ledger::open_in_memory().unwrap();
-        for (sql, values) in [(balances_query(), vec![]), (figures_query(), vec![1])] {
+        for (sql, values) in [
+            (balances_query(), vec![]),
+            (figures_query(), vec![Some(1), None, None]),
+        ] {
             let plan: Vec<String> = ledger
                 .read(|conn| {
                     let mut statement = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
@@ -1214,7 +1229,7 @@ mod tests {
     }
 
     fn figures(ledger: &Ledger, account: AccountId) -> AccountFigures {
-        ledger.account_figures(account).unwrap().1
+        ledger.account_figures(account, None).unwrap().1
     }
 
     #[test]
@@ -1289,6 +1304,36 @@ mod tests {
     }
 
     #[test]
+    fn a_period_limits_money_in_and_out_but_not_the_balance() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let id = account_with(
+            &ledger,
+            &with_opening("Everyday", "GBP", 1_000, "2026-10-15"),
+            &[
+                ("2026-10-31", -1),
+                ("2026-11-01", -20),
+                ("2026-11-30", 300),
+                ("2026-12-01", 4_000),
+            ],
+        );
+        let november = Period::new(
+            Date::new(2026, 11, 1).unwrap(),
+            Date::new(2026, 11, 30).unwrap(),
+        )
+        .unwrap();
+
+        let (_, november) = ledger.account_figures(id, Some(november)).unwrap();
+        let ever = figures(&ledger, id);
+
+        assert_eq!(minor(november.money_in), 300);
+        assert_eq!(minor(november.money_out), -20);
+        assert_eq!(minor(november.account.balance), 5_279);
+        assert_eq!(november.account, ever.account);
+        assert_eq!(minor(ever.money_in), 4_300);
+        assert_eq!(minor(ever.money_out), -21);
+    }
+
+    #[test]
     fn the_last_import_is_the_accounts_latest_and_not_another_accounts() {
         let ledger = Ledger::open_in_memory().unwrap();
         let everyday = ledger
@@ -1330,7 +1375,7 @@ mod tests {
             let id = ledger
                 .create_account(&account("Everyday", AccountKind::Current, "GBP"))
                 .unwrap();
-            let (revision, _) = ledger.account_figures(id).unwrap();
+            let (revision, _) = ledger.account_figures(id, None).unwrap();
             assert_eq!(revision, ledger.revision().unwrap());
         }
     }
@@ -1339,7 +1384,7 @@ mod tests {
     fn an_unknown_account_has_no_figures() {
         let ledger = Ledger::open_in_memory().unwrap();
         let missing = AccountId(42);
-        let result = ledger.account_figures(missing);
+        let result = ledger.account_figures(missing, None);
         assert!(
             matches!(result, Err(Error::UnknownAccount(id)) if id == missing),
             "{result:?}"
