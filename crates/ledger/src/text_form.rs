@@ -1,11 +1,11 @@
 use std::fmt;
 use std::str::FromStr;
 
-use stacktite_core::Date;
+use stacktite_core::{Currency, Date};
 
 use crate::{
-    AccountId, CategoryFilter, CategoryId, MAX_SEARCH_LENGTH, Period, Search, TransactionCursor,
-    TransactionFilter, TransactionId,
+    AccountId, CategoryFilter, CategoryId, Flow, MAX_SEARCH_LENGTH, Period, Search,
+    TransactionCursor, TransactionFilter, TransactionId,
 };
 
 const FILTER: &str = "f";
@@ -16,9 +16,17 @@ const END: &str = "z";
 const ACCOUNT: char = 'a';
 const PERIOD: char = 'd';
 const CATEGORY: char = 'c';
+const CURRENCY: char = 'm';
+const FLOW: char = 'w';
 const SEARCH: char = 'q';
 
 const UNCATEGORISED: &str = "none";
+
+const FLOWS: [(Flow, &str); 3] = [
+    (Flow::CameIn, "in"),
+    (Flow::WentOut, "out"),
+    (Flow::Both, "both"),
+];
 
 const LONGEST_CHARACTER: usize = 12;
 const MAX_LENGTH: usize = MAX_SEARCH_LENGTH * LONGEST_CHARACTER + 128;
@@ -50,6 +58,8 @@ pub enum TextPart {
     Account,
     Period,
     Category,
+    Currency,
+    Flow,
     Search,
     TransactionId,
     Position,
@@ -61,6 +71,8 @@ impl fmt::Display for TextPart {
             TextPart::Account => "the account",
             TextPart::Period => "the period",
             TextPart::Category => "the category",
+            TextPart::Currency => "the currency",
+            TextPart::Flow => "which way the money went",
             TextPart::Search => "the search",
             TextPart::TransactionId => "the transaction id",
             TextPart::Position => "the page position",
@@ -82,6 +94,12 @@ impl fmt::Display for TransactionFilter {
             Some(CategoryFilter::In(category)) => write!(f, "{CATEGORY}{}.", category.0)?,
             None => {}
         }
+        if let Some(currency) = self.currency {
+            write!(f, "{CURRENCY}{}.", currency.code())?;
+        }
+        if let Some((_, text)) = FLOWS.iter().find(|(flow, _)| self.flow == Some(*flow)) {
+            write!(f, "{FLOW}{text}.")?;
+        }
         if !self.search.is_empty() {
             write!(f, "{SEARCH}{}.", escape(self.search.as_str()))?;
         }
@@ -96,6 +114,8 @@ impl FromStr for TransactionFilter {
         let mut account = None;
         let mut period = None;
         let mut category = None;
+        let mut currency = None;
+        let mut flow = None;
         let mut search = None;
         for part in parts(text, "transaction filter", FILTER)? {
             let mut characters = part.chars();
@@ -109,6 +129,8 @@ impl FromStr for TransactionFilter {
                 )?,
                 Some(PERIOD) => fill(&mut period, TextPart::Period, parse_period(value))?,
                 Some(CATEGORY) => fill(&mut category, TextPart::Category, parse_category(value))?,
+                Some(CURRENCY) => fill(&mut currency, TextPart::Currency, parse_currency(value))?,
+                Some(FLOW) => fill(&mut flow, TextPart::Flow, parse_flow(value))?,
                 Some(SEARCH) => fill(&mut search, TextPart::Search, parse_search(value))?,
                 _ => {
                     let start = key.map(String::from).unwrap_or_default();
@@ -120,6 +142,8 @@ impl FromStr for TransactionFilter {
             account,
             period,
             category,
+            currency,
+            flow,
             search: search.unwrap_or_default(),
         })
     }
@@ -208,6 +232,16 @@ fn parse_category(text: &str) -> Option<CategoryFilter> {
     parse_id(text).map(|id| CategoryFilter::In(CategoryId(id)))
 }
 
+fn parse_currency(text: &str) -> Option<Currency> {
+    let currency = Currency::new(text).ok()?;
+    (currency.code() == text).then_some(currency)
+}
+
+fn parse_flow(text: &str) -> Option<Flow> {
+    let (flow, _) = FLOWS.iter().find(|(_, written)| *written == text)?;
+    Some(*flow)
+}
+
 fn parse_search(text: &str) -> Option<Search> {
     let search = Search::new(&unescape(text)?).ok()?;
     (!search.is_empty() && escape(search.as_str()) == text).then_some(search)
@@ -271,17 +305,28 @@ mod tests {
             "a\0b",
             &longest,
         ];
+        let money = [
+            (None, None),
+            (Some("GBP"), Some(Flow::CameIn)),
+            (None, Some(Flow::WentOut)),
+            (Some("JPY"), Some(Flow::Both)),
+        ]
+        .map(|(code, flow)| (code.map(|code| Currency::new(code).unwrap()), flow));
         let mut filters = Vec::new();
         for account in accounts {
             for period in periods {
                 for category in categories {
                     for search in searches {
-                        filters.push(TransactionFilter {
-                            account,
-                            period,
-                            category,
-                            search: Search::new(search).unwrap(),
-                        });
+                        for (currency, flow) in money {
+                            filters.push(TransactionFilter {
+                                account,
+                                period,
+                                category,
+                                currency,
+                                flow,
+                                search: Search::new(search).unwrap(),
+                            });
+                        }
                     }
                 }
             }
@@ -339,6 +384,7 @@ mod tests {
             period: Some(Period::new(date("2026-11-01"), date("2026-11-30")).unwrap()),
             category: Some(CategoryFilter::In(CategoryId(7))),
             search: Search::new("Café 3.40").unwrap(),
+            ..TransactionFilter::everything()
         };
         assert_eq!(
             filter.to_string(),
@@ -350,6 +396,18 @@ mod tests {
             ..TransactionFilter::everything()
         };
         assert_eq!(uncategorised.to_string(), "f.cnone.z");
+        for (flow, text) in [
+            (Flow::CameIn, "f.mGBP.win.z"),
+            (Flow::WentOut, "f.mGBP.wout.z"),
+            (Flow::Both, "f.mGBP.wboth.z"),
+        ] {
+            let filter = TransactionFilter {
+                currency: Some(Currency::new("GBP").unwrap()),
+                flow: Some(flow),
+                ..TransactionFilter::everything()
+            };
+            assert_eq!(filter.to_string(), text);
+        }
         assert_eq!(TransactionId(1234).to_string(), "t.1234.z");
         assert_eq!(positions()[0].to_string(), "p.2026-12-12.345.z");
     }
@@ -420,6 +478,12 @@ mod tests {
             ("f.a01.z", MalformedPart(TextPart::Account)),
             ("f.a9223372036854775808.z", MalformedPart(TextPart::Account)),
             ("f.cNone.z", MalformedPart(TextPart::Category)),
+            ("f.mGBP.mGBP.z", RepeatedPart(TextPart::Currency)),
+            ("f.mgbp.z", MalformedPart(TextPart::Currency)),
+            ("f.mXYZ.z", MalformedPart(TextPart::Currency)),
+            ("f.win.wout.z", RepeatedPart(TextPart::Flow)),
+            ("f.wIn.z", MalformedPart(TextPart::Flow)),
+            ("f.w.z", MalformedPart(TextPart::Flow)),
             ("f.d2026-11-01.z", MalformedPart(TextPart::Period)),
             (
                 "f.d2026-11-31_2026-12-01.z",

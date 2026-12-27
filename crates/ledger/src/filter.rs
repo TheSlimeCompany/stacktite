@@ -14,11 +14,25 @@ use crate::{AccountId, CategoryId, Figure, Ledger, Result, Revision, Transaction
 
 pub(crate) const UNCATEGORISED: &str = "t.category_id IS NULL AND t.transfer_id IS NULL";
 
+pub(crate) const CAME_IN: &str = "CASE
+    WHEN t.transfer_id IS NOT NULL THEN 0
+    WHEN t.category_id IS NULL THEN t.amount_minor > 0
+    ELSE t.category_id IN (SELECT id FROM categories WHERE is_income)
+END";
+
+pub(crate) const WENT_OUT: &str = "CASE
+    WHEN t.transfer_id IS NOT NULL THEN 0
+    WHEN t.category_id IS NULL THEN t.amount_minor < 0
+    ELSE t.category_id IN (SELECT id FROM categories WHERE NOT is_income)
+END";
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct TransactionFilter {
     pub account: Option<AccountId>,
     pub period: Option<Period>,
     pub category: Option<CategoryFilter>,
+    pub currency: Option<Currency>,
+    pub flow: Option<Flow>,
     pub search: Search,
 }
 
@@ -39,6 +53,13 @@ impl TransactionFilter {
 pub enum CategoryFilter {
     Uncategorised,
     In(CategoryId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Flow {
+    CameIn,
+    WentOut,
+    Both,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -187,6 +208,20 @@ impl MatchingRows {
             }
             None => {}
         }
+        if let Some(currency) = filter.currency {
+            let currency = rows.bind(currency.code().to_owned());
+            rows.require(format!("a.currency = {currency}"));
+        }
+        if let Some(flow) = filter.flow {
+            rows.require(
+                match flow {
+                    Flow::CameIn => CAME_IN,
+                    Flow::WentOut => WENT_OUT,
+                    Flow::Both => "t.transfer_id IS NULL",
+                }
+                .to_owned(),
+            );
+        }
         if !filter.search.is_empty() {
             let search = rows.bind(filter.search.as_str().to_owned());
             rows.require(search::condition(&search));
@@ -223,7 +258,9 @@ impl MatchingRows {
 
 #[cfg(test)]
 mod tests {
-    use stacktite_core::{Account, AccountKind, CategoryName, Fingerprint, Money, Transaction};
+    use stacktite_core::{
+        Account, AccountKind, CategoryKind, CategoryName, Fingerprint, Money, Transaction,
+    };
 
     use super::*;
     use crate::transactions::{insert_transactions, page_query};
@@ -370,6 +407,24 @@ mod tests {
         ]
         .map(|(name, code)| (create_account(ledger, name, code), code));
         let (_, categories) = ledger.list_categories().unwrap();
+        let income = categories[2].id;
+        ledger
+            .set_category_kind(income, CategoryKind::Income)
+            .unwrap();
+        let came_in = |t: &StoredTransaction| match t.category {
+            Some(category) => category == income,
+            None => t.transaction.amount.minor() > 0,
+        };
+        let went_out = |t: &StoredTransaction| match t.category {
+            Some(category) => category != income,
+            None => t.transaction.amount.minor() < 0,
+        };
+        let money = [
+            (None, None),
+            (Some(currency("GBP")), Some(Flow::WentOut)),
+            (None, Some(Flow::CameIn)),
+            (Some(currency("JPY")), Some(Flow::Both)),
+        ];
         let days = [
             "2026-10-31",
             "2026-11-01",
@@ -419,11 +474,16 @@ mod tests {
                     Some(CategoryFilter::In(categories[0].id)),
                     Some(CategoryFilter::In(categories[8].id)),
                 ] {
-                    for (text, matches) in SEARCHES {
+                    for ((text, matches), (currency, flow)) in SEARCHES
+                        .into_iter()
+                        .flat_map(|search| money.map(|money| (search, money)))
+                    {
                         let filter = TransactionFilter {
                             account,
                             period,
                             category,
+                            currency,
+                            flow,
                             search: Search::new(text).unwrap(),
                         };
                         let expected: Vec<_> = everything
@@ -440,6 +500,16 @@ mod tests {
                                     t.category.is_none() && t.transfer.is_none()
                                 }
                                 Some(CategoryFilter::In(category)) => t.category == Some(category),
+                            })
+                            .filter(|t| {
+                                currency.is_none_or(|c| t.transaction.amount.currency() == c)
+                            })
+                            .filter(|t| match flow {
+                                None => true,
+                                Some(_) if t.transfer.is_some() => false,
+                                Some(Flow::CameIn) => came_in(t),
+                                Some(Flow::WentOut) => went_out(t),
+                                Some(Flow::Both) => true,
                             })
                             .filter(|t| matches(t))
                             .cloned()

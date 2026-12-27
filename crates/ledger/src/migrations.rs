@@ -189,6 +189,10 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         (target_currency IS NULL) = (target_minor IS NULL)
         AND (target_currency IS NULL OR target_currency GLOB '[A-Z][A-Z][A-Z]')
     );",
+    "ALTER TABLE categories ADD COLUMN is_income INTEGER NOT NULL DEFAULT 0
+        CHECK (is_income IN (0, 1));
+    UPDATE categories SET is_income = 1
+        WHERE id = 5 AND name = 'Income' AND name_key = 'income';",
 ];
 
 pub(crate) fn user_version(conn: &Connection) -> Result<usize> {
@@ -1164,6 +1168,41 @@ mod tests {
         assert!(set("target_minor = NULL").is_err());
         assert!(set("target_currency = NULL").is_err());
         set("target_minor = NULL, target_currency = NULL").unwrap();
+    }
+
+    #[test]
+    fn migration_twelve_marks_only_the_starter_income_category_as_income() {
+        for (setup, expected) in [
+            ("", vec![vec![Some(5)]]),
+            (
+                "UPDATE categories SET name = 'Groceries in', name_key = 'groceries in'
+                 WHERE id = 5",
+                vec![],
+            ),
+            (
+                "DELETE FROM categories WHERE id = 5;
+                 INSERT INTO categories (name, name_key, swatch) VALUES ('Income', 'income', 3)",
+                vec![],
+            ),
+        ] {
+            let mut conn = Connection::open_in_memory().unwrap();
+            migrate(&mut conn, &MIGRATIONS[..11]).unwrap();
+            conn.execute_batch(setup).unwrap();
+            let before = categories(&conn);
+
+            migrate(&mut conn, &MIGRATIONS[..12]).unwrap();
+
+            assert_eq!(categories(&conn), before);
+            assert_eq!(
+                whole_numbers(&conn, "SELECT id FROM categories WHERE is_income"),
+                expected,
+                "{setup}"
+            );
+            assert!(
+                conn.execute("UPDATE categories SET is_income = 2", [])
+                    .is_err()
+            );
+        }
     }
 
     #[test]

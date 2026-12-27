@@ -39,7 +39,7 @@ impl Ledger {
     }
 }
 
-struct Span {
+pub(crate) struct Span {
     first: String,
     last: String,
     first_day: i64,
@@ -47,7 +47,7 @@ struct Span {
 }
 
 impl Span {
-    fn new(conn: &Connection, period: Option<Period>) -> Result<Self> {
+    pub(crate) fn new(conn: &Connection, period: Option<Period>) -> Result<Self> {
         let (first, last) = match period {
             Some(period) => (
                 period.first().to_iso_string(),
@@ -68,7 +68,7 @@ impl Span {
         })
     }
 
-    fn place(&self, day: i64) -> Ordering {
+    pub(crate) fn place(&self, day: i64) -> Ordering {
         if day < self.first_day {
             Ordering::Less
         } else if day > self.last_day {

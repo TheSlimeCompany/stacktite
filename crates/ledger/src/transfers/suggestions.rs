@@ -89,6 +89,10 @@ pub(crate) struct LikelyPair {
     pub(crate) in_day: i64,
     pub(crate) out_uncategorised: bool,
     pub(crate) in_uncategorised: bool,
+    pub(crate) out_in_transfer: bool,
+    pub(crate) in_in_transfer: bool,
+    pub(crate) minor: i64,
+    pub(crate) currency: String,
 }
 
 pub(crate) fn find_suggested(conn: &Connection, pair: Pair) -> Result<SuggestedTransfer> {
@@ -110,6 +114,10 @@ pub(crate) fn chosen_pairs(conn: &Connection) -> Result<Vec<LikelyPair>> {
             in_day: row.get(3)?,
             out_uncategorised: row.get(4)?,
             in_uncategorised: row.get(5)?,
+            out_in_transfer: row.get(6)?,
+            in_in_transfer: row.get(7)?,
+            minor: row.get(8)?,
+            currency: row.get(9)?,
         })
     })?;
     let mut likely = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -159,7 +167,9 @@ fn likely_pairs(only: &str) -> String {
     format!(
         "SELECT o.id, i.id, unixepoch(o.posted) / 86400, unixepoch(i.posted) / 86400,
                 o.category_id IS NULL AND o.transfer_id IS NULL,
-                i.category_id IS NULL AND i.transfer_id IS NULL
+                i.category_id IS NULL AND i.transfer_id IS NULL,
+                o.transfer_id IS NOT NULL, i.transfer_id IS NOT NULL,
+                i.amount_minor, ia.currency
          FROM transactions i
          CROSS JOIN transactions o
              ON o.amount_minor = -i.amount_minor

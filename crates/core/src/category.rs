@@ -68,6 +68,13 @@ pub struct Category {
     pub swatch: Swatch,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CategoryKind {
+    #[default]
+    Spending,
+    Income,
+}
+
 #[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
 #[error("a monthly target must be more than zero")]
 pub struct TargetNotPositive;

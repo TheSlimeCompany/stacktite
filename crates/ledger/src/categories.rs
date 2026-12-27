@@ -2,13 +2,16 @@ use std::collections::BTreeSet;
 
 use rusqlite::types::Type;
 use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
-use stacktite_core::{Category, CategoryName, Currency, Money, MonthlyTarget, Swatch};
+use stacktite_core::{
+    Category, CategoryKind, CategoryName, Currency, Money, MonthlyTarget, Swatch,
+};
 
 use crate::accounts::name_key;
 use crate::changes::{Besides, Marks, changing, find_marks, set_marks};
 use crate::{Change, Error, Ledger, Period, Result, Revision, TransactionId};
 
-const CATEGORY_COLUMNS: &str = "c.id, c.name, c.swatch, c.target_minor, c.target_currency";
+const CATEGORY_COLUMNS: &str =
+    "c.id, c.name, c.swatch, c.target_minor, c.target_currency, c.is_income";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CategoryId(pub(crate) i64);
@@ -23,6 +26,7 @@ impl std::fmt::Display for CategoryId {
 pub struct StoredCategory {
     pub id: CategoryId,
     pub category: Category,
+    pub kind: CategoryKind,
     pub target: Option<MonthlyTarget>,
 }
 
@@ -42,13 +46,7 @@ impl Ledger {
     }
 
     pub fn list_categories(&self) -> Result<(Revision, Vec<StoredCategory>)> {
-        self.read_with_revision(|conn: &Connection| {
-            let mut statement = conn.prepare(&format!(
-                "SELECT {CATEGORY_COLUMNS} FROM categories AS c ORDER BY c.name_key, c.id"
-            ))?;
-            let rows = statement.query_map([], stored_category)?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
-        })
+        self.read_with_revision(all_categories)
     }
 
     pub fn list_category_rows(&self, period: Period) -> Result<(Revision, Vec<CategoryRows>)> {
@@ -64,7 +62,7 @@ impl Ledger {
                  ORDER BY c.name_key, c.id"
             ))?;
             let rows = statement.query_map([&first, &last], |row| {
-                let transactions: i64 = row.get(5)?;
+                let transactions: i64 = row.get(6)?;
                 Ok(CategoryRows {
                     stored: stored_category(row)?,
                     transactions: usize::try_from(transactions).unwrap_or(usize::MAX),
@@ -97,6 +95,17 @@ impl Ledger {
                     amount.map(|amount| amount.minor()),
                     amount.map(|amount| amount.currency().code().to_owned()),
                 ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn set_category_kind(&self, id: CategoryId, kind: CategoryKind) -> Result<()> {
+        self.write(|tx| {
+            category_name(tx, id)?;
+            tx.execute(
+                "UPDATE categories SET is_income = ?2 WHERE id = ?1",
+                params![id.0, kind == CategoryKind::Income],
             )?;
             Ok(())
         })
@@ -196,6 +205,14 @@ impl Ledger {
     }
 }
 
+pub(crate) fn all_categories(conn: &Connection) -> Result<Vec<StoredCategory>> {
+    let mut statement = conn.prepare(&format!(
+        "SELECT {CATEGORY_COLUMNS} FROM categories AS c ORDER BY c.name_key, c.id"
+    ))?;
+    let rows = statement.query_map([], stored_category)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 fn insert_category(tx: &Transaction<'_>, name: &CategoryName) -> Result<StoredCategory> {
     let key = free_name_key(tx, name, None)?;
     let swatch = next_swatch(tx)?;
@@ -209,6 +226,7 @@ fn insert_category(tx: &Transaction<'_>, name: &CategoryName) -> Result<StoredCa
             name: name.clone(),
             swatch,
         },
+        kind: CategoryKind::default(),
         target: None,
     })
 }
@@ -349,6 +367,11 @@ fn stored_category(row: &Row<'_>) -> rusqlite::Result<StoredCategory> {
     Ok(StoredCategory {
         id: CategoryId(row.get(0)?),
         category: Category { name, swatch },
+        kind: if row.get(5)? {
+            CategoryKind::Income
+        } else {
+            CategoryKind::Spending
+        },
         target,
     })
 }
@@ -719,6 +742,34 @@ mod tests {
     }
 
     #[test]
+    fn only_the_starter_income_is_income_until_the_user_says_otherwise() {
+        let file = TempLedger::new();
+        let ledger = &file.ledger;
+        let income_names = || -> Vec<String> {
+            let reopened = Ledger::open(&file.path).unwrap();
+            let (_, categories) = reopened.list_categories().unwrap();
+            categories
+                .into_iter()
+                .filter(|stored| stored.kind == CategoryKind::Income)
+                .map(|stored| stored.category.name.as_str().to_owned())
+                .collect()
+        };
+        let created = ledger.create_category(&name("Interest")).unwrap();
+        assert_eq!(created.kind, CategoryKind::Spending);
+        assert_eq!(income_names(), ["Income"]);
+
+        ledger
+            .set_category_kind(created.id, CategoryKind::Income)
+            .unwrap();
+        assert_eq!(income_names(), ["Income", "Interest"]);
+
+        ledger
+            .set_category_kind(created.id, CategoryKind::Spending)
+            .unwrap();
+        assert_eq!(income_names(), ["Income"]);
+    }
+
+    #[test]
     fn a_renamed_category_keeps_its_id_swatch_target_and_transactions() {
         let ledger = Ledger::open_in_memory().unwrap();
         let account = account(&ledger);
@@ -848,6 +899,7 @@ mod tests {
             ledger.move_category_rows(missing, None).map(drop),
             ledger.rename_category(missing, &name("Pets")),
             ledger.set_category_target(missing, Some(target(1, "GBP"))),
+            ledger.set_category_kind(missing, CategoryKind::Income),
         ] {
             assert!(
                 matches!(result, Err(Error::UnknownCategory(id)) if id == missing),

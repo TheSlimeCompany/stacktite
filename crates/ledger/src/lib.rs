@@ -10,6 +10,7 @@ mod migrations;
 mod month_ends;
 mod open_failure;
 mod review;
+mod spending;
 mod storage;
 mod text_form;
 mod today;
@@ -25,8 +26,8 @@ pub use backup::ExistingFile;
 pub use categories::{CategoryId, CategoryRows, StoredCategory, same_category_name};
 pub use changes::Change;
 pub use filter::{
-    CategoryFilter, MAX_SEARCH_LENGTH, Period, PeriodEndsBeforeItStarts, Search, SearchTooLong,
-    TransactionFilter, TransactionTotal, TransactionTotals,
+    CategoryFilter, Flow, MAX_SEARCH_LENGTH, Period, PeriodEndsBeforeItStarts, Search,
+    SearchTooLong, TransactionFilter, TransactionTotal, TransactionTotals,
 };
 pub use import::{
     AccountImports, ImportId, ImportOutcome, ImportPreview, ImportSource, ImportStart,
@@ -35,6 +36,10 @@ pub use import::{
 pub use month_ends::{AccountMonthEnds, CurrencyMonthEnds, MonthEndBalances, TotalAtMonthEnd};
 pub use open_failure::OpenFailure;
 pub use review::{Review, ToReview};
+pub use spending::{
+    CashFlow, CategoryMonths, CategorySpending, CurrencyMonths, CurrencySpending, LikelyPairs,
+    MonthlySpending, SpendingFigure, SpendingReport, Spent, UncategorisedSpending,
+};
 pub use storage::Storage;
 pub use text_form::{TextFormError, TextPart};
 pub use today::today;
