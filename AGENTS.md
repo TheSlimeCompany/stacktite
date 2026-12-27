@@ -117,6 +117,7 @@ The crate boundaries are deliberate. Don't cross them to save a few lines.
 - When the Paper MCP tools are available, take exact sizes, colours and spacing from the design with them (tokens, `get_computed_styles`, `get_jsx`), not from screenshots.
 - Views get small view models from the ledger. Don't hold rows or connections in views.
 - Views don't poll the ledger themselves. Each observes the app's one `LedgerWatch` and keeps a `Freshness` to decide when to reload, and the app's writes go through `LedgerWatch::write` so every view reloads at once (`crates/ui/src/watch.rs`).
+- A change the user can undo goes through the app's one `Changes` (`crates/ui/src/changes.rs`), whichever view makes it. It runs changes in the order they were made and holds the last one for ⌘Z.
 - Views don't handle `SchemaTooNew`. Once any ledger call is refused with it, the shell draws the "Updated while open" board in place of everything else. Draw anything that opens over the app, such as a sheet or dialog, inside the shell's window so that it is replaced too.
 - Model anything with phases, such as loading or a multi-step sheet, as one enum whose variants hold only the data that phase has, as `Load` does in `crates/ui/src/places/ledger.rs`. Don't spread the phase over booleans and `Option`s that have to be reset together.
 - Background work can finish after the user has moved on. Before applying a result, check that it answers the latest request, as `fetch_more` in the same file does with `generation`, and drop it if it doesn't.

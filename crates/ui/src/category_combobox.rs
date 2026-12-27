@@ -1,25 +1,26 @@
 mod choices;
 mod matching;
 
-use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    Anchor, AnchoredPositionMode, App, Bounds, Context, Div, ElementId, Entity, EntityInputHandler,
-    EventEmitter, FocusHandle, Focusable, HighlightStyle, IntoElement, KeyBinding, MouseButton,
-    MouseDownEvent, MouseMoveEvent, Pixels, Point, Rgba, ScrollStrategy, SharedString, Stateful,
-    StyledText, Subscription, Task, UniformListScrollHandle, Window, actions, anchored, canvas,
-    deferred, div, point, prelude::*, px, size, uniform_list,
+    App, Bounds, Context, Div, ElementId, Entity, EntityInputHandler, EventEmitter, FocusHandle,
+    Focusable, HighlightStyle, IntoElement, KeyBinding, MouseButton, MouseDownEvent,
+    MouseMoveEvent, Pixels, Point, Rgba, ScrollStrategy, SharedString, Stateful, StyledText,
+    Subscription, Task, UniformListScrollHandle, Window, actions, div, prelude::*, px,
+    uniform_list,
 };
 use stacktite_core::{CategoryError, CategoryName};
 use stacktite_ledger::CategoryId;
 
+use crate::FocusNext;
 use crate::focus;
 use crate::icon::Icon;
 use crate::input::{TextInput, TextInputEvent};
-use crate::popover;
+use crate::popover::{self, Placement};
+use crate::swatch;
 use crate::theme;
 pub use choices::Choice;
 use choices::{Choices, Match, Naming, Picked, Row};
@@ -27,17 +28,13 @@ use choices::{Choices, Match, Naming, Picked, Row};
 pub const KEY_CONTEXT: &str = "CategoryField";
 pub const OPEN_KEY_CONTEXT: &str = "CategoryCombobox";
 
-const GAP: Pixels = theme::SPACING_1;
 const LIST_HEIGHT: Pixels = px(225.);
 const BESIDE_THE_LIST: Pixels = px(115.);
 const ICON: Pixels = px(12.);
 const ENTER: &str = "\u{21b5}";
 const COMPOSITION_KEY: Duration = Duration::from_millis(40);
 
-actions!(
-    category_combobox,
-    [OpenList, Previous, Next, SkipRow, Cancel,]
-);
+actions!(category_combobox, [OpenList, Previous, Next, Cancel,]);
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys(key_bindings());
@@ -52,7 +49,6 @@ fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("down", OpenList, closed),
         KeyBinding::new("up", Previous, open),
         KeyBinding::new("down", Next, open),
-        KeyBinding::new("tab", SkipRow, open),
         KeyBinding::new("escape", Cancel, open),
     ]
 }
@@ -95,12 +91,6 @@ impl FieldSize {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Side {
-    Below,
-    Above,
-}
-
 enum Composition {
     None,
     Marked,
@@ -110,7 +100,6 @@ enum Composition {
 struct Open<Id> {
     choices: Choices<Id>,
     scroll: UniformListScrollHandle,
-    popover: Rc<Cell<Option<Bounds<Pixels>>>>,
     pointer: Point<Pixels>,
     composition: Composition,
 }
@@ -126,7 +115,7 @@ pub struct CategoryCombobox<Id = CategoryId> {
     size: FieldSize,
     choices: Rc<[Choice<Id>]>,
     current: Option<Id>,
-    field: Rc<Cell<Option<Bounds<Pixels>>>>,
+    placement: Placement,
     phase: Phase<Id>,
     _subscriptions: [Subscription; 2],
 }
@@ -179,7 +168,7 @@ impl<Id: Copy + Eq + 'static> CategoryCombobox<Id> {
             size,
             choices: choices.into(),
             current,
-            field: Rc::default(),
+            placement: Placement::default(),
             phase: Phase::Closed,
             _subscriptions: subscriptions,
         }
@@ -225,10 +214,10 @@ impl<Id: Copy + Eq + 'static> CategoryCombobox<Id> {
         if let Some(index) = choices.highlighted_match() {
             scroll.scroll_to_item(index, ScrollStrategy::Center);
         }
+        self.placement.reopened();
         self.phase = Phase::Open(Open {
             choices,
             scroll,
-            popover: Rc::default(),
             pointer: window.mouse_position(),
             composition: Composition::None,
         });
@@ -400,33 +389,8 @@ impl<Id: Copy + Eq + 'static> CategoryCombobox<Id> {
         cx: &mut Context<Self>,
     ) {
         let on_field = |field: Bounds<Pixels>| field.contains(&event.position);
-        if !self.field.get().is_some_and(on_field) {
+        if !self.placement.field().is_some_and(on_field) {
             self.finish_here(CategoryComboboxEvent::Cancelled, window, cx);
-        }
-    }
-
-    fn measure_field(&self) -> impl IntoElement {
-        let field = self.field.clone();
-        measure(move |bounds, _| field.set(Some(bounds)))
-    }
-
-    fn follow_field(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let field = self.field.clone();
-        let combobox = cx.weak_entity();
-        measure(move |bounds, cx| {
-            if field.replace(Some(bounds)) != Some(bounds) {
-                let combobox = combobox.clone();
-                cx.defer(move |cx| {
-                    combobox.update(cx, |_, cx| cx.notify()).ok();
-                });
-            }
-        })
-    }
-
-    fn side(&self, open: &Open<Id>) -> Side {
-        match (self.field.get(), open.popover.get()) {
-            (Some(field), Some(popover)) if popover.top() < field.top() => Side::Above,
-            _ => Side::Below,
         }
     }
 
@@ -434,12 +398,12 @@ impl<Id: Copy + Eq + 'static> CategoryCombobox<Id> {
         let current = self.current_choice();
         let (mark, name, colour) = match current {
             Some(choice) => (
-                swatch(theme::swatch(choice.category.swatch)),
+                swatch::filled(theme::swatch(choice.category.swatch)),
                 name_of(choice),
                 theme::COLOR_INK,
             ),
             None => (
-                hollow_swatch(),
+                swatch::hollow(),
                 SharedString::from("Uncategorised"),
                 theme::COLOR_MUTED,
             ),
@@ -472,17 +436,12 @@ impl<Id: Copy + Eq + 'static> CategoryCombobox<Id> {
                 }),
             )
             .relative()
-            .child(self.measure_field())
+            .child(self.placement.measure_field())
             .child(mark)
             .child(popover::label(colour).child(name))
     }
 
     fn render_open(&self, open: &Open<Id>, window: &Window, cx: &mut Context<Self>) -> Div {
-        let (corner, anchor, gap) = match self.side(open) {
-            Side::Below => (Anchor::BottomLeft, Anchor::TopLeft, GAP),
-            Side::Above => (Anchor::TopLeft, Anchor::BottomLeft, -GAP),
-        };
-        let target = Bounds::new(Point::default(), size(px(0.), self.size.height()));
         div()
             .key_context(OPEN_KEY_CONTEXT)
             .relative()
@@ -493,24 +452,17 @@ impl<Id: Copy + Eq + 'static> CategoryCombobox<Id> {
             .on_action(cx.listener(|combobox, _: &Next, window, cx| {
                 combobox.step(true, window, cx);
             }))
-            .on_action(cx.listener(|combobox, _: &SkipRow, window, cx| {
+            .on_action(cx.listener(|combobox, _: &FocusNext, window, cx| {
                 combobox.leave(CategoryComboboxEvent::NextUncategorised, window, cx);
             }))
             .on_action(cx.listener(|combobox, _: &Cancel, window, cx| {
                 combobox.leave(CategoryComboboxEvent::Cancelled, window, cx);
             }))
-            .child(self.follow_field(cx))
+            .child(self.placement.follow_field(cx))
             .child(self.input.clone())
             .child(
-                div().absolute().top_0().left_0().size_0().child(deferred(
-                    anchored()
-                        .position_mode(AnchoredPositionMode::Local)
-                        .anchor(anchor)
-                        .attach(target, corner)
-                        .offset(point(px(0.), gap))
-                        .snap_to_window_with_margin(theme::SPACING_2)
-                        .child(self.render_popover(open, window, cx)),
-                )),
+                self.placement
+                    .beside_field(self.size.height(), self.render_popover(open, window, cx)),
             )
     }
 
@@ -520,9 +472,11 @@ impl<Id: Copy + Eq + 'static> CategoryCombobox<Id> {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let popover = open.popover.clone();
         let count = open.choices.matches().len();
-        let height = list_height(count, room(self.field.get(), window.viewport_size().height));
+        let height = list_height(
+            count,
+            room(self.placement.field(), window.viewport_size().height),
+        );
         let scrolls = height < theme::SPACING_CONTROL * count as f32;
         let list = (count > 0).then(|| {
             uniform_list(
@@ -554,14 +508,12 @@ impl<Id: Copy + Eq + 'static> CategoryCombobox<Id> {
             });
 
         popover::panel("category-popover")
-            .relative()
-            .child(measure(move |bounds, _| popover.set(Some(bounds))))
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_mouse_down_out(cx.listener(Self::pressed_outside))
             .children(list)
-            .children((scrolls && new.is_some()).then(separator))
+            .children((scrolls && new.is_some()).then(popover::separator))
             .children(new)
-            .child(separator())
+            .child(popover::separator())
             .child(transfer)
             .child(
                 popover::hint(["\u{21b5} assign", "\u{21e5} next uncategorised", "esc"])
@@ -601,7 +553,7 @@ impl<Id: Copy + Eq + 'static> CategoryCombobox<Id> {
         });
         self.render_option(("category-option", index), row, active, cx)
             .w_full()
-            .child(swatch(theme::swatch(choice.category.swatch)))
+            .child(swatch::filled(theme::swatch(choice.category.swatch)))
             .child(
                 popover::label(label_colour(active))
                     .child(StyledText::new(name_of(choice)).with_highlights(picked)),
@@ -667,7 +619,7 @@ fn label_colour(active: bool) -> Rgba {
 
 fn room(field: Option<Bounds<Pixels>>, window: Pixels) -> Pixels {
     let beside = field.map_or(window, |field| {
-        field.top().max(window - field.bottom()) - GAP
+        field.top().max(window - field.bottom()) - popover::GAP
     });
     beside - theme::SPACING_2
 }
@@ -677,40 +629,6 @@ fn list_height(count: usize, room: Pixels) -> Pixels {
     whole
         .min(LIST_HEIGHT)
         .min((room - BESIDE_THE_LIST).max(theme::SPACING_CONTROL))
-}
-
-fn measure(report: impl Fn(Bounds<Pixels>, &mut App) + 'static) -> impl IntoElement {
-    canvas(
-        move |bounds, _window, cx| report(bounds, cx),
-        |_bounds, (), _window, _cx| {},
-    )
-    .absolute()
-    .top_0()
-    .left_0()
-    .size_full()
-}
-
-fn mark() -> Div {
-    div()
-        .flex_none()
-        .size(theme::SPACING_SWATCH)
-        .rounded(theme::RADIUS_SWATCH)
-}
-
-fn swatch(colour: Rgba) -> Div {
-    mark().bg(colour)
-}
-
-fn hollow_swatch() -> Div {
-    mark().border(px(1.5)).border_color(theme::COLOR_ATTENTION)
-}
-
-fn separator() -> Div {
-    div()
-        .flex_none()
-        .h(px(1.))
-        .my(theme::SPACING_1)
-        .bg(theme::COLOR_HAIRLINE)
 }
 
 fn render_no_categories() -> Div {
@@ -755,9 +673,9 @@ fn render_refusal(error: &CategoryError) -> Div {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
 
-    use gpui::{AnyWindowHandle, AsyncApp, Keystroke, PlatformInput, WindowOptions};
+    use gpui::{AnyWindowHandle, AsyncApp, Keystroke, PlatformInput, WindowOptions, point, size};
     use stacktite_core::{Category, Swatch};
 
     use super::*;
@@ -941,9 +859,10 @@ mod tests {
         fn bounds(&self, cx: &mut AsyncApp) -> (Bounds<Pixels>, Bounds<Pixels>) {
             self.combobox
                 .read_with(cx, |combobox, _| match &combobox.phase {
-                    Phase::Open(open) => {
-                        (combobox.field.get().unwrap(), open.popover.get().unwrap())
-                    }
+                    Phase::Open(_) => (
+                        combobox.placement.field().unwrap(),
+                        combobox.placement.popover().unwrap(),
+                    ),
                     Phase::Closed => panic!("the list is closed"),
                 })
         }
@@ -1368,6 +1287,6 @@ mod tests {
 
     #[test]
     fn every_key_binding_parses() {
-        assert_eq!(key_bindings().len(), 7);
+        assert_eq!(key_bindings().len(), 6);
     }
 }

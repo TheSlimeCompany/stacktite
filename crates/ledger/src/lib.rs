@@ -2,6 +2,7 @@ mod accounts;
 mod app_settings;
 mod backup;
 mod categories;
+mod changes;
 mod csv_mappings;
 mod filter;
 mod import;
@@ -21,6 +22,7 @@ pub use accounts::{
 pub use app_settings::{ChosenPeriod, LedgerPeriod};
 pub use backup::ExistingFile;
 pub use categories::{CategoryId, StoredCategory, same_category_name};
+pub use changes::Change;
 pub use filter::{
     CategoryFilter, MAX_SEARCH_LENGTH, Period, PeriodEndsBeforeItStarts, Search, SearchTooLong,
     TransactionFilter, TransactionTotal, TransactionTotals,
@@ -37,7 +39,7 @@ pub use today::today;
 pub use transactions::{
     MAX_PAGE_SIZE, StoredTransaction, TransactionCursor, TransactionId, TransactionPage,
 };
-pub use transfers::{SuggestedTransfer, TransferChange, TransferId, TransferSide};
+pub use transfers::{SuggestedTransfer, TransferId, TransferSide};
 
 use std::cell::Cell;
 use std::ops::{Deref, DerefMut};
@@ -159,9 +161,9 @@ pub enum Error {
     #[error("a transfer has no category; take the transfer mark off before choosing one")]
     TransferHasNoCategory,
     #[error("these two transactions are no longer a likely transfer; check again")]
-    SuggestedTransferChanged,
+    SuggestedChanged,
     #[error("something has changed since, so this can't be undone")]
-    TransferChangeOutdated,
+    ChangeOutdated,
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
 }
@@ -574,8 +576,8 @@ mod tests {
             Error::TransferOfNothing,
             Error::TransferNamesItsOwnAccount,
             Error::TransferHasNoCategory,
-            Error::SuggestedTransferChanged,
-            Error::TransferChangeOutdated,
+            Error::SuggestedChanged,
+            Error::ChangeOutdated,
             Error::Sqlite(rusqlite::Error::QueryReturnedNoRows),
         ];
 

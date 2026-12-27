@@ -2,7 +2,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui::{AnyWindowHandle, AsyncApp, WindowHandle, WindowOptions, point};
+use gpui::{AsyncApp, WindowHandle, WindowOptions, point};
+use stacktite_ledger::Ledger;
 
 use super::*;
 use crate::period::Step;
@@ -127,7 +128,10 @@ fn following(
                         name: "Everyday".into(),
                         from: Place::Accounts,
                     });
-                    cx.new(|cx| LedgerView::showing(drill, watch, followed, picker, cx))
+                    let changes = cx.new(|_| Changes::new(watch.clone()));
+                    cx.new(|cx| {
+                        LedgerView::showing(drill, watch, followed, picker, changes, window, cx)
+                    })
                 })
             });
             let shown = Following {

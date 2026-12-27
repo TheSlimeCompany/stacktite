@@ -21,10 +21,7 @@ fn two_accounts() -> (Ledger, AccountId, AccountId) {
 }
 
 fn assert_no_longer_likely<T: std::fmt::Debug>(result: Result<T>) {
-    assert!(
-        matches!(result, Err(Error::SuggestedTransferChanged)),
-        "{result:?}"
-    );
+    assert!(matches!(result, Err(Error::SuggestedChanged)), "{result:?}");
 }
 
 #[test]
@@ -118,18 +115,18 @@ fn a_one_sided_transfer_is_suggested_only_with_the_account_it_names() {
     let into = add(&ledger, card, "2026-12-07", 10_000);
 
     for (marked, right) in [(out, card), (into, everyday)] {
-        ledger.mark_transfer(marked, None).unwrap();
+        ledger.mark_transfers(&[marked], None).unwrap();
         assert_eq!(pairs(&ledger), [(out, into)]);
-        ledger.mark_transfer(marked, Some(right)).unwrap();
+        ledger.mark_transfers(&[marked], Some(right)).unwrap();
         assert_eq!(pairs(&ledger), [(out, into)]);
-        ledger.mark_transfer(marked, Some(savings)).unwrap();
+        ledger.mark_transfers(&[marked], Some(savings)).unwrap();
         assert_eq!(pairs(&ledger), []);
         assert_no_longer_likely(ledger.accept_suggested_transfer(out, into));
-        ledger.unmark_transfer(marked).unwrap();
+        ledger.unmark_transfers(&[marked]).unwrap();
     }
 
-    ledger.mark_transfer(out, Some(card)).unwrap();
-    ledger.mark_transfer(into, Some(everyday)).unwrap();
+    ledger.mark_transfers(&[out], Some(card)).unwrap();
+    ledger.mark_transfers(&[into], Some(everyday)).unwrap();
     ledger.accept_suggested_transfer(out, into).unwrap();
     assert_eq!(row(&ledger, out).transfer.unwrap().other_side, Some(into));
     assert_eq!(pairs(&ledger), []);
@@ -186,7 +183,7 @@ fn accepting_links_the_pair_and_undoing_it_puts_the_suggestion_back() {
     let out = add(&ledger, everyday, "2026-12-04", -10_000);
     let into = add(&ledger, card, "2026-12-07", 10_000);
     let category = categorise(&ledger, out, 5);
-    ledger.mark_transfer(into, Some(everyday)).unwrap();
+    ledger.mark_transfers(&[into], Some(everyday)).unwrap();
     let before = everything(&ledger);
     let suggested = ledger.suggested_transfers().unwrap().1;
     assert_eq!(suggested.len(), 1);
@@ -198,7 +195,7 @@ fn accepting_links_the_pair_and_undoing_it_puts_the_suggestion_back() {
     assert_eq!(row(&ledger, out).transfer.unwrap().other_side, Some(into));
     assert_eq!(pairs(&ledger), []);
 
-    ledger.undo_transfer_change(&change).unwrap();
+    ledger.undo_change(&change).unwrap();
     assert_eq!(everything(&ledger), before);
     assert_eq!(ledger.suggested_transfers().unwrap().1, suggested);
 }
@@ -227,7 +224,7 @@ fn accepting_or_dismissing_a_pair_that_is_not_likely_is_refused_and_stores_nothi
     elsewhere.link_transfer(other_out, into).unwrap();
     refused(out, into);
     refused(other_out, into);
-    elsewhere.unmark_transfer(into).unwrap();
+    elsewhere.unmark_transfers(&[into]).unwrap();
 
     elsewhere.dismiss_suggested_transfer(out, into).unwrap();
     assert_no_longer_likely(ledger.accept_suggested_transfer(out, into));
@@ -276,13 +273,13 @@ fn taking_the_mark_off_a_linked_pair_keeps_it_from_being_suggested_again() {
     let out = add(&ledger, everyday, "2026-12-04", -10_000);
     let into = add(&ledger, card, "2026-12-07", 10_000);
     ledger.accept_suggested_transfer(out, into).unwrap();
-    ledger.unmark_transfer(into).unwrap();
+    ledger.unmark_transfers(&[into]).unwrap();
     assert_eq!(pairs(&ledger), []);
     ledger.restore_suggested_transfer(out, into).unwrap();
     assert_eq!(pairs(&ledger), [(out, into)]);
 
-    ledger.mark_transfer(out, None).unwrap();
-    ledger.unmark_transfer(out).unwrap();
+    ledger.mark_transfers(&[out], None).unwrap();
+    ledger.unmark_transfers(&[out]).unwrap();
     assert_eq!(
         pairs(&ledger),
         [(out, into)],

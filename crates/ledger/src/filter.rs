@@ -395,9 +395,9 @@ mod tests {
             let id = insert(ledger, account, code, &entry);
             if random.below(3) > 0 {
                 let category = categories[random.below(3)].id;
-                ledger.set_transaction_category(id, Some(category)).unwrap();
+                ledger.set_category(&[id], Some(category)).unwrap();
             } else if random.below(3) == 0 {
-                ledger.mark_transfer(id, None).unwrap();
+                ledger.mark_transfers(&[id], None).unwrap();
             }
         }
         let everything = every_page(ledger, &TransactionFilter::everything(), 500);

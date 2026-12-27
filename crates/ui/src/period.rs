@@ -67,6 +67,10 @@ impl AppPeriod {
         }
     }
 
+    pub fn is_all_time(&self) -> bool {
+        self.chosen() == Some(ChosenPeriod::AllTime)
+    }
+
     pub fn problem(&self) -> Option<&SharedString> {
         match &self.state {
             State::Unreadable(message) => Some(message),

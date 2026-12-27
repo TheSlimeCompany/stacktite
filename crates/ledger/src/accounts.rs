@@ -1705,13 +1705,13 @@ mod tests {
                 .unwrap();
             let category = ledger.list_categories().unwrap().1[0].id;
             ledger
-                .set_transaction_category(page.transactions[0].id, Some(category))
+                .set_category(&[page.transactions[0].id], Some(category))
                 .unwrap();
             let (_, page) = ledger
                 .list_transactions(&crate::TransactionFilter::account(saver), None, 10)
                 .unwrap();
             ledger
-                .mark_transfer(page.transactions[0].id, Some(everyday))
+                .mark_transfers(&[page.transactions[0].id], Some(everyday))
                 .unwrap();
             let kept = (details(&ledger, saver), rows_referring_to(&ledger, saver));
             assert!(
@@ -1771,12 +1771,14 @@ mod tests {
         let ids = |account| -> Vec<_> { newest_first(account).iter().map(|t| t.id).collect() };
         let (paid, received) = (ids(everyday), ids(card));
         ledger.link_transfer(paid[2], received[3]).unwrap();
-        ledger.mark_transfer(paid[1], Some(card)).unwrap();
+        ledger.mark_transfers(&[paid[1]], Some(card)).unwrap();
         ledger
             .dismiss_suggested_transfer(paid[0], received[2])
             .unwrap();
-        ledger.mark_transfer(received[1], None).unwrap();
-        ledger.mark_transfer(received[0], Some(everyday)).unwrap();
+        ledger.mark_transfers(&[received[1]], None).unwrap();
+        ledger
+            .mark_transfers(&[received[0]], Some(everyday))
+            .unwrap();
         let contents = details(&ledger, card).contents;
         assert_eq!((contents.transfers(), contents.other_sides()), (3, 1));
         assert_eq!(contents.named_by_transfers(), 1);
@@ -1813,10 +1815,12 @@ mod tests {
         };
         let changes: [&dyn Fn(); 3] = [
             &|| {
-                elsewhere.mark_transfer(only(everyday), None).unwrap();
+                elsewhere.mark_transfers(&[only(everyday)], None).unwrap();
             },
             &|| {
-                elsewhere.mark_transfer(only(card), Some(everyday)).unwrap();
+                elsewhere
+                    .mark_transfers(&[only(card)], Some(everyday))
+                    .unwrap();
             },
             &|| {
                 elsewhere.link_transfer(only(everyday), only(card)).unwrap();
