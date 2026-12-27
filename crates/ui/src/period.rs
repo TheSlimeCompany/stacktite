@@ -13,6 +13,9 @@ pub enum Shown {
     Months(MonthRange),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Choice(Option<ChosenPeriod>);
+
 #[derive(Debug, PartialEq, Eq)]
 enum State {
     Reading,
@@ -85,29 +88,48 @@ impl AppPeriod {
     }
 
     pub fn choose(&mut self, chosen: ChosenPeriod, cx: &mut Context<Self>) {
+        self.set(Some(chosen), cx);
+    }
+
+    pub fn choice(&self) -> Option<Choice> {
+        match &self.state {
+            State::Read(period) => Some(Choice(period.chosen)),
+            _ => None,
+        }
+    }
+
+    pub fn return_to(&mut self, choice: Choice, cx: &mut Context<Self>) {
+        self.set(choice.0, cx);
+    }
+
+    fn set(&mut self, chosen: Option<ChosenPeriod>, cx: &mut Context<Self>) {
         if let State::Read(period) = &mut self.state
-            && period.chosen != Some(chosen)
+            && period.chosen != chosen
         {
-            period.chosen = Some(chosen);
+            period.chosen = chosen;
             cx.notify();
             self.save(cx);
         }
     }
 
-    fn chosen(&self) -> Option<ChosenPeriod> {
-        match &self.state {
-            State::Read(period) => period.chosen,
-            _ => None,
-        }
+    pub fn chosen(&self) -> Option<ChosenPeriod> {
+        self.choice()?.0
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
-        let Some(chosen) = self.chosen().filter(|_| !self.saving) else {
+        if self.saving {
             return;
-        };
+        }
+        let chosen = self.chosen();
         self.saving = true;
         let write = self.watch.update(cx, |watch, cx| {
-            watch.write(move |ledger| ledger.choose_period(chosen), cx)
+            watch.write(
+                move |ledger| match chosen {
+                    Some(chosen) => ledger.choose_period(chosen),
+                    None => ledger.forget_period(),
+                },
+                cx,
+            )
         });
         cx.spawn(async move |this, cx| {
             if let Err(error) = write.await {
@@ -115,7 +137,7 @@ impl AppPeriod {
             }
             this.update(cx, |period, cx| {
                 period.saving = false;
-                if period.chosen() != Some(chosen) {
+                if period.chosen() != chosen {
                     period.save(cx);
                 }
             })

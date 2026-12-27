@@ -8,6 +8,7 @@ use stacktite_ledger::Ledger;
 use super::*;
 use crate::period::Step;
 use crate::period::months::tests::range;
+use crate::places::Place;
 use crate::synthetic::{account, import_on};
 
 struct Following {
@@ -124,7 +125,7 @@ fn following(
                 cx.open_window(WindowOptions::default(), move |window, cx| {
                     let picker = cx.new(|cx| PeriodPicker::new(followed.clone(), window, cx));
                     let drill = drilled.map(|account| Drill {
-                        account,
+                        filter: TransactionFilter::account(account),
                         name: "Everyday".into(),
                         from: Place::Accounts,
                     });

@@ -10,6 +10,7 @@ use stacktite_ledger::{CategoryId, Ledger, StoredTransaction};
 use super::register::Category;
 use super::register::tests::{account, date, import, ledger_with};
 use super::*;
+use crate::places::Place;
 use crate::tests::{Open, in_a_window_over};
 
 const DAY: (u16, u8) = (2026, 11);
@@ -569,7 +570,7 @@ fn a_change_made_in_one_account_is_undone_from_the_whole_ledger() {
         let bills = named(&shown.open.ledger, "Bills");
         let (_, accounts) = shown.open.ledger.list_accounts().unwrap();
         let drill = Drill {
-            account: accounts[0].id,
+            filter: TransactionFilter::account(accounts[0].id),
             name: "Current".into(),
             from: Place::Accounts,
         };

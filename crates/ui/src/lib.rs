@@ -16,6 +16,7 @@ pub mod period_picker;
 pub mod places;
 mod popover;
 pub mod review;
+pub mod search_field;
 pub mod segmented;
 pub mod select;
 pub mod settings;
@@ -48,13 +49,13 @@ use changes::Changes;
 use empty_state::EmptyState;
 use import_sheet::model::Committed;
 use import_sheet::{ImportSheet, ImportSheetEvent};
-use period::{AppPeriod, Step};
+use period::{AppPeriod, Choice, Step};
 use period_picker::{PeriodPicker, StepBack, StepForward};
 use places::accounts::{AccountOpened, AccountsView};
 use places::ledger::editing::{FocusRowAbove, FocusRowBelow, UndoLastChange};
 use places::ledger::{AccountDeleted, Drill, LedgerView};
 use places::not_built::NotBuiltView;
-use places::{GoBack, OpenAccounts, OpenHome, OpenLedger, OpenTrends, Place};
+use places::{GoBack, OpenAccounts, OpenHome, OpenLedger, OpenTrends, Place, SearchLedger};
 use review::{ReviewCount, ReviewSheet, ReviewSheetEvent};
 use settings::{Settings, SettingsEvent};
 use sidebar::Sidebar;
@@ -184,6 +185,7 @@ pub fn bind_all_keys(cx: &mut App) {
     button::bind_keys(cx);
     segmented::bind_keys(cx);
     select::bind_keys(cx);
+    search_field::bind_keys(cx);
     category_combobox::bind_keys(cx);
     transfer_menu::bind_keys(cx);
     period_picker::bind_keys(cx);
@@ -228,6 +230,7 @@ struct Shell {
     changes: Entity<Changes>,
     ledger: Entity<LedgerView>,
     drilled: Option<Entity<LedgerView>>,
+    period_before_drill: Option<Choice>,
     accounts: Entity<AccountsView>,
     not_built: Entity<NotBuiltView>,
     focus: FocusHandle,
@@ -270,6 +273,7 @@ impl Shell {
                 LedgerView::new(watch.clone(), period, picker, changes.clone(), window, cx)
             }),
             drilled: None,
+            period_before_drill: None,
             accounts,
             not_built: cx.new(|cx| NotBuiltView::new(watch.clone(), Place::FIRST, cx)),
             watch,
@@ -462,6 +466,7 @@ impl Shell {
             return;
         }
         self.period_picker.update(cx, |picker, cx| picker.close(cx));
+        self.period_before_drill = self.period.read(cx).choice();
         let watch = self.watch.clone();
         let (period, picker) = (self.period.clone(), self.period_picker.clone());
         let changes = self.changes.clone();
@@ -512,9 +517,13 @@ impl Shell {
             return;
         };
         self.open(drill.from, window, cx);
-        if drill.from == Place::Accounts {
+        if let Some(before) = self.period_before_drill.take() {
+            self.period
+                .update(cx, |period, cx| period.return_to(before, cx));
+        }
+        if let Some(account) = drill.account().filter(|_| drill.from == Place::Accounts) {
             self.accounts
-                .update(cx, |view, cx| view.focus_account(drill.account, window, cx));
+                .update(cx, |view, cx| view.focus_account(account, window, cx));
         }
     }
 }
@@ -573,6 +582,9 @@ impl Render for Shell {
                     }))
                     .on_action(cx.listener(|this, _: &FocusRowBelow, window, cx| {
                         this.in_the_ledger(cx, |view, cx| view.step(true, window, cx));
+                    }))
+                    .on_action(cx.listener(|this, _: &SearchLedger, window, cx| {
+                        this.in_the_ledger(cx, |view, cx| view.focus_search(window, cx));
                     }))
                     .on_action(cx.listener(|this, _: &UndoLastChange, _, cx| {
                         this.in_the_ledger(cx, |view, cx| view.undo(cx));

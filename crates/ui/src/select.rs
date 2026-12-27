@@ -1,12 +1,15 @@
 use gpui::{
-    App, BoxShadow, Context, EventEmitter, FocusHandle, Focusable, FontWeight, IntoElement,
-    KeyBinding, MouseButton, Pixels, SharedString, Subscription, Window, actions, anchored,
-    deferred, div, prelude::*, px,
+    App, BoxShadow, Context, Div, EventEmitter, FocusHandle, Focusable, FontWeight, IntoElement,
+    KeyBinding, MouseButton, Pixels, ScrollHandle, SharedString, Stateful, Subscription, Window,
+    actions, anchored, deferred, div, prelude::*, px,
 };
+use stacktite_core::Swatch;
 
+use crate::button;
 use crate::focus;
 use crate::icon::Icon;
 use crate::popover::{self, ring, top_highlight};
+use crate::swatch;
 use crate::theme;
 
 pub const KEY_CONTEXT: &str = "Select";
@@ -16,6 +19,7 @@ const CHEVRON: Pixels = px(12.);
 const CONTROL_GAP: Pixels = theme::SPACING_1_5;
 const CONTROL_LEFT: Pixels = theme::SPACING_2_5;
 const CONTROL_RIGHT: Pixels = theme::SPACING_2;
+const FILTER_VALUE: Pixels = theme::CONTAINER_COLUMN_CATEGORY;
 
 actions!(
     select,
@@ -41,11 +45,27 @@ fn key_bindings() -> Vec<KeyBinding> {
     ]
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mark {
+    Category(Swatch),
+    Uncategorised,
+}
+
+impl Mark {
+    fn render(self) -> Div {
+        match self {
+            Mark::Category(colour) => swatch::filled(theme::swatch(colour)),
+            Mark::Uncategorised => swatch::hollow(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectOption {
     pub label: SharedString,
     pub detail: Option<SharedString>,
     pub faint: bool,
+    pub mark: Option<Mark>,
 }
 
 impl SelectOption {
@@ -54,7 +74,13 @@ impl SelectOption {
             label: label.into(),
             detail: None,
             faint: false,
+            mark: None,
         }
+    }
+
+    pub fn mark(mut self, mark: Mark) -> Self {
+        self.mark = Some(mark);
+        self
     }
 
     pub fn detail(mut self, detail: impl Into<SharedString>) -> Self {
@@ -146,8 +172,17 @@ pub enum SelectEvent {
     Chosen(usize),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Look {
+    Button,
+    Filter(SharedString),
+}
+
 pub struct Select {
     focus: FocusHandle,
+    clear_focus: FocusHandle,
+    look: Look,
+    scroll: ScrollHandle,
     options: Vec<SelectOption>,
     chosen: Option<usize>,
     placeholder: SharedString,
@@ -179,6 +214,9 @@ impl Select {
         });
         Select {
             focus,
+            clear_focus: cx.focus_handle(),
+            look: Look::Button,
+            scroll: ScrollHandle::new(),
             options: Vec::new(),
             chosen: None,
             placeholder: placeholder.into(),
@@ -189,6 +227,17 @@ impl Select {
             regular: false,
             _blur: blur,
         }
+    }
+
+    pub fn filter(
+        label: impl Into<SharedString>,
+        all: impl Into<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut select = Select::new(all, window, cx);
+        select.look = Look::Filter(label.into());
+        select
     }
 
     pub fn with_min_width(mut self, min_width: Pixels) -> Self {
@@ -211,6 +260,10 @@ impl Select {
         self.options = options;
         self.menu = None;
         cx.notify();
+    }
+
+    pub fn options(&self) -> &[SelectOption] {
+        &self.options
     }
 
     pub fn chosen(&self) -> Option<usize> {
@@ -240,7 +293,19 @@ impl Select {
             return;
         }
         self.menu = Menu::open(self.chosen, self.options.len());
+        self.show_highlighted();
         cx.notify();
+    }
+
+    fn show_highlighted(&self) {
+        if let Some(menu) = self.menu {
+            self.scroll.scroll_to_item(menu.highlighted());
+        }
+    }
+
+    fn clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        self.choose(0, cx);
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
@@ -252,6 +317,7 @@ impl Select {
     fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
         if let Some(menu) = self.menu {
             self.menu = Some(menu.step(delta, self.options.len()));
+            self.show_highlighted();
             cx.notify();
         }
     }
@@ -316,6 +382,7 @@ impl Select {
             popover::option(("select-option", index), highlighted)
                 .on_mouse_move(cx.listener(move |select, _, _window, cx| select.hover(index, cx)))
                 .on_click(cx.listener(move |select, _, _window, cx| select.choose(index, cx)))
+                .children(option.mark.map(Mark::render))
                 .child(
                     popover::label(colour)
                         .when(chosen, |label| label.font_weight(theme::FONT_WEIGHT_MEDIUM))
@@ -348,14 +415,15 @@ impl Select {
                     .flex()
                     .flex_col()
                     .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
                     .children(options),
             )
             .child(hint)
     }
 }
 
-impl Render for Select {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl Select {
+    fn button_face(&self, control: Stateful<Div>, window: &Window) -> Stateful<Div> {
         let chosen = self.chosen.and_then(|index| self.options.get(index));
         let (label, detail) = match chosen {
             Some(option) => (option.label.clone(), option.detail.clone()),
@@ -363,29 +431,9 @@ impl Render for Select {
         };
         let faint = chosen.is_some_and(|option| option.faint);
         let weight = chosen.map_or(theme::FONT_WEIGHT_REGULAR, |option| self.weight(option));
-        let open = self.menu;
-
-        let control = div()
-            .id("select-control")
-            .key_context(if open.is_some() {
-                MENU_KEY_CONTEXT
-            } else {
-                KEY_CONTEXT
-            })
-            .track_focus(focus::control(&self.focus, self.disabled))
-            .h(theme::SPACING_CONTROL)
+        control
             .w(self.width(window))
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap(CONTROL_GAP)
-            .pl(CONTROL_LEFT)
             .pr(CONTROL_RIGHT)
-            .rounded(theme::RADIUS_MD)
-            .bg(theme::COLOR_SURFACE)
-            .shadow(resting_shadow())
-            .text_size(theme::TEXT_LABEL)
-            .line_height(theme::LEADING_LABEL)
             .child(
                 div()
                     .min_w_0()
@@ -416,15 +464,109 @@ impl Render for Select {
                 Icon::ChevronDown
                     .render(CHEVRON, theme::COLOR_MUTED)
                     .ml_auto(),
-            );
+            )
+    }
+
+    fn filter_face(
+        &self,
+        label: SharedString,
+        control: Stateful<Div>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let control = control.child(
+            div()
+                .flex_none()
+                .text_color(theme::COLOR_FAINT)
+                .child(label),
+        );
+        let Some(option) = self.narrowed_to() else {
+            return control
+                .pr(CONTROL_RIGHT)
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(theme::COLOR_INK_2)
+                        .child(self.placeholder.clone()),
+                )
+                .child(Icon::ChevronDown.render(CHEVRON, theme::COLOR_MUTED));
+        };
+        let this = cx.entity().downgrade();
+        control
+            .pr(theme::SPACING_1_5)
+            .children(option.mark.map(Mark::render))
+            .child(filter_value(option.label.clone()))
+            .child(button::clear(
+                "select-clear",
+                &self.clear_focus,
+                move |window, cx| {
+                    this.update(cx, |select, cx| select.clear(window, cx)).ok();
+                },
+            ))
+    }
+
+    fn narrowed_to(&self) -> Option<&SelectOption> {
+        match (&self.look, self.chosen) {
+            (Look::Filter(_), Some(index)) if index > 0 => self.options.get(index),
+            _ => None,
+        }
+    }
+
+    fn is_filled(&self) -> bool {
+        self.look == Look::Button || self.narrowed_to().is_some()
+    }
+}
+
+pub(crate) fn filter_value(value: SharedString) -> Div {
+    div()
+        .max_w(FILTER_VALUE)
+        .truncate()
+        .font_weight(theme::FONT_WEIGHT_MEDIUM)
+        .text_color(theme::COLOR_INK)
+        .child(value)
+}
+
+impl Render for Select {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.menu;
+        let filled = self.is_filled();
+
+        let control = div()
+            .id("select-control")
+            .key_context(if open.is_some() {
+                MENU_KEY_CONTEXT
+            } else {
+                KEY_CONTEXT
+            })
+            .track_focus(focus::control(&self.focus, self.disabled))
+            .h(theme::SPACING_CONTROL)
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(CONTROL_GAP)
+            .pl(CONTROL_LEFT)
+            .rounded(theme::RADIUS_MD)
+            .when(filled, |control| control.bg(theme::COLOR_SURFACE))
+            .shadow(resting_shadow(filled))
+            .text_size(theme::TEXT_LABEL)
+            .line_height(theme::LEADING_LABEL);
+        let control = match self.look.clone() {
+            Look::Button => self.button_face(control, window),
+            Look::Filter(label) => self.filter_face(label, control, cx),
+        };
 
         let control = if self.disabled {
             control.opacity(theme::OPACITY_DISABLED)
         } else {
             control
                 .cursor_pointer()
-                .hover(|style| style.bg(theme::COLOR_SURFACE_HOVER))
-                .focus_visible(|style| style.shadow(focused_shadow()))
+                .hover(move |style| {
+                    style.bg(if filled {
+                        theme::COLOR_SURFACE_HOVER
+                    } else {
+                        theme::COLOR_SURFACE
+                    })
+                })
+                .focus_visible(move |style| style.shadow(focused_shadow(filled)))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|select, _, window, cx| {
@@ -435,7 +577,10 @@ impl Render for Select {
                         cx.stop_propagation();
                     }),
                 )
-                .on_action(cx.listener(|select, _: &OpenMenu, _window, cx| select.open(cx)))
+                .on_action(cx.listener(|select, _: &OpenMenu, window, cx| {
+                    window.focus(&select.focus, cx);
+                    select.open(cx);
+                }))
                 .on_action(
                     cx.listener(|select, _: &HighlightPrevious, _window, cx| select.step(-1, cx)),
                 )
@@ -461,16 +606,21 @@ impl Render for Select {
     }
 }
 
-fn resting_shadow() -> Vec<BoxShadow> {
-    vec![top_highlight(), ring(theme::COLOR_HAIRLINE, 1., true)]
+pub(crate) fn resting_shadow(filled: bool) -> Vec<BoxShadow> {
+    let edge = ring(theme::COLOR_HAIRLINE, 1., true);
+    if filled {
+        vec![top_highlight(), edge]
+    } else {
+        vec![edge]
+    }
 }
 
-fn focused_shadow() -> Vec<BoxShadow> {
+fn focused_shadow(filled: bool) -> Vec<BoxShadow> {
     let mut shadows = vec![
         ring(theme::COLOR_ACCENT_TEXT, 4., false),
         ring(theme::COLOR_GROUND, 2., false),
     ];
-    shadows.extend(resting_shadow());
+    shadows.extend(resting_shadow(filled));
     shadows
 }
 
@@ -554,17 +704,19 @@ mod tests {
 
     #[test]
     fn focus_adds_the_buttons_ring_outside_the_resting_edge() {
-        let shadows: Vec<_> = focused_shadow()
-            .iter()
-            .map(|s| (s.color, f32::from(s.spread_radius), s.inset))
-            .collect();
-        assert_eq!(
-            shadows[..2],
-            [
-                (theme::COLOR_ACCENT_TEXT.into(), 4., false),
-                (theme::COLOR_GROUND.into(), 2., false),
-            ]
-        );
-        assert_eq!(focused_shadow()[2..], resting_shadow()[..]);
+        for filled in [true, false] {
+            let shadows: Vec<_> = focused_shadow(filled)
+                .iter()
+                .map(|s| (s.color, f32::from(s.spread_radius), s.inset))
+                .collect();
+            assert_eq!(
+                shadows[..2],
+                [
+                    (theme::COLOR_ACCENT_TEXT.into(), 4., false),
+                    (theme::COLOR_GROUND.into(), 2., false),
+                ]
+            );
+            assert_eq!(focused_shadow(filled)[2..], resting_shadow(filled)[..]);
+        }
     }
 }

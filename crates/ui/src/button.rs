@@ -1,8 +1,8 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, BoxShadow, ElementId, FocusHandle, Hsla, IntoElement, KeyBinding, RenderOnce, Rgba,
-    SharedString, Window, actions, div, point, prelude::*, px,
+    AnyElement, App, BoxShadow, ElementId, FocusHandle, Hsla, IntoElement, KeyBinding, MouseButton,
+    RenderOnce, Rgba, SharedString, Window, actions, div, point, prelude::*, px,
 };
 
 use crate::focus;
@@ -309,6 +309,75 @@ pub fn back(
         .on_action(move |_: &Press, window, cx| on_key(window, cx))
         .child(Icon::ChevronLeft.render(BACK_ICON, theme::COLOR_MUTED))
         .child(label.into())
+}
+
+pub(crate) fn text(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    focus: &FocusHandle,
+    on_press: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let on_press = Rc::new(on_press);
+    let on_key = on_press.clone();
+    div()
+        .id(id)
+        .key_context(KEY_CONTEXT)
+        .track_focus(focus::control(focus, false))
+        .h(BACK)
+        .flex_none()
+        .flex()
+        .items_center()
+        .px(theme::SPACING_2)
+        .rounded(theme::RADIUS_MD)
+        .text_size(theme::TEXT_META)
+        .line_height(theme::LEADING_LABEL)
+        .text_color(theme::COLOR_MUTED)
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::COLOR_SURFACE))
+        .active(|style| style.bg(theme::COLOR_SURFACE_HOVER))
+        .focus_visible(|style| {
+            style
+                .bg(theme::COLOR_GROUND)
+                .shadow(vec![ring(theme::COLOR_ACCENT_TEXT, 2., false)])
+        })
+        .on_click(move |_, window, cx| on_press(window, cx))
+        .on_action(move |_: &Press, window, cx| on_key(window, cx))
+        .child(label.into())
+        .into_any_element()
+}
+
+const CLEAR: gpui::Pixels = px(18.);
+const CLEAR_ICON: gpui::Pixels = px(10.);
+
+pub(crate) fn clear(
+    id: impl Into<ElementId>,
+    focus: &FocusHandle,
+    on_press: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let on_press = Rc::new(on_press);
+    let on_key = on_press.clone();
+    div()
+        .id(id)
+        .key_context(KEY_CONTEXT)
+        .track_focus(focus::control(focus, false))
+        .size(CLEAR)
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(theme::RADIUS_SM)
+        .cursor_pointer()
+        .hover(|style| style.bg(theme::COLOR_WELL))
+        .focus_visible(|style| {
+            style
+                .bg(theme::COLOR_WELL)
+                .shadow(vec![ring(theme::COLOR_ACCENT_TEXT, 2., false)])
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, window, cx| on_press(window, cx))
+        .on_action(move |_: &Press, window, cx| on_key(window, cx))
+        .child(Icon::Close.render(CLEAR_ICON, theme::COLOR_MUTED))
+        .into_any_element()
 }
 
 fn ring(colour: impl Into<Hsla>, spread: f32, inset: bool) -> BoxShadow {
