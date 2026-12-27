@@ -10,6 +10,7 @@ mod migrations;
 mod month_ends;
 mod open_failure;
 mod review;
+mod rules;
 mod spending;
 mod storage;
 mod text_form;
@@ -23,7 +24,9 @@ pub use accounts::{
 };
 pub use app_settings::{ChosenPeriod, LedgerPeriod};
 pub use backup::ExistingFile;
-pub use categories::{CategoryId, CategoryRows, StoredCategory, same_category_name};
+pub use categories::{
+    CategoryId, CategoryRows, DeletedCategory, StoredCategory, same_category_name,
+};
 pub use changes::Change;
 pub use filter::{
     CategoryFilter, Flow, MAX_SEARCH_LENGTH, Period, PeriodEndsBeforeItStarts, Search,
@@ -36,6 +39,10 @@ pub use import::{
 pub use month_ends::{AccountMonthEnds, CurrencyMonthEnds, MonthEndBalances, TotalAtMonthEnd};
 pub use open_failure::OpenFailure;
 pub use review::{Review, ToReview};
+pub use rules::{
+    MAX_RULE_LENGTH, Rule, RuleAction, RuleId, RuleMatches, RuleWords, RuleWordsError, SetBy,
+    StoredRule,
+};
 pub use spending::{
     CashFlow, CategoryMonths, CategorySpending, CurrencyMonths, CurrencySpending, LikelyPairs,
     MonthlySpending, SpendingFigure, SpendingReport, Spent, UncategorisedSpending,
@@ -90,18 +97,21 @@ pub enum Error {
     #[error("there is no category with id {0}")]
     UnknownCategory(CategoryId),
     #[error(
-        "the category {name:?} is used by {transactions} {}, so it can't be deleted \
-         until {}",
-        if *.transactions == 1 { "transaction" } else { "transactions" },
-        if *.transactions == 1 {
-            "it is moved to another category or its category is cleared"
-        } else {
-            "they are moved to another category or their category is cleared"
-        }
+        "the category {name:?} is used by {}, so it can't be deleted until {}",
+        categories::users(*.transactions, *.rules),
+        categories::until_free(*.transactions, *.rules)
     )]
-    CategoryInUse { name: String, transactions: usize },
+    CategoryInUse {
+        name: String,
+        transactions: usize,
+        rules: usize,
+    },
     #[error("the category {name:?} is being deleted, so its transactions can't be moved to it")]
     MovedToDeletedCategory { name: String },
+    #[error("there is no rule with id {0}")]
+    UnknownRule(RuleId),
+    #[error("there is already a rule for {words:?}")]
+    DuplicateRule { words: String },
     #[error("there is no transaction with id {0}")]
     UnknownTransaction(TransactionId),
     #[error(
@@ -536,6 +546,11 @@ mod tests {
             Error::CategoryInUse {
                 name: "Groceries".to_owned(),
                 transactions: 3,
+                rules: 1,
+            },
+            Error::UnknownRule(RuleId(5)),
+            Error::DuplicateRule {
+                words: "LANTERN COFFEE".to_owned(),
             },
             Error::MovedToDeletedCategory {
                 name: "Groceries".to_owned(),

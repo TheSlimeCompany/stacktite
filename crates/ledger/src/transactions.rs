@@ -3,8 +3,9 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use stacktite_core::{Currency, Date, Fingerprint, Money, Transaction};
 
 use crate::filter::MatchingRows;
+use crate::rules::set_by;
 use crate::{
-    AccountId, CategoryId, Error, ImportId, Ledger, Result, Revision, TransactionFilter,
+    AccountId, CategoryId, Error, ImportId, Ledger, Result, Revision, SetBy, TransactionFilter,
     TransferId, TransferSide,
 };
 
@@ -19,6 +20,7 @@ pub struct StoredTransaction {
     pub account: AccountId,
     pub category: Option<CategoryId>,
     pub transfer: Option<TransferSide>,
+    pub set_by: Option<SetBy>,
     pub transaction: Transaction,
 }
 
@@ -200,7 +202,8 @@ pub(crate) fn page_query(
 
 pub(crate) const STORED_COLUMNS: &str = "t.id, t.account_id, t.posted, t.amount_minor, a.currency,
                 t.payee, t.memo, t.fingerprint, t.bank_transaction_id, t.category_id,
-                t.transfer_id, coalesce(o.account_id, f.other_account_id), o.id";
+                t.transfer_id, coalesce(o.account_id, f.other_account_id), o.id,
+                t.set_by, t.rule_id";
 
 pub(crate) const OTHER_SIDE: &str = "LEFT JOIN transactions AS o
              ON o.transfer_id = t.transfer_id AND o.id <> t.id
@@ -241,6 +244,7 @@ pub(crate) fn stored_transaction(row: &Row<'_>) -> rusqlite::Result<StoredTransa
         account: AccountId(row.get(1)?),
         category: row.get::<_, Option<i64>>(9)?.map(CategoryId),
         transfer,
+        set_by: set_by(row, 13, 14)?,
         transaction: Transaction {
             posted,
             amount: Money::from_minor(row.get(3)?, currency),
@@ -337,6 +341,7 @@ mod tests {
                         account,
                         category: None,
                         transfer: None,
+                        set_by: None,
                         transaction: coffee,
                     }],
                     next: None,

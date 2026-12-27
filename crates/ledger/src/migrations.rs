@@ -193,6 +193,21 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         CHECK (is_income IN (0, 1));
     UPDATE categories SET is_income = 1
         WHERE id = 5 AND name = 'Income' AND name_key = 'income';",
+    "CREATE TABLE rules (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        words TEXT NOT NULL CHECK (words <> ''),
+        words_key TEXT NOT NULL UNIQUE CHECK (words_key <> ''),
+        category_id INTEGER REFERENCES categories (id),
+        other_account_id INTEGER REFERENCES accounts (id),
+        made_at TEXT NOT NULL CHECK (made_at IS strftime('%Y-%m-%dT%H:%M:%SZ', made_at)),
+        CHECK (category_id IS NULL OR other_account_id IS NULL)
+    ) STRICT;
+    ALTER TABLE transactions ADD COLUMN set_by TEXT CHECK (set_by IN ('hand', 'rule'));
+    ALTER TABLE transactions ADD COLUMN rule_id INTEGER REFERENCES rules (id)
+        CHECK (rule_id IS NULL OR set_by IS 'rule');
+    CREATE INDEX transactions_rule ON transactions (rule_id) WHERE rule_id IS NOT NULL;
+    UPDATE transactions SET set_by = 'hand'
+        WHERE category_id IS NOT NULL OR transfer_id IS NOT NULL;",
 ];
 
 pub(crate) fn user_version(conn: &Connection) -> Result<usize> {
@@ -608,6 +623,7 @@ mod tests {
                 ("transactions_category".to_owned(), false),
                 ("transactions_import".to_owned(), false),
                 ("transactions_posted".to_owned(), false),
+                ("transactions_rule".to_owned(), false),
                 ("transactions_transfer_account".to_owned(), true),
                 ("transactions_transfer_direction".to_owned(), true),
             ]
@@ -655,7 +671,14 @@ mod tests {
             .collect();
         assert_eq!(
             parents,
-            ["accounts", "categories", "imports", "imports", "transfers"]
+            [
+                "accounts",
+                "categories",
+                "imports",
+                "imports",
+                "rules",
+                "transfers"
+            ]
         );
 
         assert!(insert_transaction(&conn, 404, "2026-01-01", "orphan").is_err());
@@ -1203,6 +1226,70 @@ mod tests {
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn migration_thirteen_counts_what_was_already_set_as_set_by_hand() {
+        let mut conn = version_two_ledger();
+        migrate(&mut conn, &MIGRATIONS[..12]).unwrap();
+        conn.execute_batch(
+            "UPDATE transactions SET category_id = 4 WHERE id = 3;
+             INSERT INTO transfers (id) VALUES (1);
+             UPDATE transactions SET transfer_id = 1 WHERE id = 4;",
+        )
+        .unwrap();
+        let before = transactions(&conn);
+
+        migrate(&mut conn, &MIGRATIONS[..13]).unwrap();
+
+        assert_eq!(transactions(&conn), before);
+        assert_eq!(
+            whole_numbers(
+                &conn,
+                "SELECT id, set_by IS 'hand', rule_id FROM transactions ORDER BY id"
+            ),
+            [
+                [Some(3), Some(1), None],
+                [Some(4), Some(1), None],
+                [Some(11), Some(0), None]
+            ]
+        );
+    }
+
+    #[test]
+    fn the_database_refuses_a_malformed_rule_or_a_row_no_rule_set() {
+        let conn = current_ledger();
+        insert_account(&conn, 1, "a").unwrap();
+        insert_transaction(&conn, 1, "2026-01-01", "x").unwrap();
+        let rule = |values: &str| {
+            conn.execute(
+                &format!(
+                    "INSERT INTO rules (words, words_key, category_id, other_account_id, made_at)
+                     VALUES ({values})"
+                ),
+                [],
+            )
+        };
+        for values in [
+            "'', 'a', 1, NULL, '2026-12-15T13:50:08Z'",
+            "'A', '', 1, NULL, '2026-12-15T13:50:08Z'",
+            "'A', 'a', 1, 1, '2026-12-15T13:50:08Z'",
+            "'A', 'a', 404, NULL, '2026-12-15T13:50:08Z'",
+            "'A', 'a', NULL, 404, '2026-12-15T13:50:08Z'",
+            "'A', 'a', 1, NULL, '2026-12-15'",
+        ] {
+            assert!(rule(values).is_err(), "{values}");
+        }
+        rule("'A', 'a', 1, NULL, '2026-12-15T13:50:08Z'").unwrap();
+        assert!(rule("'a', 'a', 2, NULL, '2026-12-15T13:50:08Z'").is_err());
+
+        let set = |values: &str| conn.execute(&format!("UPDATE transactions SET {values}"), []);
+        assert!(set("set_by = 'model'").is_err());
+        assert!(set("rule_id = 1").is_err());
+        assert!(set("set_by = 'hand', rule_id = 1").is_err());
+        assert!(set("set_by = 'rule', rule_id = 404").is_err());
+        set("set_by = 'rule', rule_id = 1").unwrap();
+        assert!(conn.execute("DELETE FROM rules", []).is_err());
     }
 
     #[test]

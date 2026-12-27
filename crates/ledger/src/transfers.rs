@@ -4,7 +4,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::accounts::find_account;
 use crate::changes::{Besides, Marks, changing, set_marks};
-use crate::{AccountId, Change, Error, Ledger, Result, TransactionId};
+use crate::{AccountId, Change, Error, Ledger, Result, SetBy, TransactionId};
 
 pub use suggestions::SuggestedTransfer;
 
@@ -46,6 +46,12 @@ struct Side {
     transfer: Option<TransferId>,
 }
 
+const NOT_A_TRANSFER: Marks = Marks {
+    category: None,
+    transfer: None,
+    by: Some(SetBy::Hand),
+};
+
 impl Ledger {
     pub fn mark_transfers(
         &self,
@@ -68,13 +74,14 @@ impl Ledger {
             }
             changing(tx, &transactions, || {
                 for side in &sides {
-                    match side.transfer {
-                        Some(transfer) => name_account(tx, transfer, other_account)?,
-                        None => {
-                            let transfer = insert_transfer(tx, other_account)?;
-                            make_side(tx, side.id, transfer)?;
+                    let transfer = match side.transfer {
+                        Some(transfer) => {
+                            name_account(tx, transfer, other_account)?;
+                            transfer
                         }
-                    }
+                        None => insert_transfer(tx, other_account)?,
+                    };
+                    make_side(tx, side.id, transfer)?;
                 }
                 Ok(Besides::default())
             })
@@ -99,7 +106,7 @@ impl Ledger {
                 let mut dismissed = Vec::new();
                 for (&transfer, sides) in &transfers {
                     for &side in sides {
-                        set_marks(tx, side, Marks::default())?;
+                        set_marks(tx, side, NOT_A_TRANSFER)?;
                     }
                     delete_transfer(tx, transfer)?;
                     if let [one, other] = sides[..] {
@@ -258,6 +265,7 @@ fn make_side(tx: &Transaction<'_>, transaction: TransactionId, of: TransferId) -
     let marks = Marks {
         category: None,
         transfer: Some(of),
+        by: Some(SetBy::Hand),
     };
     set_marks(tx, transaction, marks)
 }

@@ -12,7 +12,7 @@ use crate::{Ledger, Period, Result, Revision, StoredTransaction, SuggestedTransf
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToReview {
     Uncategorised(StoredTransaction),
-    Transfer(SuggestedTransfer),
+    Transfer(Box<SuggestedTransfer>),
 }
 
 impl ToReview {
@@ -151,7 +151,8 @@ fn review(conn: &Connection, period: Option<Period>, most: usize) -> Result<Revi
         }
     }
     for likely in within.into_iter().take(most) {
-        oldest.push(ToReview::Transfer(find_suggested(conn, likely.pair)?));
+        let suggested = find_suggested(conn, likely.pair)?;
+        oldest.push(ToReview::Transfer(Box::new(suggested)));
     }
     oldest.sort_by_key(|item| {
         let dated_by = item.dated_by();

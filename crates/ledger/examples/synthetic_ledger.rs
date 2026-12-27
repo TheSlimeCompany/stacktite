@@ -203,7 +203,7 @@ fn mark_transfers(path: &Path, payments: &[CardPayment]) -> rusqlite::Result<usi
             Payment::CardSideMissing => Some("Meridian card"),
         };
         sides += tx.execute(
-            "UPDATE transactions SET category_id = NULL, transfer_id = ?1
+            "UPDATE transactions SET category_id = NULL, transfer_id = ?1, set_by = 'hand'
              WHERE memo = ?2 AND payee IN (?3, ?4)",
             rusqlite::params![
                 transfer(named)?,
@@ -222,7 +222,8 @@ fn mark_transfers(path: &Path, payments: &[CardPayment]) -> rusqlite::Result<usi
         .collect::<rusqlite::Result<_>>()?;
     for id in one_sided {
         sides += tx.execute(
-            "UPDATE transactions SET category_id = NULL, transfer_id = ?1 WHERE id = ?2",
+            "UPDATE transactions SET category_id = NULL, transfer_id = ?1, set_by = 'hand'
+             WHERE id = ?2",
             [transfer(None)?, id],
         )?;
     }
@@ -237,7 +238,7 @@ fn categorise(path: &Path) -> rusqlite::Result<usize> {
     for (payee, category) in CATEGORIES {
         changed += tx.execute(
             "UPDATE transactions
-             SET category_id = (SELECT id FROM categories WHERE name = ?2)
+             SET category_id = (SELECT id FROM categories WHERE name = ?2), set_by = 'hand'
              WHERE payee = ?1 AND id % 10 <> 0",
             [payee, category],
         )?;

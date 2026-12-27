@@ -185,10 +185,11 @@ fn plain(ledger: &Ledger, period: Option<Period>) -> Review {
         row.category.is_none() && row.transfer.is_none() && !paired.contains(&row.id)
     });
     let mut review = Review::default();
-    for item in alone
-        .map(ToReview::Uncategorised)
-        .chain(suggested.into_iter().map(ToReview::Transfer))
-    {
+    for item in alone.map(ToReview::Uncategorised).chain(
+        suggested
+            .into_iter()
+            .map(|pair| ToReview::Transfer(Box::new(pair))),
+    ) {
         let days = match &item {
             ToReview::Uncategorised(row) => vec![row.transaction.posted],
             ToReview::Transfer(pair) => vec![
