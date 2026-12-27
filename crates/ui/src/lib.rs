@@ -2,6 +2,7 @@
 
 pub mod button;
 pub mod category_combobox;
+pub mod changes;
 pub mod dialog;
 pub mod empty_state;
 mod focus;
@@ -22,6 +23,7 @@ mod swatch;
 #[cfg(all(test, target_os = "linux"))]
 mod synthetic;
 pub mod theme;
+pub mod transfer_menu;
 mod unopened;
 pub mod watch;
 mod window_frame;
@@ -40,11 +42,13 @@ use gpui::{
 use stacktite_ledger::Ledger;
 
 use button::Button;
+use changes::Changes;
 use empty_state::EmptyState;
 use import_sheet::{ImportSheet, ImportSheetEvent};
 use period::{AppPeriod, Step};
 use period_picker::{PeriodPicker, StepBack, StepForward};
 use places::accounts::{AccountOpened, AccountsView};
+use places::ledger::editing::{FocusRowAbove, FocusRowBelow, UndoLastChange};
 use places::ledger::{AccountDeleted, Drill, LedgerView};
 use places::not_built::NotBuiltView;
 use places::{GoBack, OpenAccounts, OpenHome, OpenLedger, OpenTrends, Place};
@@ -168,6 +172,7 @@ pub fn bind_all_keys(cx: &mut App) {
     segmented::bind_keys(cx);
     select::bind_keys(cx);
     category_combobox::bind_keys(cx);
+    transfer_menu::bind_keys(cx);
     period_picker::bind_keys(cx);
     places::bind_keys(cx);
     places::accounts::bind_keys(cx);
@@ -202,6 +207,7 @@ struct Shell {
     focus_before_settings: Option<FocusHandle>,
     period: Entity<AppPeriod>,
     period_picker: Entity<PeriodPicker>,
+    changes: Entity<Changes>,
     ledger: Entity<LedgerView>,
     drilled: Option<Entity<LedgerView>>,
     accounts: Entity<AccountsView>,
@@ -230,6 +236,7 @@ impl Shell {
         });
         let period = cx.new(|cx| AppPeriod::new(watch.clone(), cx));
         let period_picker = cx.new(|cx| PeriodPicker::new(period.clone(), window, cx));
+        let changes = cx.new(|_| Changes::new(watch.clone()));
         let accounts = cx.new(|cx| AccountsView::new(watch.clone(), cx));
         let account_opened = cx.subscribe_in(
             &accounts,
@@ -240,7 +247,8 @@ impl Shell {
         );
         Shell {
             ledger: cx.new(|cx| {
-                LedgerView::new(watch.clone(), period.clone(), period_picker.clone(), cx)
+                let (period, picker) = (period.clone(), period_picker.clone());
+                LedgerView::new(watch.clone(), period, picker, changes.clone(), window, cx)
             }),
             drilled: None,
             accounts,
@@ -256,6 +264,7 @@ impl Shell {
             focus_before_settings: None,
             period,
             period_picker,
+            changes,
             focus,
             nav_focus: std::array::from_fn(|_| cx.focus_handle()),
             quit_focus: cx.focus_handle(),
@@ -387,7 +396,9 @@ impl Shell {
         self.period_picker.update(cx, |picker, cx| picker.close(cx));
         let watch = self.watch.clone();
         let (period, picker) = (self.period.clone(), self.period_picker.clone());
-        let view = cx.new(|cx| LedgerView::drilled(watch, period, picker, drill, cx));
+        let changes = self.changes.clone();
+        let view =
+            cx.new(|cx| LedgerView::drilled(watch, period, picker, changes, drill, window, cx));
         cx.subscribe_in(
             &view,
             window,
@@ -406,6 +417,19 @@ impl Shell {
 
     fn step_period(&self, step: Step, cx: &mut Context<Self>) {
         self.period.update(cx, |period, cx| period.step(step, cx));
+    }
+
+    fn in_the_ledger(
+        &self,
+        cx: &mut Context<Self>,
+        act: impl FnOnce(&mut LedgerView, &mut Context<LedgerView>),
+    ) {
+        if self.current == Place::Ledger {
+            self.drilled
+                .as_ref()
+                .unwrap_or(&self.ledger)
+                .update(cx, act);
+        }
     }
 
     fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -472,6 +496,15 @@ impl Render for Shell {
                     )
                     .on_action(cx.listener(|this, _: &StepForward, _, cx| {
                         this.step_period(Step::Forward, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &FocusRowAbove, window, cx| {
+                        this.in_the_ledger(cx, |view, cx| view.step(false, window, cx));
+                    }))
+                    .on_action(cx.listener(|this, _: &FocusRowBelow, window, cx| {
+                        this.in_the_ledger(cx, |view, cx| view.step(true, window, cx));
+                    }))
+                    .on_action(cx.listener(|this, _: &UndoLastChange, _, cx| {
+                        this.in_the_ledger(cx, |view, cx| view.undo(cx));
                     }))
                     .child(title_strip())
             })

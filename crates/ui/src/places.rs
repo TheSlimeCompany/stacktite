@@ -10,7 +10,7 @@ use crate::theme;
 
 pub const KEY_CONTEXT: &str = "Places";
 
-const NOT_TYPING: &str = "Places && !TextInput";
+pub(crate) const NOT_TYPING: &str = "Places && !TextInput && !TransferMenu";
 
 actions!(
     places,
@@ -100,6 +100,7 @@ pub fn bind_keys(cx: &mut gpui::App) {
     cx.bind_keys(key_bindings(macos));
     cx.bind_keys([back_binding(macos)]);
     cx.bind_keys(period_bindings());
+    ledger::editing::bind_keys(cx);
 }
 
 fn back_binding(macos: bool) -> KeyBinding {
@@ -181,9 +182,9 @@ mod tests {
     }
 
     #[test]
-    fn the_period_keys_know_the_places_and_the_text_input_by_their_contexts() {
-        let not_typing = format!("{KEY_CONTEXT} && !{}", crate::input::KEY_CONTEXT);
-        assert_eq!(NOT_TYPING, not_typing);
+    fn the_period_keys_know_the_places_and_what_they_leave_alone_by_their_contexts() {
+        let (typing, menu) = (crate::input::KEY_CONTEXT, crate::transfer_menu::KEY_CONTEXT);
+        assert_eq!(NOT_TYPING, format!("{KEY_CONTEXT} && !{typing} && !{menu}"));
     }
 
     #[test]
