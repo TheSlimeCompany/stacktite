@@ -8,6 +8,7 @@ use stacktite_core::{Account, AccountKind};
 use stacktite_ledger::{AccountContents, AccountDetails, AccountId, Error as LedgerError};
 
 use super::form::{self, Draft};
+use super::imports::transfers_among;
 use super::{
     error_line, field, kind_control, labelled, mark_invalid, opening_balance, status_line,
 };
@@ -444,11 +445,22 @@ impl EditAccount {
 fn delete_question(account: &Account, contents: &AccountContents) -> Question {
     Question {
         title: format!("Delete \u{201c}{}\u{201d}?", account.name()).into(),
-        body: what_goes(contents.transactions(), contents.imports()).into(),
+        body: what_goes(
+            contents.transactions(),
+            contents.imports(),
+            contents.transfers(),
+            contents.other_sides() + contents.named_by_transfers(),
+        )
+        .into(),
     }
 }
 
-fn what_goes(transactions: usize, imports: usize) -> String {
+fn what_goes(
+    transactions: usize,
+    imports: usize,
+    transfers: usize,
+    transfers_elsewhere: usize,
+) -> String {
     let counted = |count: usize, one: &str, many: &str| {
         let noun = if count == 1 { one } else { many };
         (count > 0).then(|| format!("{} {noun}", money::group(&count.to_string())))
@@ -461,11 +473,37 @@ fn what_goes(transactions: usize, imports: usize) -> String {
     .flatten()
     .collect::<Vec<_>>()
     .join(" and ");
-    if goes.is_empty() {
-        "It has no transactions or imports.\nIt can\u{2019}t be undone.".to_owned()
+    let mut said = if goes.is_empty() {
+        "It has no transactions or imports.".to_owned()
     } else {
-        format!("This also deletes its {goes}.\nIt can\u{2019}t be undone.")
+        format!("This also deletes its {goes}.")
+    };
+    if let Some(transfers) = transfers_said(transactions, transfers, transfers_elsewhere) {
+        said.push_str(&format!(" {transfers}."));
     }
+    format!("{said}\nIt can\u{2019}t be undone.")
+}
+
+fn transfers_said(transactions: usize, transfers: usize, elsewhere: usize) -> Option<String> {
+    let going = transfers_among(transactions, transfers);
+    let noun = match (&going, elsewhere) {
+        (_, 0) => return going,
+        (Some(_), _) => "",
+        (None, 1) => " transaction",
+        (None, _) => " transactions",
+    };
+    let staying = if elsewhere == 1 {
+        format!("1{noun} in another account stays a transfer but no longer shows this account")
+    } else {
+        format!(
+            "{}{noun} in other accounts stay transfers but no longer show this account",
+            money::group(&elsewhere.to_string())
+        )
+    };
+    Some(match going {
+        Some(going) => format!("{going}, and {staying}"),
+        None => staying,
+    })
 }
 
 impl Render for EditAccount {
@@ -555,7 +593,7 @@ mod tests {
     #[test]
     fn the_question_counts_what_goes_and_leaves_out_a_count_of_nothing() {
         let first_line = |transactions, imports| {
-            let body = what_goes(transactions, imports);
+            let body = what_goes(transactions, imports, 0, 0);
             let (first, last) = body.split_once('\n').unwrap();
             assert_eq!(last, "It can\u{2019}t be undone.");
             first.to_owned()
@@ -571,5 +609,36 @@ mod tests {
         assert_eq!(first_line(2, 0), "This also deletes its 2 transactions.");
         assert_eq!(first_line(0, 2), "This also deletes its 2 imports.");
         assert_eq!(first_line(0, 0), "It has no transactions or imports.");
+    }
+
+    #[test]
+    fn the_question_counts_the_transfers_that_go_and_the_ones_that_lose_this_account() {
+        let said = |transactions, transfers, elsewhere| {
+            let body = what_goes(transactions, 0, transfers, elsewhere);
+            let (first, last) = body.split_once('\n').unwrap();
+            assert_eq!(last, "It can\u{2019}t be undone.");
+            let (_, transfers) = first.split_once(". ").unwrap();
+            transfers.to_owned()
+        };
+        assert_eq!(said(1, 1, 0), "The transaction is a transfer.");
+        assert_eq!(said(3, 1, 0), "1 of the transactions is a transfer.");
+        assert_eq!(
+            said(3, 2, 1),
+            "2 of the transactions are transfers, and 1 in another account stays a transfer but \
+             no longer shows this account."
+        );
+        assert_eq!(
+            said(9_000, 1_214, 1_100),
+            "1,214 of the transactions are transfers, and 1,100 in other accounts stay transfers \
+             but no longer show this account."
+        );
+        assert_eq!(
+            said(3, 0, 1),
+            "1 transaction in another account stays a transfer but no longer shows this account."
+        );
+        assert_eq!(
+            said(0, 0, 2),
+            "2 transactions in other accounts stay transfers but no longer show this account."
+        );
     }
 }

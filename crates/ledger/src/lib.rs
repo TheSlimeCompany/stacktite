@@ -9,6 +9,7 @@ mod open_failure;
 mod storage;
 mod text_form;
 mod transactions;
+mod transfers;
 
 pub use accounts::{
     AccountBalance, AccountBalances, AccountContents, AccountDetails, AccountFigures, AccountId,
@@ -30,6 +31,7 @@ pub use text_form::{TextFormError, TextPart};
 pub use transactions::{
     MAX_PAGE_SIZE, StoredTransaction, TransactionCursor, TransactionId, TransactionPage,
 };
+pub use transfers::{SuggestedTransfer, TransferChange, TransferId, TransferSide};
 
 use std::cell::Cell;
 use std::ops::{Deref, DerefMut};
@@ -136,6 +138,24 @@ pub enum Error {
     UnknownImport(ImportId),
     #[error("what undoing the import takes back changed after it was counted; check again")]
     UndoEffectChanged,
+    #[error("this transaction isn't marked as a transfer")]
+    NotATransfer,
+    #[error("this transfer already has both its sides; take the transfer mark off first")]
+    TransferAlreadyLinked,
+    #[error("both transactions are in the same account, so no money moved between accounts")]
+    TransferWithinOneAccount,
+    #[error("a transfer needs money out of one account and into another, not two the same way")]
+    TransferOneWay,
+    #[error("a transaction with a zero amount can't be linked to another: no money moved")]
+    TransferOfNothing,
+    #[error("a transfer can't name the account it is in as the other account")]
+    TransferNamesItsOwnAccount,
+    #[error("a transfer has no category; take the transfer mark off before choosing one")]
+    TransferHasNoCategory,
+    #[error("these two transactions are no longer a likely transfer; check again")]
+    SuggestedTransferChanged,
+    #[error("something has changed since, so this can't be undone")]
+    TransferChangeOutdated,
     #[error(transparent)]
     Sqlite(#[from] rusqlite::Error),
 }
@@ -541,6 +561,15 @@ mod tests {
             Error::BackupStopped,
             Error::UnknownImport(ImportId(5)),
             Error::UndoEffectChanged,
+            Error::NotATransfer,
+            Error::TransferAlreadyLinked,
+            Error::TransferWithinOneAccount,
+            Error::TransferOneWay,
+            Error::TransferOfNothing,
+            Error::TransferNamesItsOwnAccount,
+            Error::TransferHasNoCategory,
+            Error::SuggestedTransferChanged,
+            Error::TransferChangeOutdated,
             Error::Sqlite(rusqlite::Error::QueryReturnedNoRows),
         ];
 
@@ -552,6 +581,7 @@ mod tests {
                 "Currency(",
                 "ImportId(",
                 "TransactionId(",
+                "TransferId(",
                 "Some(",
                 "None",
             ] {

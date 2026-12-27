@@ -3,7 +3,10 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use stacktite_core::{Currency, Date, Fingerprint, Money, Transaction};
 
 use crate::filter::MatchingRows;
-use crate::{AccountId, CategoryId, Error, ImportId, Ledger, Result, Revision, TransactionFilter};
+use crate::{
+    AccountId, CategoryId, Error, ImportId, Ledger, Result, Revision, TransactionFilter,
+    TransferId, TransferSide,
+};
 
 pub const MAX_PAGE_SIZE: usize = 500;
 
@@ -15,6 +18,7 @@ pub struct StoredTransaction {
     pub id: TransactionId,
     pub account: AccountId,
     pub category: Option<CategoryId>,
+    pub transfer: Option<TransferSide>,
     pub transaction: Transaction,
 }
 
@@ -185,14 +189,35 @@ pub(crate) fn page_query(
     let limit = i64::try_from(page_size + 1).expect("page size is at most MAX_PAGE_SIZE");
     let limit = rows.bind(limit);
     let sql = format!(
-        "SELECT t.id, t.account_id, t.posted, t.amount_minor, a.currency,
-                t.payee, t.memo, t.fingerprint, t.bank_transaction_id, t.category_id
+        "SELECT {STORED_COLUMNS}
          {}
          ORDER BY t.posted DESC, t.id DESC
          LIMIT {limit}",
-        rows.source()
+        rows.source_with(OTHER_SIDE)
     );
     (sql, rows.values)
+}
+
+const STORED_COLUMNS: &str = "t.id, t.account_id, t.posted, t.amount_minor, a.currency,
+                t.payee, t.memo, t.fingerprint, t.bank_transaction_id, t.category_id,
+                t.transfer_id, coalesce(o.account_id, f.other_account_id), o.id";
+
+const OTHER_SIDE: &str = "LEFT JOIN transactions AS o
+             ON o.transfer_id = t.transfer_id AND o.id <> t.id
+         LEFT JOIN transfers AS f ON f.id = t.transfer_id";
+
+pub(crate) fn find_transaction(conn: &Connection, id: TransactionId) -> Result<StoredTransaction> {
+    let mut statement = conn.prepare_cached(&format!(
+        "SELECT {STORED_COLUMNS}
+         FROM transactions AS t
+         CROSS JOIN accounts AS a ON a.id = t.account_id
+         {OTHER_SIDE}
+         WHERE t.id = ?1"
+    ))?;
+    statement
+        .query_row([id.0], stored_transaction)
+        .optional()?
+        .ok_or(Error::UnknownTransaction(id))
 }
 
 fn stored_transaction(row: &Row<'_>) -> rusqlite::Result<StoredTransaction> {
@@ -203,10 +228,19 @@ fn stored_transaction(row: &Row<'_>) -> rusqlite::Result<StoredTransaction> {
     let posted = Date::from_iso(&posted).map_err(|e| invalid(2, e.into()))?;
     let currency: String = row.get(4)?;
     let currency = Currency::new(&currency).map_err(|e| invalid(4, e.into()))?;
+    let transfer = match row.get(10)? {
+        Some(id) => Some(TransferSide {
+            id: TransferId(id),
+            other_account: row.get::<_, Option<i64>>(11)?.map(AccountId),
+            other_side: row.get::<_, Option<i64>>(12)?.map(TransactionId),
+        }),
+        None => None,
+    };
     Ok(StoredTransaction {
         id: TransactionId(row.get(0)?),
         account: AccountId(row.get(1)?),
         category: row.get::<_, Option<i64>>(9)?.map(CategoryId),
+        transfer,
         transaction: Transaction {
             posted,
             amount: Money::from_minor(row.get(3)?, currency),
@@ -302,6 +336,7 @@ mod tests {
                         id: ids[0],
                         account,
                         category: None,
+                        transfer: None,
                         transaction: coffee,
                     }],
                     next: None,
@@ -1003,6 +1038,11 @@ mod tests {
                 assert!(
                     !plan.iter().any(|step| step.contains("TEMP B-TREE")),
                     "{filter:?} {after:?} sorts: {plan:?}"
+                );
+                assert!(
+                    plan.iter()
+                        .all(|step| step == walk || step.starts_with("SEARCH")),
+                    "{filter:?} {after:?} scans more than the page: {plan:?}"
                 );
                 if after.is_some() {
                     assert!(

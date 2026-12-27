@@ -155,6 +155,31 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         CHECK (bank_id_saved_by IS NULL OR bank_transaction_id IS NOT NULL);
     CREATE INDEX transactions_bank_id_saved_by ON transactions (bank_id_saved_by)
         WHERE bank_id_saved_by IS NOT NULL;",
+    "CREATE TABLE transfers (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        other_account_id INTEGER REFERENCES accounts (id)
+    ) STRICT;
+    CREATE INDEX transfers_other_account ON transfers (other_account_id)
+        WHERE other_account_id IS NOT NULL;
+    ALTER TABLE transactions ADD COLUMN transfer_id INTEGER REFERENCES transfers (id)
+        CHECK (transfer_id IS NULL OR category_id IS NULL);
+    CREATE UNIQUE INDEX transactions_transfer_account
+        ON transactions (transfer_id, account_id) WHERE transfer_id IS NOT NULL;
+    CREATE UNIQUE INDEX transactions_transfer_direction
+        ON transactions (transfer_id, amount_minor < 0) WHERE transfer_id IS NOT NULL;
+    CREATE TABLE dismissed_transfers (
+        money_out_id INTEGER NOT NULL REFERENCES transactions (id),
+        money_in_id INTEGER NOT NULL REFERENCES transactions (id),
+        PRIMARY KEY (money_out_id, money_in_id)
+    ) STRICT, WITHOUT ROWID;
+    CREATE INDEX dismissed_transfers_money_in ON dismissed_transfers (money_in_id);
+    CREATE INDEX transactions_amount ON transactions (amount_minor, posted);
+    INSERT INTO transfers (id)
+        SELECT t.id FROM transactions t JOIN categories c ON c.id = t.category_id
+        WHERE c.id = 9 AND c.name = 'Transfers' AND c.name_key = 'transfers';
+    UPDATE transactions SET transfer_id = id, category_id = NULL
+        WHERE id IN (SELECT id FROM transfers);
+    DELETE FROM categories WHERE id = 9 AND name = 'Transfers' AND name_key = 'transfers';",
 ];
 
 pub(crate) fn user_version(conn: &Connection) -> Result<usize> {
@@ -565,10 +590,13 @@ mod tests {
                 ("transactions_account_fingerprint".to_owned(), true),
                 ("transactions_account_posted".to_owned(), false),
                 ("transactions_account_posted_amount".to_owned(), false),
+                ("transactions_amount".to_owned(), false),
                 ("transactions_bank_id_saved_by".to_owned(), false),
                 ("transactions_category".to_owned(), false),
                 ("transactions_import".to_owned(), false),
                 ("transactions_posted".to_owned(), false),
+                ("transactions_transfer_account".to_owned(), true),
+                ("transactions_transfer_direction".to_owned(), true),
             ]
         );
 
@@ -612,7 +640,10 @@ mod tests {
             .unwrap()
             .map(|row| row.unwrap())
             .collect();
-        assert_eq!(parents, ["accounts", "categories", "imports", "imports"]);
+        assert_eq!(
+            parents,
+            ["accounts", "categories", "imports", "imports", "transfers"]
+        );
 
         assert!(insert_transaction(&conn, 404, "2026-01-01", "orphan").is_err());
         let leftovers: i64 = conn
@@ -902,7 +933,7 @@ mod tests {
         migrate(&mut conn, &MIGRATIONS[..4]).unwrap();
         let before = transactions(&conn);
 
-        migrate(&mut conn, MIGRATIONS).unwrap();
+        migrate(&mut conn, &MIGRATIONS[..5]).unwrap();
 
         assert_eq!(transactions(&conn), before);
         let categorised: i64 = conn
@@ -920,9 +951,172 @@ mod tests {
         assert!(foreign_keys_on(&conn));
     }
 
+    fn version_eight_ledger(setup: &str) -> Connection {
+        let mut conn = version_two_ledger();
+        migrate(&mut conn, &MIGRATIONS[..8]).unwrap();
+        conn.execute_batch(setup).unwrap();
+        conn
+    }
+
+    fn whole_numbers(conn: &Connection, sql: &str) -> Vec<Vec<Option<i64>>> {
+        let mut statement = conn.prepare(sql).unwrap();
+        let columns = statement.column_count();
+        statement
+            .query_map([], |row| {
+                (0..columns).map(|column| row.get(column)).collect()
+            })
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect()
+    }
+
+    const CATEGORISED: &str = "SELECT id, category_id FROM transactions ORDER BY id";
+
+    const MARKED: &str = "SELECT id, transfer_id FROM transactions ORDER BY id";
+
+    const TRANSFERS: &str = "SELECT id, other_account_id FROM transfers ORDER BY id";
+
+    fn categories(conn: &Connection) -> Vec<(i64, String)> {
+        conn.prepare("SELECT id, name FROM categories ORDER BY id")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn migration_nine_turns_the_starter_transfers_category_into_one_sided_transfers() {
+        for were_on in [true, false] {
+            let mut conn = version_eight_ledger(
+                "UPDATE transactions SET category_id = 9 WHERE id IN (3, 11);
+                 UPDATE transactions SET category_id = 4 WHERE id = 4;",
+            );
+            conn.pragma_update(None, "foreign_keys", were_on).unwrap();
+            let before = transactions(&conn);
+
+            migrate(&mut conn, MIGRATIONS).unwrap();
+
+            assert_eq!(transactions(&conn), before);
+            let categorised = whole_numbers(&conn, CATEGORISED);
+            assert_eq!(
+                categorised,
+                [[Some(3), None], [Some(4), Some(4)], [Some(11), None]]
+            );
+            let marked = whole_numbers(&conn, MARKED);
+            assert_eq!(
+                marked,
+                [[Some(3), Some(3)], [Some(4), None], [Some(11), Some(11)]]
+            );
+            let transfers = whole_numbers(&conn, TRANSFERS);
+            assert_eq!(transfers, [[Some(3), None], [Some(11), None]]);
+            let left = categories(&conn);
+            assert_eq!(left.len(), 9);
+            assert!(left.iter().all(|(id, _)| *id != 9), "{left:?}");
+            assert_eq!(foreign_keys_on(&conn), were_on);
+
+            conn.execute("INSERT INTO transfers DEFAULT VALUES", [])
+                .unwrap();
+            assert_eq!(conn.last_insert_rowid(), 12);
+            conn.execute(
+                "INSERT INTO categories (name, name_key, swatch) VALUES ('Pets', 'pets', 3)",
+                [],
+            )
+            .unwrap();
+            assert_eq!(conn.last_insert_rowid(), 11);
+        }
+    }
+
+    #[test]
+    fn migration_nine_leaves_a_category_the_user_removed_renamed_or_made_alone() {
+        for (case, setup) in [
+            ("removed", "DELETE FROM categories WHERE id = 9"),
+            (
+                "renamed with its key",
+                "UPDATE categories SET name = 'Savings', name_key = 'savings' WHERE id = 9;
+                 UPDATE transactions SET category_id = 9 WHERE id <> 4;",
+            ),
+            (
+                "renamed without its key",
+                "UPDATE categories SET name = 'Savings' WHERE id = 9;
+                 UPDATE transactions SET category_id = 9 WHERE id <> 4;",
+            ),
+            (
+                "given another key",
+                "UPDATE categories SET name_key = 'savings' WHERE id = 9;
+                 UPDATE transactions SET category_id = 9 WHERE id <> 4;",
+            ),
+            (
+                "removed and made again by the user",
+                "DELETE FROM categories WHERE id = 9;
+                 INSERT INTO categories (name, name_key, swatch)
+                    VALUES ('Transfers', 'transfers', 3);
+                 UPDATE transactions SET category_id = 11 WHERE id <> 4;",
+            ),
+        ] {
+            let mut conn = version_eight_ledger(setup);
+            let stored = |conn: &Connection| {
+                (
+                    transactions(conn),
+                    categories(conn),
+                    whole_numbers(conn, CATEGORISED),
+                )
+            };
+            let before = stored(&conn);
+
+            migrate(&mut conn, MIGRATIONS).unwrap();
+
+            assert_eq!(stored(&conn), before, "{case}");
+            let marked = whole_numbers(&conn, MARKED);
+            assert!(marked.iter().all(|row| row[1].is_none()), "{case}");
+            assert!(whole_numbers(&conn, TRANSFERS).is_empty(), "{case}");
+            assert!(foreign_keys_on(&conn), "{case}");
+        }
+    }
+
+    #[test]
+    fn the_database_refuses_a_transfer_that_breaks_a_rule() {
+        let conn = current_ledger();
+        conn.execute_batch(
+            "INSERT INTO accounts (id, name, name_key, kind, currency) VALUES
+                (1, 'a', 'a', 'cash', 'GBP'),
+                (2, 'b', 'b', 'cash', 'GBP'),
+                (3, 'c', 'c', 'cash', 'GBP');
+             INSERT INTO transactions (id, account_id, posted, amount_minor, payee, fingerprint)
+             VALUES
+                (1, 1, '2026-12-04', -100, 'out', '1'),
+                (2, 1, '2026-12-04', 100, 'same account', '2'),
+                (3, 2, '2026-12-04', -100, 'same way', '3'),
+                (4, 2, '2026-12-04', 100, 'in', '4'),
+                (5, 3, '2026-12-04', 100, 'third side', '5');
+             INSERT INTO transfers (id, other_account_id) VALUES (1, NULL), (2, 3);
+             UPDATE transactions SET transfer_id = 1 WHERE id = 1;",
+        )
+        .unwrap();
+        let refused = |sql: &str| {
+            let result = conn.execute(sql, []);
+            assert!(result.is_err(), "{sql}");
+        };
+        refused("UPDATE transactions SET category_id = 1 WHERE id = 1");
+        refused("UPDATE transactions SET transfer_id = 9 WHERE id = 4");
+        refused("UPDATE transactions SET transfer_id = 1 WHERE id = 2");
+        refused("UPDATE transactions SET transfer_id = 1 WHERE id = 3");
+        conn.execute("UPDATE transactions SET transfer_id = 1 WHERE id = 4", [])
+            .unwrap();
+        refused("UPDATE transactions SET transfer_id = 1 WHERE id = 5");
+        refused("DELETE FROM transfers WHERE id = 1");
+        refused("DELETE FROM accounts WHERE id = 3");
+        conn.execute("INSERT INTO dismissed_transfers VALUES (3, 5)", [])
+            .unwrap();
+        refused("INSERT INTO dismissed_transfers VALUES (3, 5)");
+        refused("DELETE FROM transactions WHERE id = 3");
+        refused("DELETE FROM transactions WHERE id = 5");
+    }
+
     #[test]
     fn the_starter_categories_are_keyed_as_the_ledger_keys_names() {
-        let conn = current_ledger();
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate(&mut conn, &MIGRATIONS[..5]).unwrap();
         let mut stmt = conn
             .prepare("SELECT name, name_key FROM categories")
             .unwrap();

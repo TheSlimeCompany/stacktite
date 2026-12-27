@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use stacktite_core::{Account, AccountKind, Currency, Date, Money, OpeningBalance};
 use unicode_normalization::UnicodeNormalization;
 
+use crate::transfers::delete_transfers_without_a_side;
 use crate::{Error, Ledger, Period, Result, Revision};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -83,6 +84,9 @@ pub struct AccountContents {
     imports: usize,
     newest_transaction: Option<i64>,
     newest_import: Option<i64>,
+    transfers: usize,
+    other_sides: usize,
+    named_by_transfers: usize,
 }
 
 impl AccountContents {
@@ -92,6 +96,18 @@ impl AccountContents {
 
     pub fn imports(&self) -> usize {
         self.imports
+    }
+
+    pub fn transfers(&self) -> usize {
+        self.transfers
+    }
+
+    pub fn other_sides(&self) -> usize {
+        self.other_sides
+    }
+
+    pub fn named_by_transfers(&self) -> usize {
+        self.named_by_transfers
     }
 }
 
@@ -138,8 +154,18 @@ impl Ledger {
             if count_contents(tx, id)? != *confirmed {
                 return Err(Error::AccountContentsChanged);
             }
-            for delete in [
+            for step in [
+                "DELETE FROM dismissed_transfers
+                 WHERE money_out_id IN (SELECT id FROM transactions WHERE account_id = ?1)",
+                "DELETE FROM dismissed_transfers
+                 WHERE money_in_id IN (SELECT id FROM transactions WHERE account_id = ?1)",
+                "UPDATE transfers SET other_account_id = NULL WHERE other_account_id = ?1",
                 "DELETE FROM transactions WHERE account_id = ?1",
+            ] {
+                tx.execute(step, [id.0])?;
+            }
+            delete_transfers_without_a_side(tx)?;
+            for delete in [
                 "DELETE FROM imports WHERE account_id = ?1",
                 "DELETE FROM csv_mappings WHERE account_id = ?1",
                 "DELETE FROM accounts WHERE id = ?1",
@@ -381,7 +407,7 @@ pub(crate) fn name_key(name: &str) -> String {
         .join(" ")
 }
 
-fn find_account(conn: &Connection, id: AccountId) -> Result<Account> {
+pub(crate) fn find_account(conn: &Connection, id: AccountId) -> Result<Account> {
     let stored = conn
         .query_row(
             "SELECT id, name, kind, currency, opening_balance_minor, opening_balance_on
@@ -406,13 +432,30 @@ fn count_contents(conn: &Connection, id: AccountId) -> Result<AccountContents> {
         count("SELECT count(*), max(id) FROM transactions WHERE account_id = ?1")?;
     let (imports, newest_import) =
         count("SELECT count(*), max(id) FROM imports WHERE account_id = ?1")?;
+    let (transfers, other_sides, named_by_transfers) =
+        conn.query_row(TRANSFERS_TOUCHED, [id.0], |row| {
+            let count = |column| -> rusqlite::Result<usize> {
+                let count: i64 = row.get(column)?;
+                Ok(usize::try_from(count).unwrap_or(usize::MAX))
+            };
+            Ok((count(0)?, count(1)?, count(2)?))
+        })?;
     Ok(AccountContents {
         transactions,
         imports,
         newest_transaction,
         newest_import,
+        transfers,
+        other_sides,
+        named_by_transfers,
     })
 }
+
+const TRANSFERS_TOUCHED: &str = "SELECT count(*), count(o.id),
+        (SELECT count(*) FROM transfers WHERE other_account_id = ?1)
+     FROM transactions t
+     LEFT JOIN transactions o ON o.transfer_id = t.transfer_id AND o.id <> t.id
+     WHERE t.account_id = ?1 AND t.transfer_id IS NOT NULL";
 
 fn stored_account(row: &Row<'_>) -> rusqlite::Result<StoredAccount> {
     let invalid = |column: usize, error: Box<dyn std::error::Error + Send + Sync>| {
@@ -1664,6 +1707,12 @@ mod tests {
             ledger
                 .set_transaction_category(page.transactions[0].id, Some(category))
                 .unwrap();
+            let (_, page) = ledger
+                .list_transactions(&crate::TransactionFilter::account(saver), None, 10)
+                .unwrap();
+            ledger
+                .mark_transfer(page.transactions[0].id, Some(everyday))
+                .unwrap();
             let kept = (details(&ledger, saver), rows_referring_to(&ledger, saver));
             assert!(
                 rows_referring_to(&ledger, everyday)
@@ -1676,7 +1725,10 @@ mod tests {
 
             let left = rows_referring_to(&ledger, everyday);
             let tables: Vec<_> = left.iter().map(|(table, _)| table.as_str()).collect();
-            assert_eq!(tables, ["csv_mappings", "imports", "transactions"]);
+            assert_eq!(
+                tables,
+                ["csv_mappings", "imports", "transactions", "transfers"]
+            );
             assert!(left.iter().all(|(_, rows)| *rows == 0), "{left:?}");
             assert!(matches!(
                 ledger.account_details(everyday),
@@ -1687,6 +1739,102 @@ mod tests {
                 kept
             );
         }
+    }
+
+    #[test]
+    fn deleting_an_account_leaves_the_transfers_of_others_naming_no_account() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let everyday = account_with(
+            &ledger,
+            &account("Everyday", AccountKind::Current, "GBP"),
+            &[
+                ("2026-12-04", -10_000),
+                ("2026-12-05", -5),
+                ("2026-12-06", -7),
+            ],
+        );
+        let card = account_with(
+            &ledger,
+            &account("Card", AccountKind::CreditCard, "GBP"),
+            &[
+                ("2026-12-07", 10_000),
+                ("2026-12-08", 7),
+                ("2026-12-09", 90),
+                ("2026-12-10", 91),
+            ],
+        );
+        let newest_first = |account| {
+            let filter = crate::TransactionFilter::account(account);
+            let (_, page) = ledger.list_transactions(&filter, None, 10).unwrap();
+            page.transactions
+        };
+        let ids = |account| -> Vec<_> { newest_first(account).iter().map(|t| t.id).collect() };
+        let (paid, received) = (ids(everyday), ids(card));
+        ledger.link_transfer(paid[2], received[3]).unwrap();
+        ledger.mark_transfer(paid[1], Some(card)).unwrap();
+        ledger
+            .dismiss_suggested_transfer(paid[0], received[2])
+            .unwrap();
+        ledger.mark_transfer(received[1], None).unwrap();
+        ledger.mark_transfer(received[0], Some(everyday)).unwrap();
+        let contents = details(&ledger, card).contents;
+        assert_eq!((contents.transfers(), contents.other_sides()), (3, 1));
+        assert_eq!(contents.named_by_transfers(), 1);
+
+        ledger.delete_account(card, &contents).unwrap();
+
+        let left: Vec<_> = newest_first(everyday)
+            .iter()
+            .map(|row| {
+                row.transfer
+                    .map(|side| (side.other_account, side.other_side))
+            })
+            .collect();
+        assert_eq!(left, [None, Some((None, None)), Some((None, None))]);
+        crate::transfers::assert_every_transfer_is_sound(&ledger);
+        let now = details(&ledger, everyday).contents;
+        assert_eq!((now.transfers(), now.other_sides()), (2, 0));
+        assert_eq!(now.named_by_transfers(), 0);
+    }
+
+    #[test]
+    fn a_delete_refuses_transfers_the_user_never_saw_counted() {
+        let app = TempLedger::new();
+        let ledger = &app.ledger;
+        let [everyday, card] = [("Everyday", -450), ("Card", 450)].map(|(name, minor)| {
+            let account = account(name, AccountKind::Current, "GBP");
+            account_with(ledger, &account, &[("2026-12-04", minor)])
+        });
+        let elsewhere = Ledger::open(&app.path).unwrap();
+        let only = |account| {
+            let filter = crate::TransactionFilter::account(account);
+            let (_, page) = elsewhere.list_transactions(&filter, None, 10).unwrap();
+            page.transactions[0].id
+        };
+        let changes: [&dyn Fn(); 3] = [
+            &|| {
+                elsewhere.mark_transfer(only(everyday), None).unwrap();
+            },
+            &|| {
+                elsewhere.mark_transfer(only(card), Some(everyday)).unwrap();
+            },
+            &|| {
+                elsewhere.link_transfer(only(everyday), only(card)).unwrap();
+            },
+        ];
+        for change in changes {
+            let confirmed = details(ledger, everyday).contents;
+            change();
+            let refused = ledger.delete_account(everyday, &confirmed);
+            assert!(
+                matches!(refused, Err(Error::AccountContentsChanged)),
+                "{refused:?}"
+            );
+            assert_eq!(listed(ledger).len(), 2);
+        }
+        let confirmed = details(ledger, everyday).contents;
+        ledger.delete_account(everyday, &confirmed).unwrap();
+        crate::transfers::assert_every_transfer_is_sound(ledger);
     }
 
     #[test]
