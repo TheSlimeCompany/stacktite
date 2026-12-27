@@ -19,6 +19,7 @@ use crate::FocusNext;
 use crate::focus;
 use crate::icon::Icon;
 use crate::input::{TextInput, TextInputEvent};
+pub use crate::popover::FieldSize;
 use crate::popover::{self, Placement};
 use crate::swatch;
 use crate::theme;
@@ -60,35 +61,6 @@ pub enum CategoryComboboxEvent<Id> {
     Transfer,
     NextUncategorised,
     Cancelled,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FieldSize {
-    LedgerCell,
-    ReviewField,
-}
-
-impl FieldSize {
-    fn height(self) -> Pixels {
-        match self {
-            FieldSize::LedgerCell => theme::SPACING_CELL_EDITOR,
-            FieldSize::ReviewField => theme::SPACING_CONTROL,
-        }
-    }
-
-    fn padding(self) -> Pixels {
-        match self {
-            FieldSize::LedgerCell => theme::SPACING_2,
-            FieldSize::ReviewField => theme::SPACING_2_5,
-        }
-    }
-
-    fn radius(self) -> Pixels {
-        match self {
-            FieldSize::LedgerCell => theme::RADIUS_SM,
-            FieldSize::ReviewField => theme::RADIUS_MD,
-        }
-    }
 }
 
 enum Composition {
@@ -228,6 +200,18 @@ impl<Id: Copy + Eq + 'static> CategoryCombobox<Id> {
         });
         window.focus(&self.input.focus_handle(cx), cx);
         cx.notify();
+    }
+
+    pub fn clear_typed(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.key_was_for_composing(window, cx) {
+            return true;
+        }
+        let typed = self.is_open() && !self.input.read(cx).text().is_empty();
+        if typed {
+            self.input
+                .update(cx, |input, cx| input.set_text("", window, cx));
+        }
+        typed
     }
 
     fn name_current(&self, cx: &mut Context<Self>) {
@@ -462,7 +446,7 @@ impl<Id: Copy + Eq + 'static> CategoryCombobox<Id> {
             .child(self.input.clone())
             .child(
                 self.placement
-                    .beside_field(self.size.height(), self.render_popover(open, window, cx)),
+                    .beside_field(self.size, self.render_popover(open, window, cx)),
             )
     }
 

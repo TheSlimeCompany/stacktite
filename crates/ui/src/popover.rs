@@ -3,12 +3,41 @@ use std::rc::Rc;
 
 use gpui::{
     Anchor, AnchoredPositionMode, App, Bounds, BoxShadow, Context, Div, ElementId, Hsla, Pixels,
-    Point, Rgba, Stateful, anchored, canvas, deferred, div, point, prelude::*, px, rgba, size,
+    Point, Rgba, Stateful, anchored, canvas, deferred, div, point, prelude::*, px, rgba,
 };
 
 use crate::theme;
 
 pub(crate) const GAP: Pixels = theme::SPACING_1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldSize {
+    LedgerCell,
+    ReviewField,
+}
+
+impl FieldSize {
+    pub(crate) fn height(self) -> Pixels {
+        match self {
+            FieldSize::LedgerCell => theme::SPACING_CELL_EDITOR,
+            FieldSize::ReviewField => theme::SPACING_CONTROL,
+        }
+    }
+
+    pub(crate) fn padding(self) -> Pixels {
+        match self {
+            FieldSize::LedgerCell => theme::SPACING_2,
+            FieldSize::ReviewField => theme::SPACING_2_5,
+        }
+    }
+
+    pub(crate) fn radius(self) -> Pixels {
+        match self {
+            FieldSize::LedgerCell => theme::RADIUS_SM,
+            FieldSize::ReviewField => theme::RADIUS_MD,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Side {
@@ -64,14 +93,20 @@ impl Placement {
         })
     }
 
-    pub(crate) fn beside_field(&self, field_height: Pixels, panel: Stateful<Div>) -> Div {
-        let (corner, anchor, gap) = match self.side() {
-            Side::Below => (Anchor::BottomLeft, Anchor::TopLeft, GAP),
-            Side::Above => (Anchor::TopLeft, Anchor::BottomLeft, -GAP),
+    pub(crate) fn beside_field(&self, size: FieldSize, panel: Stateful<Div>) -> Div {
+        let (corner, anchor, gap) = match (size, self.side()) {
+            (FieldSize::LedgerCell, Side::Below) => (Anchor::BottomLeft, Anchor::TopLeft, GAP),
+            (FieldSize::LedgerCell, Side::Above) => (Anchor::TopLeft, Anchor::BottomLeft, -GAP),
+            (FieldSize::ReviewField, Side::Below) => (Anchor::BottomRight, Anchor::TopRight, GAP),
+            (FieldSize::ReviewField, Side::Above) => (Anchor::TopRight, Anchor::BottomRight, -GAP),
         };
-        let target = Bounds::new(Point::default(), size(px(0.), field_height));
+        let target = Bounds::new(Point::default(), gpui::size(px(0.), size.height()));
         let popover = self.popover.clone();
-        div().absolute().top_0().left_0().size_0().child(deferred(
+        let corner_of_field = match size {
+            FieldSize::LedgerCell => div().left_0(),
+            FieldSize::ReviewField => div().right_0(),
+        };
+        corner_of_field.absolute().top_0().size_0().child(deferred(
             anchored()
                 .position_mode(AnchoredPositionMode::Local)
                 .anchor(anchor)

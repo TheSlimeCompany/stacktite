@@ -4,6 +4,7 @@ pub mod not_built;
 
 use gpui::{Action, Div, Entity, KeyBinding, actions, div, prelude::*};
 
+use crate::OpenReview;
 use crate::icon::Icon;
 use crate::period_picker::{PeriodPicker, StepBack, StepForward};
 use crate::theme;
@@ -99,7 +100,7 @@ pub fn bind_keys(cx: &mut gpui::App) {
     let macos = cfg!(target_os = "macos");
     cx.bind_keys(key_bindings(macos));
     cx.bind_keys([back_binding(macos)]);
-    cx.bind_keys(period_bindings());
+    cx.bind_keys(plain_bindings());
     ledger::editing::bind_keys(cx);
 }
 
@@ -107,8 +108,9 @@ fn back_binding(macos: bool) -> KeyBinding {
     KeyBinding::new(if macos { "cmd-[" } else { "ctrl-[" }, GoBack, None)
 }
 
-fn period_bindings() -> [KeyBinding; 2] {
+fn plain_bindings() -> [KeyBinding; 3] {
     [
+        KeyBinding::new("r", OpenReview, Some(NOT_TYPING)),
         KeyBinding::new("[", StepBack, Some(NOT_TYPING)),
         KeyBinding::new("]", StepForward, Some(NOT_TYPING)),
     ]

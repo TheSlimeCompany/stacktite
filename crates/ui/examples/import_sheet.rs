@@ -97,11 +97,9 @@ impl Demo {
         let watch = self.watch.clone();
         let sheet = cx.new(|cx| ImportSheet::new(path, watch, window, cx));
         cx.subscribe(&sheet, |demo, _sheet, event, cx| {
-            match event {
-                ImportSheetEvent::Imported(committed) => {
-                    demo.status = format!("Added {} rows.", committed.added).into();
-                }
-                ImportSheetEvent::Closed => demo.sheet = None,
+            demo.sheet = None;
+            if let ImportSheetEvent::Imported(committed) = event {
+                demo.status = format!("Added {} rows.", committed.added).into();
             }
             cx.notify();
         })

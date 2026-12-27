@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use gpui::{
     AnyElement, App, Context, Div, Entity, Focusable, KeyBinding, MouseButton, MouseDownEvent,
-    Pixels, ScrollStrategy, Subscription, Window, actions, div, prelude::*, px,
+    Pixels, ScrollStrategy, SharedString, Subscription, Window, actions, div, prelude::*, px,
 };
 use stacktite_ledger::{CategoryId, Change, Ledger, TransactionId};
 
@@ -11,7 +11,7 @@ use super::rows::{Standing, category_cell, ledger_row, select_box};
 use super::selection::index_of;
 use super::{LedgerView, Load};
 use crate::category_combobox::{CategoryCombobox, CategoryComboboxEvent, Choice, FieldSize};
-use crate::changes::ChangesEvent;
+use crate::changes::{ChangesEvent, Deed, What};
 use crate::focus;
 use crate::places::NOT_TYPING;
 use crate::theme;
@@ -233,7 +233,12 @@ impl LedgerView {
         if let Some(row) = self.row_to_edit() {
             let rows = self.selection.with(row);
             let rows = self.only(&rows, |row| row.category_id().is_some());
-            self.make(rows, |ledger, rows| ledger.set_category(rows, None), cx);
+            self.make(
+                rows,
+                What::CategoryCleared,
+                |ledger, rows| ledger.set_category(rows, None),
+                cx,
+            );
         }
     }
 
@@ -265,7 +270,7 @@ impl LedgerView {
         let Some(offer) = self.transfer_offer(id) else {
             return;
         };
-        let menu = cx.new(|cx| TransferMenu::new(offer, window, cx));
+        let menu = cx.new(|cx| TransferMenu::new(FieldSize::LedgerCell, offer, window, cx));
         let events = cx.subscribe_in(&menu, window, Self::transfer_event);
         self.start_editing(id, Editor::Transfer(menu), events, cx);
     }
@@ -339,9 +344,11 @@ impl LedgerView {
         let rows = self.only(&editing.rows, |row| row.transfer().is_none());
         match event {
             CategoryComboboxEvent::Chosen(category) => {
+                let name = self.category_name(*category);
                 let category = Some(*category);
                 self.make(
                     rows,
+                    What::CategorySet(name),
                     move |ledger, rows| ledger.set_category(rows, category),
                     cx,
                 );
@@ -350,6 +357,7 @@ impl LedgerView {
                 let name = name.clone();
                 self.make(
                     rows,
+                    What::CategorySet(name.as_str().to_owned().into()),
                     move |ledger, rows| {
                         let (_, change) = ledger.set_new_category(rows, &name)?;
                         Ok(change)
@@ -381,13 +389,19 @@ impl LedgerView {
                 let rows = self.only(&editing.rows, |row| !row.has_both_sides());
                 self.make(
                     rows,
+                    What::MarkedTransfer,
                     move |ledger, rows| ledger.mark_transfers(rows, account),
                     cx,
                 );
             }
             TransferMenuEvent::Chosen(Marking::Off) => {
                 let rows = self.only(&editing.rows, |row| row.transfer().is_some());
-                self.make(rows, |ledger, rows| ledger.unmark_transfers(rows), cx);
+                self.make(
+                    rows,
+                    What::NotTransfer,
+                    |ledger, rows| ledger.unmark_transfers(rows),
+                    cx,
+                );
             }
             TransferMenuEvent::Cancelled => {}
         }
@@ -410,13 +424,26 @@ impl LedgerView {
     fn make(
         &self,
         rows: Vec<TransactionId>,
+        what: What,
         make: impl FnOnce(&Ledger, &[TransactionId]) -> stacktite_ledger::Result<Change>
         + Send
         + 'static,
         cx: &mut Context<Self>,
     ) {
-        self.changes
-            .update(cx, |changes, cx| changes.make(rows, make, cx));
+        let row = match rows[..] {
+            [only] => self.row(only).map(|row| row.description.clone()),
+            _ => None,
+        };
+        self.changes.update(cx, |changes, cx| {
+            changes.make(rows, Deed { row, what }, make, cx);
+        });
+    }
+
+    fn category_name(&self, id: CategoryId) -> SharedString {
+        self.register()
+            .and_then(|register| register.categories.iter().find(|stored| stored.id == id))
+            .map(|stored| stored.category.name.as_str().to_owned().into())
+            .unwrap_or_default()
     }
 
     pub(crate) fn undo(&mut self, cx: &mut Context<Self>) {
@@ -426,6 +453,7 @@ impl LedgerView {
     pub(super) fn changed(&mut self, event: &ChangesEvent, cx: &mut Context<Self>) {
         match event {
             ChangesEvent::Made(rows) => self.selection.deselect(rows),
+            ChangesEvent::NotMade(_) => {}
             ChangesEvent::Undone(rows) => {
                 let listed = self.only(rows, |_| true);
                 let on_one = self

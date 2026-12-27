@@ -1,4 +1,7 @@
-use gpui::FocusHandle;
+use gpui::{BoxShadow, FocusHandle, point, px};
+
+use crate::popover::ring;
+use crate::theme;
 
 pub(crate) fn tab_stop(handle: &FocusHandle, tab_stop: bool) -> &FocusHandle {
     handle.clone().tab_stop(tab_stop);
@@ -7,6 +10,13 @@ pub(crate) fn tab_stop(handle: &FocusHandle, tab_stop: bool) -> &FocusHandle {
 
 pub(crate) fn control(handle: &FocusHandle, disabled: bool) -> &FocusHandle {
     tab_stop(handle, takes_tab(disabled))
+}
+
+pub(crate) fn accent_bar() -> BoxShadow {
+    BoxShadow {
+        offset: point(px(2.), px(0.)),
+        ..ring(theme::COLOR_ACCENT, 0., true)
+    }
 }
 
 fn takes_tab(disabled: bool) -> bool {

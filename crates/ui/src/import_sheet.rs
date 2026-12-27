@@ -999,7 +999,6 @@ impl ImportSheet {
         match result {
             Ok(committed) => {
                 cx.emit(ImportSheetEvent::Imported(committed));
-                cx.emit(ImportSheetEvent::Closed);
             }
             Err(error) => {
                 if let Some(message) = form::duplicate_name_message(&error) {

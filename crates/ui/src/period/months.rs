@@ -142,6 +142,15 @@ pub fn label(months: MonthRange) -> String {
     }
 }
 
+pub fn name(months: MonthRange, today: Month) -> String {
+    let (first, last) = (months.first(), months.last());
+    if first == last && first.year() == today.year() {
+        MONTH_NAMES[usize::from(first.number() - 1)].to_owned()
+    } else {
+        label(months)
+    }
+}
+
 fn short_label(months: MonthRange, today: Month) -> String {
     if months.first().year() == today.year() && months.last().year() == today.year() {
         short_names(months)
@@ -193,6 +202,15 @@ pub(crate) mod tests {
     pub(crate) fn months(covered: (&str, &str), chosen: Option<ChosenPeriod>) -> Months {
         let covered = Some(range(covered.0, covered.1));
         Months::new(LedgerPeriod { covered, chosen }).unwrap()
+    }
+
+    #[test]
+    fn a_name_leaves_out_this_year_for_one_month_only() {
+        let today = month("2026-12");
+        assert_eq!(name(range("2026-11", "2026-11"), today), "November");
+        assert_eq!(name(range("2025-11", "2025-11"), today), "November 2025");
+        let three = name(range("2026-09", "2026-11"), today);
+        assert_eq!(three, "Sep \u{2013} Nov 2026");
     }
 
     #[test]

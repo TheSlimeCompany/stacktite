@@ -814,7 +814,7 @@ pub(crate) fn icon_line(
         .child(div().flex_1().min_w_0().child(message.into()))
 }
 
-pub(super) fn centred(element: impl IntoElement) -> impl IntoElement {
+pub(crate) fn centred(element: impl IntoElement) -> impl IntoElement {
     div()
         .flex_1()
         .min_h_0()
