@@ -9,7 +9,9 @@ mod statement;
 mod transaction;
 
 pub use account::{Account, AccountError, AccountKind, OpeningBalance};
-pub use category::{Category, CategoryError, CategoryName, Swatch};
+pub use category::{
+    Category, CategoryError, CategoryName, MonthlyTarget, Swatch, TargetNotPositive,
+};
 pub use csv_mapping::{
     AmountColumns, CsvDelimiter, CsvMapping, DateOrder, DecimalSeparator, MoneyOut, PendingMarker,
 };

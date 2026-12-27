@@ -2,18 +2,21 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
+use crate::categories::{delete_if_unused, find_category};
 use crate::transfers::{
     Pair, StoredTransfer, delete_transfer, find_transfer, insert_transfer, name_account,
     suggestions,
 };
-use crate::{AccountId, CategoryId, Error, Ledger, Result, TransactionId, TransferId};
+use crate::{
+    AccountId, CategoryId, Error, Ledger, Result, StoredCategory, TransactionId, TransferId,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
     transactions: Vec<ChangedTransaction>,
     transfers: Vec<ChangedTransfer>,
     dismissed: Vec<Pair>,
-    created: Option<CategoryId>,
+    created: Option<StoredCategory>,
 }
 
 impl Change {
@@ -71,7 +74,7 @@ struct ChangedTransfer {
 #[derive(Debug, Default)]
 pub(crate) struct Besides {
     pub(crate) dismissed: Vec<Pair>,
-    pub(crate) created: Option<CategoryId>,
+    pub(crate) created: Option<StoredCategory>,
 }
 
 impl Ledger {
@@ -193,13 +196,10 @@ fn put_back(tx: &Transaction<'_>, change: &Change) -> Result<()> {
     for &pair in &change.dismissed {
         suggestions::restore(tx, pair)?;
     }
-    if let Some(created) = change.created {
-        tx.execute(
-            "DELETE FROM categories
-             WHERE id = ?1
-               AND NOT EXISTS (SELECT 1 FROM transactions WHERE category_id = ?1)",
-            [created.0],
-        )?;
+    if let Some(created) = &change.created
+        && find_category(tx, created.id)?.as_ref() == Some(created)
+    {
+        delete_if_unused(tx, created.id)?;
     }
     Ok(())
 }

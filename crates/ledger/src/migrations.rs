@@ -184,6 +184,11 @@ pub(crate) const MIGRATIONS: &[&str] = &[
         name TEXT PRIMARY KEY CHECK (name <> ''),
         value TEXT NOT NULL
     ) STRICT, WITHOUT ROWID;",
+    "ALTER TABLE categories ADD COLUMN target_minor INTEGER CHECK (target_minor > 0);
+    ALTER TABLE categories ADD COLUMN target_currency TEXT CHECK (
+        (target_currency IS NULL) = (target_minor IS NULL)
+        AND (target_currency IS NULL OR target_currency GLOB '[A-Z][A-Z][A-Z]')
+    );",
 ];
 
 pub(crate) fn user_version(conn: &Connection) -> Result<usize> {
@@ -1115,6 +1120,50 @@ mod tests {
         refused("INSERT INTO dismissed_transfers VALUES (3, 5)");
         refused("DELETE FROM transactions WHERE id = 3");
         refused("DELETE FROM transactions WHERE id = 5");
+    }
+
+    #[test]
+    fn migration_eleven_leaves_every_category_as_it_was_with_no_target() {
+        let mut conn = version_two_ledger();
+        migrate(&mut conn, &MIGRATIONS[..10]).unwrap();
+        conn.execute("UPDATE transactions SET category_id = 4 WHERE id = 3", [])
+            .unwrap();
+        let before = (categories(&conn), transactions(&conn));
+
+        migrate(&mut conn, &MIGRATIONS[..11]).unwrap();
+
+        assert_eq!((categories(&conn), transactions(&conn)), before);
+        let with_target: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM categories
+                 WHERE target_minor IS NOT NULL OR target_currency IS NOT NULL",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(with_target, 0);
+    }
+
+    #[test]
+    fn the_database_refuses_a_target_that_is_not_a_positive_amount_of_a_currency() {
+        let conn = current_ledger();
+        let set = |values: &str| {
+            conn.execute(&format!("UPDATE categories SET {values} WHERE id = 1"), [])
+        };
+        for values in [
+            "target_minor = 0, target_currency = 'GBP'",
+            "target_minor = -1, target_currency = 'GBP'",
+            "target_minor = 100, target_currency = 'gbp'",
+            "target_minor = 100, target_currency = ''",
+            "target_minor = 100",
+            "target_currency = 'GBP'",
+        ] {
+            assert!(set(values).is_err(), "{values}");
+        }
+        set("target_minor = 1, target_currency = 'GBP'").unwrap();
+        assert!(set("target_minor = NULL").is_err());
+        assert!(set("target_currency = NULL").is_err());
+        set("target_minor = NULL, target_currency = NULL").unwrap();
     }
 
     #[test]

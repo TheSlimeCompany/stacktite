@@ -1,4 +1,4 @@
-use stacktite_core::CategoryName;
+use stacktite_core::{CategoryName, Currency, Money, MonthlyTarget};
 
 use super::*;
 use crate::transfers::tests::{
@@ -146,6 +146,35 @@ fn undoing_a_new_category_leaves_it_while_another_row_uses_it() {
 
     assert_eq!(category_of(&ledger, ids[0]), None);
     assert_eq!(category_of(&ledger, ids[1]), Some(pets.id));
+}
+
+#[test]
+fn undoing_a_new_category_leaves_it_once_it_has_a_target_or_another_name() {
+    type Since = fn(&Ledger, CategoryId);
+    let cases: [(&str, Since); 2] = [
+        ("given a target", |ledger, id| {
+            let gbp = Currency::new("GBP").unwrap();
+            let target = MonthlyTarget::new(Money::from_minor(5_000, gbp)).unwrap();
+            ledger.set_category_target(id, Some(target)).unwrap();
+        }),
+        ("renamed", |ledger, id| {
+            let name = CategoryName::new("Cats").unwrap();
+            ledger.rename_category(id, &name).unwrap();
+        }),
+    ];
+    for (what, since) in cases {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let everyday = create_account(&ledger, "Everyday", "GBP");
+        let ids = payments(&ledger, everyday, 1);
+        let (pets, change) = ledger.set_new_category(&ids, &pets()).unwrap();
+        since(&ledger, pets.id);
+
+        ledger.undo_change(&change).unwrap();
+
+        assert_eq!(category_of(&ledger, ids[0]), None, "{what}");
+        let (_, categories) = ledger.list_categories().unwrap();
+        assert!(categories.iter().any(|c| c.id == pets.id), "{what}");
+    }
 }
 
 #[test]
