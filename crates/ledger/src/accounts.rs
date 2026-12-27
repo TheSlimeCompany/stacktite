@@ -87,6 +87,7 @@ pub struct AccountContents {
     transfers: usize,
     other_sides: usize,
     named_by_transfers: usize,
+    named_by_rules: usize,
 }
 
 impl AccountContents {
@@ -108,6 +109,10 @@ impl AccountContents {
 
     pub fn named_by_transfers(&self) -> usize {
         self.named_by_transfers
+    }
+
+    pub fn named_by_rules(&self) -> usize {
+        self.named_by_rules
     }
 }
 
@@ -160,6 +165,7 @@ impl Ledger {
                 "DELETE FROM dismissed_transfers
                  WHERE money_in_id IN (SELECT id FROM transactions WHERE account_id = ?1)",
                 "UPDATE transfers SET other_account_id = NULL WHERE other_account_id = ?1",
+                "UPDATE rules SET other_account_id = NULL WHERE other_account_id = ?1",
                 "DELETE FROM transactions WHERE account_id = ?1",
             ] {
                 tx.execute(step, [id.0])?;
@@ -440,6 +446,11 @@ fn count_contents(conn: &Connection, id: AccountId) -> Result<AccountContents> {
             };
             Ok((count(0)?, count(1)?, count(2)?))
         })?;
+    let named_by_rules: i64 = conn.query_row(
+        "SELECT count(*) FROM rules WHERE other_account_id = ?1",
+        [id.0],
+        |row| row.get(0),
+    )?;
     Ok(AccountContents {
         transactions,
         imports,
@@ -448,6 +459,7 @@ fn count_contents(conn: &Connection, id: AccountId) -> Result<AccountContents> {
         transfers,
         other_sides,
         named_by_transfers,
+        named_by_rules: usize::try_from(named_by_rules).unwrap_or(usize::MAX),
     })
 }
 
@@ -1713,6 +1725,11 @@ mod tests {
             ledger
                 .mark_transfers(&[page.transactions[0].id], Some(everyday))
                 .unwrap();
+            let to_everyday = crate::Rule {
+                words: crate::RuleWords::new("no such payee").unwrap(),
+                action: crate::RuleAction::Transfer(Some(everyday)),
+            };
+            ledger.create_rule(&to_everyday, true).unwrap();
             let kept = (details(&ledger, saver), rows_referring_to(&ledger, saver));
             assert!(
                 rows_referring_to(&ledger, everyday)
@@ -1727,7 +1744,13 @@ mod tests {
             let tables: Vec<_> = left.iter().map(|(table, _)| table.as_str()).collect();
             assert_eq!(
                 tables,
-                ["csv_mappings", "imports", "transactions", "transfers"]
+                [
+                    "csv_mappings",
+                    "imports",
+                    "rules",
+                    "transactions",
+                    "transfers"
+                ]
             );
             assert!(left.iter().all(|(_, rows)| *rows == 0), "{left:?}");
             assert!(matches!(

@@ -3,12 +3,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::categories::{delete_if_unused, find_category};
+use crate::rules::{
+    RuleAction, RuleRow, RuleSet, bring_back, can_come_back, find_rule, forget_rule, set_by,
+    transactions_set_by, update_rule,
+};
 use crate::transfers::{
     Pair, StoredTransfer, delete_transfer, find_transfer, insert_transfer, name_account,
     suggestions,
 };
 use crate::{
-    AccountId, CategoryId, Error, Ledger, Result, StoredCategory, TransactionId, TransferId,
+    AccountId, CategoryId, Error, Ledger, Result, RuleId, SetBy, StoredCategory, TransactionId,
+    TransferId,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,6 +22,7 @@ pub struct Change {
     transfers: Vec<ChangedTransfer>,
     dismissed: Vec<Pair>,
     created: Option<StoredCategory>,
+    rule: Option<Box<ChangedRule>>,
 }
 
 impl Change {
@@ -30,6 +36,10 @@ impl Change {
                 .all(|changed| changed.before == changed.after)
             && self.dismissed.is_empty()
             && self.created.is_none()
+            && self
+                .rule
+                .as_ref()
+                .is_none_or(|changed| changed.before == changed.after)
     }
 
     pub fn transactions(&self) -> impl Iterator<Item = TransactionId> + '_ {
@@ -62,6 +72,7 @@ struct ChangedTransaction {
 pub(crate) struct Marks {
     pub(crate) category: Option<CategoryId>,
     pub(crate) transfer: Option<TransferId>,
+    pub(crate) by: Option<SetBy>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,10 +82,18 @@ struct ChangedTransfer {
     after: Option<StoredTransfer>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ChangedRule {
+    id: RuleId,
+    before: Option<RuleRow>,
+    after: Option<RuleRow>,
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Besides {
     pub(crate) dismissed: Vec<Pair>,
     pub(crate) created: Option<StoredCategory>,
+    pub(crate) rule: Option<(RuleId, Option<RuleRow>)>,
 }
 
 impl Ledger {
@@ -95,7 +114,11 @@ pub(crate) fn changing(
 ) -> Result<Change> {
     let before = marks_of(tx, transactions)?;
     let mut transfers_before = transfers_in(tx, &before)?;
-    let Besides { dismissed, created } = change()?;
+    let Besides {
+        dismissed,
+        created,
+        rule,
+    } = change()?;
     let after = marks_of(tx, transactions)?;
     let mut transfers_after = transfers_in(tx, &after)?;
 
@@ -120,6 +143,14 @@ pub(crate) fn changing(
             .collect(),
         dismissed,
         created,
+        rule: match rule {
+            Some((id, before)) => Some(Box::new(ChangedRule {
+                id,
+                before,
+                after: find_rule(tx, id)?,
+            })),
+            None => None,
+        },
     })
 }
 
@@ -170,7 +201,29 @@ fn still_as_left(tx: &Transaction<'_>, change: &Change) -> Result<bool> {
             return Ok(false);
         }
     }
-    Ok(true)
+    match &change.rule {
+        Some(rule) => rule_still_as_left(tx, change, rule),
+        None => Ok(true),
+    }
+}
+
+fn rule_still_as_left(tx: &Transaction<'_>, change: &Change, rule: &ChangedRule) -> Result<bool> {
+    if find_rule(tx, rule.id)? != rule.after {
+        return Ok(false);
+    }
+    let left = change
+        .transactions
+        .iter()
+        .filter(|changed| changed.after.by == Some(SetBy::Rule(Some(rule.id))))
+        .map(|changed| changed.id)
+        .collect();
+    if transactions_set_by(tx, rule.id)? != left {
+        return Ok(false);
+    }
+    match &rule.before {
+        Some(before) => can_come_back(tx, rule.id, before),
+        None => Ok(true),
+    }
 }
 
 fn put_back(tx: &Transaction<'_>, change: &Change) -> Result<()> {
@@ -188,10 +241,51 @@ fn put_back(tx: &Transaction<'_>, change: &Change) -> Result<()> {
             (None, None) => {}
         }
     }
+    if let Some(ChangedRule {
+        id,
+        before: Some(before),
+        after,
+    }) = change.rule.as_deref()
+    {
+        match after {
+            Some(_) => update_rule(tx, *id, &before.rule)?,
+            None => bring_back(tx, *id, before)?,
+        }
+    }
+    let rules = RuleSet::load(tx)?;
     for transaction in &change.transactions {
-        let Marks { category, transfer } = transaction.before;
+        let Marks {
+            category,
+            transfer,
+            by,
+        } = transaction.before;
         let transfer = transfer.map(|id| under_new_id.get(&id).copied().unwrap_or(id));
-        set_marks(tx, transaction.id, Marks { category, transfer })?;
+        let by = match by {
+            Some(SetBy::Rule(Some(rule))) => {
+                let action = match (category, transfer) {
+                    (Some(category), _) => Some(RuleAction::Category(category)),
+                    (None, Some(transfer)) => {
+                        find_transfer(tx, transfer)?.map(|side| RuleAction::Transfer(side.named))
+                    }
+                    (None, None) => None,
+                };
+                let still = rules.still_sets(tx, rule, transaction.id, action)?;
+                Some(SetBy::Rule(still.then_some(rule)))
+            }
+            by => by,
+        };
+        let marks = Marks {
+            category,
+            transfer,
+            by,
+        };
+        set_marks(tx, transaction.id, marks)?;
+    }
+    if let Some(ChangedRule {
+        id, before: None, ..
+    }) = change.rule.as_deref()
+    {
+        forget_rule(tx, *id)?;
     }
     for &pair in &change.dismissed {
         suggestions::restore(tx, pair)?;
@@ -205,13 +299,15 @@ fn put_back(tx: &Transaction<'_>, change: &Change) -> Result<()> {
 }
 
 pub(crate) fn find_marks(conn: &Connection, id: TransactionId) -> Result<Option<Marks>> {
-    let mut statement =
-        conn.prepare_cached("SELECT category_id, transfer_id FROM transactions WHERE id = ?1")?;
+    let mut statement = conn.prepare_cached(
+        "SELECT category_id, transfer_id, set_by, rule_id FROM transactions WHERE id = ?1",
+    )?;
     Ok(statement
         .query_row([id.0], |row| {
             Ok(Marks {
                 category: row.get::<_, Option<i64>>(0)?.map(CategoryId),
                 transfer: row.get::<_, Option<i64>>(1)?.map(TransferId),
+                by: set_by(row, 2, 3)?,
             })
         })
         .optional()?)
@@ -222,12 +318,17 @@ pub(crate) fn set_marks(
     transaction: TransactionId,
     marks: Marks,
 ) -> Result<()> {
-    tx.prepare_cached("UPDATE transactions SET category_id = ?2, transfer_id = ?3 WHERE id = ?1")?
-        .execute(params![
-            transaction.0,
-            marks.category.map(|category| category.0),
-            marks.transfer.map(|transfer| transfer.0),
-        ])?;
+    tx.prepare_cached(
+        "UPDATE transactions SET category_id = ?2, transfer_id = ?3, set_by = ?4, rule_id = ?5
+         WHERE id = ?1",
+    )?
+    .execute(params![
+        transaction.0,
+        marks.category.map(|category| category.0),
+        marks.transfer.map(|transfer| transfer.0),
+        marks.by.map(SetBy::code),
+        marks.by.and_then(SetBy::rule).map(|rule| rule.0),
+    ])?;
     Ok(())
 }
 

@@ -5,6 +5,7 @@ use stacktite_core::{Account, CsvMapping, Currency, Statement, StatementLine, Tr
 
 use crate::accounts::{AccountRow, StoredAccount, all_accounts};
 use crate::csv_mappings;
+use crate::rules::{RuleSet, Winner, apply};
 use crate::transactions::{account_currency, insert_transactions};
 use crate::{AccountId, Error, Ledger, Result, Revision, TransactionId};
 use matching::{Candidates, Content, Line, Stored};
@@ -200,6 +201,7 @@ pub struct ImportOutcome {
     pub account: AccountId,
     pub import: ImportId,
     pub lines: Vec<LineOutcome>,
+    pub set_by_rules: usize,
 }
 
 impl ImportOutcome {
@@ -299,6 +301,12 @@ impl Ledger {
         };
         let statement = &preview.statement;
         let prepared = Prepared::new(statement);
+        let rules = self.read(RuleSet::load)?;
+        let held_in = match into {
+            CommitInto::Account(id) => Some(id),
+            CommitInto::NewAccount(_) => None,
+        };
+        let winners = rules.winners(held_in, statement);
         self.write(move |tx| {
             let account = match into {
                 CommitInto::Account(id) => {
@@ -307,12 +315,19 @@ impl Ledger {
                 }
                 CommitInto::NewAccount(row) => row.insert(tx)?,
             };
+            let rules_now = RuleSet::load(tx)?;
+            let winners = if rules_now == rules {
+                winners
+            } else {
+                rules_now.winners(Some(account), statement)
+            };
             commit_lines(
                 tx,
                 account,
                 &preview.matches,
                 &preview.left_out,
                 prepared,
+                &winners,
                 &preview.source,
             )
         })
@@ -363,6 +378,7 @@ fn commit_lines(
     expected: &[LineMatch],
     left_out: &[bool],
     prepared: Prepared<'_>,
+    winners: &[Winner],
     source: &ImportSource,
 ) -> Result<ImportOutcome> {
     let Prepared {
@@ -408,8 +424,13 @@ fn commit_lines(
     let ids = insert_transactions(tx, account, Some(import), &rows)?;
 
     let mut stored = vec![None; found.len()];
+    let mut set_by_rules = 0;
     for (index, id) in indices.into_iter().zip(ids) {
         stored[index] = Some(id);
+        if winners[index].is_some() {
+            apply(tx, id, winners[index])?;
+            set_by_rules += 1;
+        }
     }
     let lines = found
         .iter()
@@ -426,6 +447,7 @@ fn commit_lines(
         account,
         import,
         lines,
+        set_by_rules,
     })
 }
 

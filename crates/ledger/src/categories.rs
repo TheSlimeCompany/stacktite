@@ -8,7 +8,7 @@ use stacktite_core::{
 
 use crate::accounts::name_key;
 use crate::changes::{Besides, Marks, changing, find_marks, set_marks};
-use crate::{Change, Error, Ledger, Period, Result, Revision, TransactionId};
+use crate::{Change, Error, Ledger, Period, Result, Revision, SetBy, TransactionId};
 
 const CATEGORY_COLUMNS: &str =
     "c.id, c.name, c.swatch, c.target_minor, c.target_currency, c.is_income";
@@ -34,6 +34,13 @@ pub struct StoredCategory {
 pub struct CategoryRows {
     pub stored: StoredCategory,
     pub transactions: usize,
+    pub rules: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeletedCategory {
+    pub transactions: usize,
+    pub rules: usize,
 }
 
 pub fn same_category_name(a: &CategoryName, b: &CategoryName) -> bool {
@@ -54,7 +61,8 @@ impl Ledger {
         let last = period.last().to_iso_string();
         self.read_with_revision(|conn: &Connection| {
             let mut statement = conn.prepare(&format!(
-                "SELECT {CATEGORY_COLUMNS}, count(t.id)
+                "SELECT {CATEGORY_COLUMNS}, count(t.id),
+                        (SELECT count(*) FROM rules AS r WHERE r.category_id = c.id)
                  FROM categories AS c
                  LEFT JOIN transactions AS t
                      ON t.category_id = c.id AND t.posted >= ?1 AND t.posted <= ?2
@@ -62,10 +70,10 @@ impl Ledger {
                  ORDER BY c.name_key, c.id"
             ))?;
             let rows = statement.query_map([&first, &last], |row| {
-                let transactions: i64 = row.get(6)?;
                 Ok(CategoryRows {
                     stored: stored_category(row)?,
-                    transactions: usize::try_from(transactions).unwrap_or(usize::MAX),
+                    transactions: count(row, 6)?,
+                    rules: count(row, 7)?,
                 })
             })?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -123,7 +131,7 @@ impl Ledger {
                 transactions_in(tx, from)?
             };
             changing(tx, &transactions, || {
-                move_rows(tx, from, to)?;
+                assign(tx, &transactions, to)?;
                 Ok(Besides::default())
             })
         })
@@ -135,14 +143,16 @@ impl Ledger {
             if delete_if_unused(tx, id)? {
                 return Ok(());
             }
-            let used: i64 = tx.query_row(
-                "SELECT count(*) FROM transactions WHERE category_id = ?1",
+            let (transactions, rules) = tx.query_row(
+                "SELECT (SELECT count(*) FROM transactions WHERE category_id = ?1),
+                        (SELECT count(*) FROM rules WHERE category_id = ?1)",
                 [id.0],
-                |row| row.get(0),
+                |row| Ok((count(row, 0)?, count(row, 1)?)),
             )?;
             Err(Error::CategoryInUse {
                 name,
-                transactions: usize::try_from(used).unwrap_or(usize::MAX),
+                transactions,
+                rules,
             })
         })
     }
@@ -151,7 +161,7 @@ impl Ledger {
         &self,
         id: CategoryId,
         to: Option<CategoryId>,
-    ) -> Result<usize> {
+    ) -> Result<DeletedCategory> {
         self.write(|tx| {
             let name = category_name(tx, id)?;
             if let Some(to) = to {
@@ -160,9 +170,31 @@ impl Ledger {
             if to == Some(id) {
                 return Err(Error::MovedToDeletedCategory { name });
             }
-            let moved = move_rows(tx, id, to)?;
+            let (transactions, rules) = match to {
+                Some(to) => (
+                    tx.execute(
+                        "UPDATE transactions SET category_id = ?2 WHERE category_id = ?1",
+                        [id.0, to.0],
+                    )?,
+                    tx.execute(
+                        "UPDATE rules SET category_id = ?2 WHERE category_id = ?1",
+                        [id.0, to.0],
+                    )?,
+                ),
+                None => (
+                    tx.execute(
+                        "UPDATE transactions SET category_id = NULL, set_by = NULL, rule_id = NULL
+                         WHERE category_id = ?1",
+                        [id.0],
+                    )?,
+                    tx.execute("DELETE FROM rules WHERE category_id = ?1", [id.0])?,
+                ),
+            };
             tx.execute("DELETE FROM categories WHERE id = ?1", [id.0])?;
-            Ok(moved)
+            Ok(DeletedCategory {
+                transactions,
+                rules,
+            })
         })
     }
 
@@ -237,18 +269,38 @@ fn transactions_in(tx: &Transaction<'_>, category: CategoryId) -> Result<BTreeSe
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-fn move_rows(tx: &Transaction<'_>, from: CategoryId, to: Option<CategoryId>) -> Result<usize> {
-    Ok(tx.execute(
-        "UPDATE transactions SET category_id = ?2 WHERE category_id = ?1",
-        params![from.0, to.map(|to| to.0)],
-    )?)
+fn count(row: &Row<'_>, column: usize) -> rusqlite::Result<usize> {
+    let count: i64 = row.get(column)?;
+    Ok(usize::try_from(count).unwrap_or(usize::MAX))
+}
+
+pub(crate) fn users(transactions: usize, rules: usize) -> String {
+    let counted = |count: usize, one: &str| match count {
+        0 => None,
+        1 => Some(format!("1 {one}")),
+        _ => Some(format!("{count} {one}s")),
+    };
+    [counted(transactions, "transaction"), counted(rules, "rule")]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join(" and ")
+}
+
+pub(crate) fn until_free(transactions: usize, rules: usize) -> &'static str {
+    match (transactions, rules) {
+        (1, 0) => "it is moved to another category or its category is cleared",
+        (_, 0) => "they are moved to another category or their category is cleared",
+        _ => "nothing uses it",
+    }
 }
 
 pub(crate) fn delete_if_unused(tx: &Transaction<'_>, id: CategoryId) -> Result<bool> {
     let deleted = tx.execute(
         "DELETE FROM categories
          WHERE id = ?1
-           AND NOT EXISTS (SELECT 1 FROM transactions WHERE category_id = ?1)",
+           AND NOT EXISTS (SELECT 1 FROM transactions WHERE category_id = ?1)
+           AND NOT EXISTS (SELECT 1 FROM rules WHERE category_id = ?1)",
         [id.0],
     )?;
     Ok(deleted > 0)
@@ -265,7 +317,9 @@ fn without_category(
         if marks.transfer.is_some() && category.is_some() {
             return Err(Error::TransferHasNoCategory);
         }
-        if marks.category != category {
+        let already =
+            marks.category == category && (category.is_none() || marks.by == Some(SetBy::Hand));
+        if !already {
             without.insert(id);
         }
     }
@@ -280,6 +334,7 @@ fn assign(
     let marks = Marks {
         category,
         transfer: None,
+        by: Some(SetBy::Hand),
     };
     for &id in transactions {
         set_marks(tx, id, marks)?;
@@ -319,7 +374,7 @@ pub(crate) fn find_category(conn: &Connection, id: CategoryId) -> Result<Option<
         .optional()?)
 }
 
-fn category_name(conn: &Connection, id: CategoryId) -> Result<String> {
+pub(crate) fn category_name(conn: &Connection, id: CategoryId) -> Result<String> {
     conn.query_row("SELECT name FROM categories WHERE id = ?1", [id.0], |row| {
         row.get(0)
     })
@@ -660,7 +715,7 @@ mod tests {
 
         let err = ledger.delete_category(groceries).unwrap_err();
         assert!(
-            matches!(&err, Error::CategoryInUse { name, transactions: 3 } if name == "Groceries"),
+            matches!(&err, Error::CategoryInUse { name, transactions: 3, rules: 0 } if name == "Groceries"),
             "{err:?}"
         );
         assert_eq!(
@@ -863,7 +918,13 @@ mod tests {
 
             let moved = ledger.delete_category_moving_rows(groceries, to).unwrap();
 
-            assert_eq!(moved, 2);
+            assert_eq!(
+                moved,
+                DeletedCategory {
+                    transactions: 2,
+                    rules: 0
+                }
+            );
             assert_eq!(ledger.revision().unwrap().own_commits, commits + 1);
             assert_eq!(category_of(&ledger, ids[0]), to);
             assert_eq!(category_of(&ledger, ids[1]), to);

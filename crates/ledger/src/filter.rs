@@ -1,7 +1,7 @@
 mod search;
 
-pub(crate) use search::register as register_search;
 pub use search::{MAX_SEARCH_LENGTH, Search, SearchTooLong};
+pub(crate) use search::{fold, register as register_search};
 
 use std::collections::BTreeMap;
 

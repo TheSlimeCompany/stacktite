@@ -64,6 +64,7 @@ pub(crate) fn everything(ledger: &Ledger) -> Vec<Vec<Value>> {
                 "categories",
                 "dismissed_transfers",
                 "imports",
+                "rules",
                 "transactions",
                 "transfers",
             ] {
@@ -568,12 +569,15 @@ fn an_accounts_money_in_and_out_and_every_balance_count_transfers() {
 }
 
 #[test]
-fn taking_the_mark_off_leaves_both_transactions_as_they_were_and_uncategorised() {
+fn taking_the_mark_off_leaves_both_transactions_uncategorised_and_decided_by_hand() {
     for from_out in [true, false] {
         let CardPayment {
             ledger, out, into, ..
         } = a_card_payment();
-        let before = [out, into].map(|id| row(&ledger, id));
+        let expected = [out, into].map(|id| StoredTransaction {
+            set_by: Some(SetBy::Hand),
+            ..row(&ledger, id)
+        });
         categorise(&ledger, out, 5);
         ledger.link_transfer(out, into).unwrap();
 
@@ -581,7 +585,7 @@ fn taking_the_mark_off_leaves_both_transactions_as_they_were_and_uncategorised()
             .unmark_transfers(&[if from_out { out } else { into }])
             .unwrap();
 
-        assert_eq!([out, into].map(|id| row(&ledger, id)), before);
+        assert_eq!([out, into].map(|id| row(&ledger, id)), expected);
         assert_eq!(change.categories_cleared().count(), 0);
         assert_every_transfer_is_sound(&ledger);
     }
