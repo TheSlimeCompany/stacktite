@@ -15,9 +15,11 @@ pub mod period;
 pub mod period_picker;
 pub mod places;
 mod popover;
+pub mod review;
 pub mod segmented;
 pub mod select;
 pub mod settings;
+mod sheet;
 pub mod sidebar;
 mod swatch;
 #[cfg(all(test, target_os = "linux"))]
@@ -44,6 +46,7 @@ use stacktite_ledger::Ledger;
 use button::Button;
 use changes::Changes;
 use empty_state::EmptyState;
+use import_sheet::model::Committed;
 use import_sheet::{ImportSheet, ImportSheetEvent};
 use period::{AppPeriod, Step};
 use period_picker::{PeriodPicker, StepBack, StepForward};
@@ -52,6 +55,7 @@ use places::ledger::editing::{FocusRowAbove, FocusRowBelow, UndoLastChange};
 use places::ledger::{AccountDeleted, Drill, LedgerView};
 use places::not_built::NotBuiltView;
 use places::{GoBack, OpenAccounts, OpenHome, OpenLedger, OpenTrends, Place};
+use review::{ReviewCount, ReviewSheet, ReviewSheetEvent};
 use settings::{Settings, SettingsEvent};
 use sidebar::Sidebar;
 pub use unopened::Unopened;
@@ -59,7 +63,16 @@ use unopened::UnopenedView;
 use watch::LedgerWatch;
 use window_frame::TitleStrip;
 
-actions!(shell, [FocusNext, FocusPrevious, ImportFile, OpenSettings,]);
+actions!(
+    shell,
+    [
+        FocusNext,
+        FocusPrevious,
+        ImportFile,
+        OpenReview,
+        OpenSettings,
+    ]
+);
 
 pub const IMPORT_KEY: &str = if cfg!(target_os = "macos") {
     "\u{2318}I"
@@ -179,6 +192,7 @@ pub fn bind_all_keys(cx: &mut App) {
     sidebar::bind_keys(cx);
     dialog::bind_keys(cx);
     import_sheet::bind_keys(cx);
+    review::bind_keys(cx);
 }
 
 fn bind_keys(cx: &mut App) {
@@ -205,6 +219,10 @@ struct Shell {
     settings: Option<Entity<Settings>>,
     settings_focus: FocusHandle,
     focus_before_settings: Option<FocusHandle>,
+    review: Option<Entity<ReviewSheet>>,
+    review_focus: FocusHandle,
+    focus_before_review: Option<FocusHandle>,
+    review_count: Entity<ReviewCount>,
     period: Entity<AppPeriod>,
     period_picker: Entity<PeriodPicker>,
     changes: Entity<Changes>,
@@ -219,15 +237,14 @@ struct Shell {
     _refocus: Subscription,
     _outdated: Subscription,
     _account_opened: Subscription,
+    _review_counted: Subscription,
 }
 
 impl Shell {
     fn new(ledger: Ledger, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        let refocus = cx.on_focus_lost(window, |shell: &mut Shell, window, cx| {
-            window.focus(&shell.focus, cx)
-        });
+        let refocus = cx.on_focus_lost(window, Self::focus_lost);
         let watch = cx.new(|cx| LedgerWatch::new(ledger, cx));
         let outdated = cx.observe(&watch, |_: &mut Shell, watch, cx| {
             if watch.read(cx).is_outdated() {
@@ -245,6 +262,8 @@ impl Shell {
                 shell.drill(Drill::from_account(opened, Place::Accounts), window, cx)
             },
         );
+        let review_count = cx.new(|cx| ReviewCount::new(watch.clone(), period.clone(), cx));
+        let review_counted = cx.observe(&review_count, |_: &mut Shell, _, cx| cx.notify());
         Shell {
             ledger: cx.new(|cx| {
                 let (period, picker) = (period.clone(), period_picker.clone());
@@ -262,6 +281,10 @@ impl Shell {
             settings: None,
             settings_focus: cx.focus_handle(),
             focus_before_settings: None,
+            review: None,
+            review_focus: cx.focus_handle(),
+            focus_before_review: None,
+            review_count,
             period,
             period_picker,
             changes,
@@ -272,12 +295,24 @@ impl Shell {
             _refocus: refocus,
             _outdated: outdated,
             _account_opened: account_opened,
+            _review_counted: review_counted,
+        }
+    }
+
+    fn focus_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let outdated = self.watch.read(cx).is_outdated();
+        match self.review.clone().filter(|_| !outdated) {
+            Some(review) => review.update(cx, |review, cx| review.focus_lost(window, cx)),
+            None => window.focus(&self.focus, cx),
         }
     }
 
     fn dialog(&self, cx: &App) -> Option<AnyView> {
         if let Some(settings) = &self.settings {
             return Some(settings.clone().into());
+        }
+        if let Some(review) = &self.review {
+            return Some(review.clone().into());
         }
         self.drilled.as_ref()?.read(cx).dialog()
     }
@@ -330,15 +365,16 @@ impl Shell {
         let watch = self.watch.clone();
         let sheet = cx.new(|cx| ImportSheet::new(path, watch, window, cx));
         cx.subscribe_in(&sheet, window, |shell, _sheet, event, window, cx| {
-            if *event == ImportSheetEvent::Closed {
-                shell.import = None;
-                let back = shell
-                    .focus_before_import
-                    .take()
-                    .unwrap_or_else(|| shell.focus.clone());
-                window.focus(&back, cx);
-                cx.notify();
+            shell.import = None;
+            let back = shell
+                .focus_before_import
+                .take()
+                .unwrap_or_else(|| shell.focus.clone());
+            window.focus(&back, cx);
+            if let ImportSheetEvent::Imported(committed) = *event {
+                shell.open_review(Some(committed), window, cx);
             }
+            cx.notify();
         })
         .detach();
         self.import = Some(sheet);
@@ -364,6 +400,38 @@ impl Shell {
         })
         .detach();
         self.settings = Some(settings);
+        cx.notify();
+    }
+
+    fn open_review(
+        &mut self,
+        import: Option<Committed>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_covered(cx) {
+            return;
+        }
+        self.period_picker.update(cx, |picker, cx| picker.close(cx));
+        self.focus_before_review = window.focused(cx);
+        let (watch, period) = (self.watch.clone(), self.period.clone());
+        let (changes, behind) = (self.changes.clone(), self.current);
+        let review =
+            cx.new(|cx| ReviewSheet::new(watch, period, changes, behind, import, window, cx));
+        cx.subscribe_in(&review, window, |shell, _, event, window, cx| {
+            shell.review = None;
+            let back = shell
+                .focus_before_review
+                .take()
+                .unwrap_or_else(|| shell.focus.clone());
+            window.focus(&back, cx);
+            if *event == ReviewSheetEvent::ImportInstead {
+                shell.import_file(window, cx);
+            }
+            cx.notify();
+        })
+        .detach();
+        self.review = Some(review);
         cx.notify();
     }
 
@@ -462,7 +530,7 @@ impl Render for Shell {
             );
         }
         let dialog = self.dialog(cx);
-        let sheet_top = self.is_covered(cx).then_some(import_sheet::ABOVE_SHEET);
+        let sheet_top = self.is_covered(cx).then_some(sheet::ABOVE_SHEET);
         let title_strip = || TitleStrip::new().above_sheet(sheet_top);
         let ledger = self.drilled.as_ref().unwrap_or(&self.ledger);
         let content = ground()
@@ -489,6 +557,9 @@ impl Render for Shell {
             .on_action(
                 cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings(window, cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &OpenReview, window, cx| this.open_review(None, window, cx)),
+            )
             .when(sheet_top.is_none(), |content| {
                 content
                     .on_action(
@@ -512,9 +583,11 @@ impl Render for Shell {
                 Sidebar::new(
                     self.current,
                     self.nav_focus.clone(),
+                    self.review_focus.clone(),
                     self.import_focus.clone(),
                     self.settings_focus.clone(),
                 )
+                .to_review(self.review_count.read(cx).count())
                 .import_failure(self.import_failure.clone()),
             )
             .child(main(

@@ -5,28 +5,44 @@ use stacktite_core::{
 use stacktite_ledger::{AccountId, ImportTarget, Ledger};
 
 pub(crate) fn account(ledger: &Ledger, name: &str) -> AccountId {
-    let gbp = Currency::new("GBP").unwrap();
+    account_in(ledger, name, "GBP")
+}
+
+pub(crate) fn account_in(ledger: &Ledger, name: &str, code: &str) -> AccountId {
+    let currency = Currency::new(code).unwrap();
     ledger
-        .create_account(&Account::new(name, AccountKind::Current, gbp, None).unwrap())
+        .create_account(&Account::new(name, AccountKind::Current, currency, None).unwrap())
         .unwrap()
 }
 
 pub(crate) fn import_on(ledger: &Ledger, account: AccountId, posted: &[&str]) {
-    let gbp = Currency::new("GBP").unwrap();
-    let lines = posted
+    let lines: Vec<_> = posted
         .iter()
-        .map(|posted| StatementLine {
+        .map(|posted| (*posted, -100, "Corner Shop"))
+        .collect();
+    import_lines(ledger, account, &lines);
+}
+
+pub(crate) fn import_lines(ledger: &Ledger, account: AccountId, lines: &[(&str, i64, &str)]) {
+    let (_, accounts) = ledger.list_accounts().unwrap();
+    let stored = accounts.iter().find(|stored| stored.id == account).unwrap();
+    let currency = stored.account.currency();
+    let prints = lines
+        .iter()
+        .enumerate()
+        .map(|(index, (posted, minor, payee))| {
+            Fingerprint::from_text(format!("synthetic|{posted}|{minor}|{payee}|{index}"))
+        })
+        .collect();
+    let lines = lines
+        .iter()
+        .map(|&(posted, minor, payee)| StatementLine {
             posted: Date::from_iso(posted).unwrap(),
-            amount: Money::from_minor(-100, gbp),
-            payee: "Corner Shop".to_owned(),
+            amount: Money::from_minor(minor, currency),
+            payee: payee.to_owned(),
             memo: None,
             bank_transaction_id: None,
         })
-        .collect();
-    let prints = posted
-        .iter()
-        .enumerate()
-        .map(|(index, posted)| Fingerprint::from_text(format!("synthetic|{posted}|{index}")))
         .collect();
     let statement = Statement::new(StatementAccount::default(), lines, prints).unwrap();
     let preview = ledger

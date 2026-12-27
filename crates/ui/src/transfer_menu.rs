@@ -8,7 +8,7 @@ use stacktite_ledger::AccountId;
 use crate::focus;
 use crate::icon::Icon;
 use crate::input::TextInput;
-use crate::popover::{self, Placement};
+use crate::popover::{self, FieldSize, Placement};
 use crate::theme;
 
 pub const KEY_CONTEXT: &str = "TransferMenu";
@@ -125,6 +125,7 @@ pub enum TransferMenuEvent {
 
 pub struct TransferMenu {
     focus: FocusHandle,
+    size: FieldSize,
     offer: Offer,
     highlighted: usize,
     pointer: Point<Pixels>,
@@ -143,7 +144,7 @@ impl Focusable for TransferMenu {
 }
 
 impl TransferMenu {
-    pub fn new(offer: Offer, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(size: FieldSize, offer: Offer, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         let blur = cx.on_blur(&focus, window, |menu: &mut Self, window, cx| {
             if !menu.focus.is_focused(window) {
@@ -156,6 +157,7 @@ impl TransferMenu {
         scroll.scroll_to_item(highlighted);
         TransferMenu {
             focus,
+            size,
             offer,
             highlighted,
             pointer: window.mouse_position(),
@@ -283,12 +285,12 @@ impl Render for TransferMenu {
             .track_focus(&self.focus)
             .relative()
             .w_full()
-            .h(theme::SPACING_CELL_EDITOR)
+            .h(self.size.height())
             .flex()
             .items_center()
             .gap(theme::SPACING_2)
-            .px(theme::SPACING_2)
-            .rounded(theme::RADIUS_SM)
+            .px(self.size.padding())
+            .rounded(self.size.radius())
             .bg(theme::COLOR_GROUND)
             .shadow(TextInput::edge(true, false))
             .on_action(cx.listener(|menu, _: &Previous, _, cx| menu.step(false, cx)))
@@ -302,7 +304,7 @@ impl Render for TransferMenu {
             .child(popover::label(theme::COLOR_INK).child(self.offer.shown.clone()))
             .child(
                 self.placement
-                    .beside_field(theme::SPACING_CELL_EDITOR, self.render_popover(cx)),
+                    .beside_field(self.size, self.render_popover(cx)),
             )
     }
 }

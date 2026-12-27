@@ -1,12 +1,15 @@
 use std::fmt::Write as _;
 
-use stacktite_core::{CsvDelimiter, CsvMapping, Currency, Date, ParseAmountError, StatementLine};
+use stacktite_core::{
+    CsvDelimiter, CsvMapping, Currency, Date, Month, MonthRange, ParseAmountError, StatementLine,
+};
 use stacktite_import::DecodeError;
 use stacktite_import::csv::{
     self, AmountError, CsvError, ParsedCsv, RowProblem, SplitColumn, UnreadableRow,
 };
 use stacktite_ledger::{
     AccountId, Error as LedgerError, ImportPreview, ImportSource, ImportTarget, Ledger, LineMatch,
+    LineOutcome,
 };
 
 use crate::money;
@@ -125,13 +128,26 @@ pub fn prepare(
 pub struct Committed {
     pub account: AccountId,
     pub added: usize,
+    pub months: Option<MonthRange>,
 }
 
 pub fn commit(ledger: &Ledger, prepared: &Prepared) -> Result<Committed, LedgerError> {
     let outcome = ledger.commit_import(&prepared.preview)?;
+    let months = prepared
+        .preview
+        .statement()
+        .lines()
+        .iter()
+        .zip(&outcome.lines)
+        .filter(|(_, line)| matches!(line, LineOutcome::Added(_)))
+        .map(|(line, _)| MonthRange::one(Month::from(line.posted)))
+        .reduce(|one, other| {
+            MonthRange::between(one.first().min(other.first()), one.last().max(other.last()))
+        });
     Ok(Committed {
         account: outcome.account,
         added: outcome.added(),
+        months,
     })
 }
 
@@ -809,7 +825,8 @@ mod tests {
             committed,
             Committed {
                 account: id,
-                added: 3
+                added: 3,
+                months: Some(MonthRange::one(Month::from_iso("2026-11").unwrap())),
             }
         );
 
@@ -823,6 +840,8 @@ mod tests {
         )
         .unwrap();
         let summary = &again.summary;
+        let nothing = commit(&ledger, &again).unwrap();
+        assert_eq!((nothing.added, nothing.months), (0, None));
         assert!(summary.nothing_new());
         assert_eq!(
             figures(summary)[..2],

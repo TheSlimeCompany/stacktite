@@ -8,10 +8,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, BoxShadow, Context, Div, ElementId, Entity, EventEmitter, FocusHandle,
-    Focusable, HighlightStyle, IntoElement, KeyBinding, PathPromptOptions, Pixels, ScrollStrategy,
+    AnyElement, App, Context, Div, ElementId, Entity, EventEmitter, FocusHandle, Focusable,
+    HighlightStyle, IntoElement, KeyBinding, PathPromptOptions, Pixels, ScrollStrategy,
     SharedString, Stateful, StyledText, Subscription, Task, UniformListScrollHandle, Window,
-    actions, div, point, prelude::*, px, rgba, uniform_list,
+    actions, div, prelude::*, px, rgba, uniform_list,
 };
 use stacktite_core::{AccountKind, CsvDelimiter, CsvMapping, Currency};
 use stacktite_ledger::{AccountId, Error as LedgerError, StoredAccount};
@@ -24,9 +24,9 @@ use crate::places::accounts::{error_line, form, kind_label};
 use crate::places::ledger::{DATE_COLUMN, current_year};
 use crate::segmented::Segmented;
 use crate::select::{Select, SelectEvent, SelectOption};
+use crate::sheet::{self, focus_ring};
 use crate::theme;
 use crate::watch::{Freshness, LedgerWatch};
-use crate::window_frame;
 use crate::{FocusNext, FocusPrevious};
 
 use columns::{Draft, Origin, Role, SampleLine};
@@ -36,9 +36,7 @@ use preview::Preview;
 pub const KEY_CONTEXT: &str = "ImportSheet";
 const MARKED_CONTEXT: &str = "PossibleDuplicates";
 
-pub(crate) const ABOVE_SHEET: Pixels = px(40.);
 const LEAD_COLUMN: Pixels = DATE_COLUMN;
-const CLOSE_ICON: Pixels = px(16.);
 const HEAD_ICON: Pixels = px(12.);
 
 const COLUMN_ROW: Pixels = px(40.);
@@ -1001,7 +999,6 @@ impl ImportSheet {
         match result {
             Ok(committed) => {
                 cx.emit(ImportSheetEvent::Imported(committed));
-                cx.emit(ImportSheetEvent::Closed);
             }
             Err(error) => {
                 if let Some(message) = form::duplicate_name_message(&error) {
@@ -1224,58 +1221,13 @@ impl Render for ImportSheet {
             (_, Step::Preview, None) => "CSV".into(),
         };
         let close = cx.listener(|sheet, _: &(), _window, cx| sheet.cancel(cx));
-        let header = div()
-            .flex_none()
-            .flex()
-            .items_start()
-            .justify_between()
-            .gap(theme::SPACING_4)
-            .pt(theme::SPACING_5)
-            .pb(px(18.))
-            .pl(theme::SPACING_8)
-            .pr(theme::SPACING_6)
-            .border_b_1()
-            .border_color(theme::COLOR_HAIRLINE)
-            .child(
-                div()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(theme::SPACING_1)
-                    .child(
-                        div()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(theme::TEXT_FIGURE)
-                            .line_height(theme::LEADING_FIGURE)
-                            .font_weight(theme::FONT_WEIGHT_MEDIUM)
-                            .child(format!("Import {}", self.file_name)),
-                    )
-                    .child(
-                        div()
-                            .text_size(theme::TEXT_LABEL)
-                            .line_height(theme::LEADING_LABEL)
-                            .text_color(theme::COLOR_MUTED)
-                            .child(subtitle),
-                    ),
-            )
-            .child(
-                div()
-                    .id("import-close")
-                    .track_focus(focus::tab_stop(&self.close_focus, true))
-                    .size(theme::SPACING_ICON_BUTTON)
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(theme::RADIUS_MD)
-                    .cursor_pointer()
-                    .hover(|style| style.bg(theme::COLOR_SURFACE_HOVER))
-                    .focus_visible(|style| style.shadow(vec![focus_ring()]))
-                    .on_click(move |_, window, cx| close(&(), window, cx))
-                    .child(Icon::Close.render(CLOSE_ICON, theme::COLOR_MUTED)),
-            );
+        let header = sheet::header(
+            format!("Import {}", self.file_name),
+            subtitle,
+            sheet::close_button("import-close", &self.close_focus, move |window, cx| {
+                close(&(), window, cx)
+            }),
+        );
 
         let body = match (&self.file, self.step) {
             (File::Broken(message), _) => broken_file(message.clone()).into_any_element(),
@@ -1295,8 +1247,7 @@ impl Render for ImportSheet {
             Step::Preview => self.render_footer(cx).into_any_element(),
         };
 
-        let sheet = div()
-            .id("import-sheet")
+        let sheet = sheet::frame("import-sheet")
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
             .on_action(cx.listener(|sheet, _: &Cancel, _window, cx| sheet.cancel(cx)))
@@ -1307,31 +1258,11 @@ impl Render for ImportSheet {
             .on_action(cx.listener(|sheet, _: &FocusPrevious, window, cx| {
                 sheet.move_focus(false, window, cx)
             }))
-            .w(theme::CONTAINER_SHEET)
-            .h_full()
-            .flex_none()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .rounded_t(theme::RADIUS_WINDOW)
-            .bg(theme::COLOR_SURFACE)
-            .shadow(sheet_shadow())
-            .text_size(theme::TEXT_META)
-            .line_height(theme::LEADING_LABEL)
             .child(header)
             .child(body)
             .child(footer);
 
-        window_frame::round(div(), window_frame::corners(window))
-            .id("import-scrim")
-            .occlude()
-            .absolute()
-            .inset_0()
-            .flex()
-            .justify_center()
-            .pt(ABOVE_SHEET)
-            .bg(theme::COLOR_SCRIM)
-            .child(sheet)
+        sheet::over_window("import-scrim", sheet, window)
     }
 }
 
@@ -2313,42 +2244,6 @@ fn list_row(row: &Row, last_problem: bool, link: Option<Stateful<Div>>) -> Div {
             }))
             .child(amount(money.clone(), theme::COLOR_MUTED)),
         Row::NewHead { text, .. } => group_head(text.clone()),
-    }
-}
-
-fn sheet_shadow() -> Vec<BoxShadow> {
-    vec![
-        BoxShadow {
-            color: rgba(0x0000008C).into(),
-            offset: point(px(0.), px(-24.)),
-            blur_radius: px(64.),
-            spread_radius: px(0.),
-            inset: false,
-        },
-        BoxShadow {
-            color: theme::COLOR_HIGHLIGHT.into(),
-            offset: point(px(0.), px(1.)),
-            blur_radius: px(0.),
-            spread_radius: px(0.),
-            inset: true,
-        },
-        BoxShadow {
-            color: theme::COLOR_HAIRLINE_STRONG.into(),
-            offset: point(px(0.), px(0.)),
-            blur_radius: px(0.),
-            spread_radius: px(1.),
-            inset: true,
-        },
-    ]
-}
-
-fn focus_ring() -> BoxShadow {
-    BoxShadow {
-        color: theme::COLOR_ACCENT_TEXT.into(),
-        offset: point(px(0.), px(0.)),
-        blur_radius: px(0.),
-        spread_radius: px(2.),
-        inset: true,
     }
 }
 

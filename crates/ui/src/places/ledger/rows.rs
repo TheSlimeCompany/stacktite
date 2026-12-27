@@ -1,7 +1,8 @@
-use gpui::{BoxShadow, Div, Pixels, SharedString, div, point, prelude::*, px};
+use gpui::{Div, Pixels, SharedString, div, prelude::*, px};
 
 use super::DATE_COLUMN;
 use super::register::{Category, Row};
+use crate::focus::accent_bar;
 use crate::icon::Icon;
 use crate::input::TextInput;
 use crate::places::accounts::error_line;
@@ -11,7 +12,6 @@ use crate::theme;
 use crate::transfer_menu::Direction;
 
 const SMALL_ICON: Pixels = px(10.);
-const ACCENT_BAR: Pixels = px(2.);
 const GROUP: &str = "ledger-row";
 const CELL_PADDING: Pixels = theme::SPACING_2;
 const DESCRIPTION_AT_LEAST: Pixels = px(160.);
@@ -135,13 +135,6 @@ pub(super) fn ledger_row(row: &Row, standing: Standing, select_box: Div, categor
                 .text_color(amount)
                 .child(row.amount.clone()),
         )
-}
-
-fn accent_bar() -> BoxShadow {
-    BoxShadow {
-        offset: point(ACCENT_BAR, px(0.)),
-        ..ring(theme::COLOR_ACCENT, 0., true)
-    }
 }
 
 pub(super) fn select_box(selected: bool) -> Div {

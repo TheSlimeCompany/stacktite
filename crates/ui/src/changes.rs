@@ -3,18 +3,90 @@ use std::collections::VecDeque;
 use gpui::{Context, Entity, EventEmitter, SharedString};
 use stacktite_ledger::{Change, Error, Ledger, Result, TransactionId};
 
+use crate::money;
 use crate::watch::LedgerWatch;
 
 type Make = Box<dyn FnOnce(&Ledger, &[TransactionId]) -> Result<Change> + Send>;
 
+pub const UNDO_KEY: &str = if cfg!(target_os = "macos") {
+    "\u{2318}Z"
+} else {
+    "Ctrl Z"
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum What {
+    CategorySet(SharedString),
+    CategoryCleared,
+    MarkedTransfer,
+    NotTransfer,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Deed {
+    pub row: Option<SharedString>,
+    pub what: What,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Done {
+    pub rows: SharedString,
+    pub what: SharedString,
+}
+
+impl Done {
+    fn new(deed: Deed, changed: usize) -> Self {
+        let one = deed.row.is_some() || changed == 1;
+        let rows = match deed.row {
+            Some(row) if !row.trim().is_empty() => row,
+            _ if one => "1 row".into(),
+            _ => format!("{} rows", money::group(&changed.to_string())).into(),
+        };
+        let what = match deed.what {
+            What::CategorySet(name) => format!("set to {name}").into(),
+            What::CategoryCleared => "left uncategorised".into(),
+            What::MarkedTransfer if one => "marked as a transfer".into(),
+            What::MarkedTransfer => "marked as transfers".into(),
+            What::NotTransfer if one => "is not a transfer".into(),
+            What::NotTransfer => "are not transfers".into(),
+        };
+        Done { rows, what }
+    }
+}
+
+struct Wanted {
+    rows: Vec<TransactionId>,
+    deed: Deed,
+    make: Make,
+}
+
 enum Request {
-    Make(Vec<TransactionId>, Make),
+    Make(Wanted),
     Undo,
+}
+
+#[derive(Clone)]
+struct Last {
+    change: Change,
+    asked: Vec<TransactionId>,
+    done: Done,
+}
+
+impl Last {
+    fn rows(&self) -> Vec<TransactionId> {
+        let changed: Vec<_> = self.change.transactions().collect();
+        if changed.is_empty() {
+            self.asked.clone()
+        } else {
+            changed
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangesEvent {
     Made(Vec<TransactionId>),
+    NotMade(Vec<TransactionId>),
     Undone(Vec<TransactionId>),
 }
 
@@ -22,7 +94,7 @@ pub struct Changes {
     watch: Entity<LedgerWatch>,
     waiting: VecDeque<Request>,
     running: bool,
-    last: Option<Change>,
+    last: Option<Last>,
     problem: Option<SharedString>,
 }
 
@@ -39,6 +111,10 @@ impl Changes {
         }
     }
 
+    pub fn last(&self) -> Option<&Done> {
+        self.last.as_ref().map(|last| &last.done)
+    }
+
     pub fn problem(&self) -> Option<&SharedString> {
         self.problem.as_ref()
     }
@@ -52,11 +128,13 @@ impl Changes {
     pub fn make(
         &mut self,
         rows: Vec<TransactionId>,
+        deed: Deed,
         make: impl FnOnce(&Ledger, &[TransactionId]) -> Result<Change> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
         if !rows.is_empty() {
-            self.request(Request::Make(rows, Box::new(make)), cx);
+            let make = Box::new(make);
+            self.request(Request::Make(Wanted { rows, deed, make }), cx);
         }
     }
 
@@ -99,9 +177,10 @@ impl Changes {
 
     fn finished(&mut self, written: Written, cx: &mut Context<Self>) {
         match written {
-            Written::Made(rows, change) => {
-                if !change.is_empty() {
-                    self.last = Some(change);
+            Written::Made(last) => {
+                let rows = last.asked.clone();
+                if !last.change.is_empty() {
+                    self.last = Some(last);
                 }
                 cx.emit(ChangesEvent::Made(rows));
             }
@@ -109,34 +188,50 @@ impl Changes {
                 self.last = None;
                 cx.emit(ChangesEvent::Undone(rows));
             }
-            Written::NotMade(problem) => {
+            Written::NotMade(rows, problem) => {
                 self.problem = Some(problem);
                 while matches!(self.waiting.front(), Some(Request::Undo)) {
                     self.waiting.pop_front();
                 }
+                cx.emit(ChangesEvent::NotMade(rows));
             }
-            Written::NotUndone(problem) => self.problem = Some(problem),
+            Written::NotUndone(error) => {
+                if matches!(error, Error::ChangeOutdated) {
+                    self.last = None;
+                }
+                self.problem = Some(undo_problem(&error));
+            }
         }
         cx.notify();
     }
 }
 
 enum Written {
-    Made(Vec<TransactionId>, Change),
+    Made(Last),
     Undone(Vec<TransactionId>),
-    NotMade(SharedString),
-    NotUndone(SharedString),
+    NotMade(Vec<TransactionId>, SharedString),
+    NotUndone(Error),
 }
 
-fn run(ledger: &Ledger, request: Request, last: Option<Change>) -> Written {
+fn run(ledger: &Ledger, request: Request, last: Option<Last>) -> Written {
     match (request, last) {
-        (Request::Make(rows, make), _) => match make(ledger, &rows) {
-            Ok(change) => Written::Made(rows, change),
-            Err(error) => Written::NotMade(format!("Nothing was changed: {error}.").into()),
+        (Request::Make(wanted), _) => match (wanted.make)(ledger, &wanted.rows) {
+            Ok(change) => {
+                let changed = change.transactions().count();
+                Written::Made(Last {
+                    done: Done::new(wanted.deed, changed),
+                    asked: wanted.rows,
+                    change,
+                })
+            }
+            Err(error) => {
+                let problem = format!("Nothing was changed: {error}.").into();
+                Written::NotMade(wanted.rows, problem)
+            }
         },
-        (Request::Undo, Some(change)) => match ledger.undo_change(&change) {
-            Ok(()) => Written::Undone(change.transactions().collect()),
-            Err(error) => Written::NotUndone(undo_problem(&error)),
+        (Request::Undo, Some(last)) => match ledger.undo_change(&last.change) {
+            Ok(()) => Written::Undone(last.rows()),
+            Err(error) => Written::NotUndone(error),
         },
         (Request::Undo, None) => Written::Undone(Vec::new()),
     }
@@ -197,6 +292,21 @@ mod tests {
         rows.map(|row| (row.id, row.category)).collect()
     }
 
+    fn deed(row: Option<&'static str>) -> Deed {
+        Deed {
+            row: row.map(SharedString::from),
+            what: What::CategorySet("Bills".into()),
+        }
+    }
+
+    fn done(changes: &Entity<Changes>, cx: &mut AsyncApp) -> Option<String> {
+        changes.read_with(cx, |changes, _| {
+            changes
+                .last()
+                .map(|done| format!("{} {}", done.rows, done.what))
+        })
+    }
+
     fn fails(_: &Ledger, _: &[TransactionId]) -> Result<Change> {
         Err(Error::NotATransfer)
     }
@@ -207,8 +317,13 @@ mod tests {
             let ids: Vec<_> = rows(&ledger).iter().map(|(id, _)| *id).collect();
             let bills = Some(ledger.list_categories().unwrap().1[0].id);
             changes.update(cx, |changes, cx| {
-                changes.make(ids.clone(), move |l, rows| l.set_category(rows, bills), cx);
-                changes.make(ids.clone(), fails, cx);
+                changes.make(
+                    ids.clone(),
+                    deed(None),
+                    move |l, rows| l.set_category(rows, bills),
+                    cx,
+                );
+                changes.make(ids.clone(), deed(None), fails, cx);
                 changes.undo(cx);
             });
             finish(&changes, cx).await;
@@ -235,12 +350,99 @@ mod tests {
             let ids: Vec<_> = rows(&ledger).iter().map(|(id, _)| *id).collect();
             let bills = Some(ledger.list_categories().unwrap().1[0].id);
             changes.update(cx, |changes, cx| {
-                changes.make(ids.clone(), fails, cx);
-                changes.make(ids, move |l, rows| l.set_category(rows, bills), cx);
+                changes.make(ids.clone(), deed(None), fails, cx);
+                changes.make(
+                    ids,
+                    deed(None),
+                    move |l, rows| l.set_category(rows, bills),
+                    cx,
+                );
             });
             finish(&changes, cx).await;
             assert!(rows(&ledger).iter().all(|(_, category)| *category == bills));
             assert!(changes.read_with(cx, |changes, _| changes.problem().is_some()));
         });
+    }
+
+    #[test]
+    fn what_was_last_done_is_told_until_it_is_undone_and_a_failure_leaves_it() {
+        with_changes(async |ledger, changes, cx| {
+            let ids: Vec<_> = rows(&ledger).iter().map(|(id, _)| *id).collect();
+            let bills = Some(ledger.list_categories().unwrap().1[0].id);
+            let set = move |l: &Ledger, rows: &[TransactionId]| l.set_category(rows, bills);
+            assert_eq!(done(&changes, cx), None);
+
+            changes.update(cx, |changes, cx| {
+                changes.make(ids[..1].to_vec(), deed(Some("Corner Shop")), set, cx);
+            });
+            finish(&changes, cx).await;
+            assert_eq!(
+                done(&changes, cx).as_deref(),
+                Some("Corner Shop set to Bills")
+            );
+
+            changes.update(cx, |changes, cx| {
+                changes.make(ids.clone(), deed(None), set, cx);
+                changes.make(ids.clone(), deed(None), fails, cx);
+            });
+            finish(&changes, cx).await;
+            assert_eq!(done(&changes, cx).as_deref(), Some("1 row set to Bills"));
+
+            changes.update(cx, |changes, cx| changes.undo(cx));
+            finish(&changes, cx).await;
+            assert_eq!(done(&changes, cx), None);
+        });
+    }
+
+    #[test]
+    fn a_change_that_can_no_longer_be_undone_is_not_offered_again() {
+        with_changes(async |ledger, changes, cx| {
+            let ids: Vec<_> = rows(&ledger).iter().map(|(id, _)| *id).collect();
+            let (_, categories) = ledger.list_categories().unwrap();
+            let (bills, other) = (Some(categories[0].id), Some(categories[1].id));
+            changes.update(cx, |changes, cx| {
+                changes.make(
+                    ids.clone(),
+                    deed(None),
+                    move |l, rows| l.set_category(rows, bills),
+                    cx,
+                );
+            });
+            finish(&changes, cx).await;
+            ledger.set_category(&ids[..1], other).unwrap();
+            changes.update(cx, |changes, cx| changes.undo(cx));
+            finish(&changes, cx).await;
+            assert_eq!(done(&changes, cx), None);
+            let problem = changes.read_with(cx, |changes, _| changes.problem().cloned());
+            assert!(problem.unwrap().contains("can\u{2019}t be undone"));
+            assert_eq!(rows(&ledger)[1].1, bills);
+        });
+    }
+
+    #[test]
+    fn a_deed_names_its_one_row_or_counts_them() {
+        let told = |row: Option<&'static str>, what: What, changed| {
+            let row = row.map(SharedString::from);
+            let done = Done::new(Deed { row, what }, changed);
+            format!("{} {}", done.rows, done.what)
+        };
+        let set = || What::CategorySet("Eating out".into());
+        assert_eq!(told(Some("LANTERN"), set(), 1), "LANTERN set to Eating out");
+        assert_eq!(told(Some(" "), set(), 1), "1 row set to Eating out");
+        assert_eq!(told(None, set(), 3), "3 rows set to Eating out");
+        assert_eq!(told(None, set(), 1), "1 row set to Eating out");
+        assert_eq!(
+            told(None, What::CategoryCleared, 1_200),
+            "1,200 rows left uncategorised"
+        );
+        assert_eq!(
+            told(Some("CARD PAYMENT"), What::MarkedTransfer, 2),
+            "CARD PAYMENT marked as a transfer"
+        );
+        assert_eq!(
+            told(Some("CARD PAYMENT"), What::NotTransfer, 0),
+            "CARD PAYMENT is not a transfer"
+        );
+        assert_eq!(told(None, What::NotTransfer, 2), "2 rows are not transfers");
     }
 }

@@ -1,15 +1,16 @@
 use gpui::{
-    App, BoxShadow, FocusHandle, IntoElement, KeyBinding, Pixels, RenderOnce, SharedString, Window,
-    actions, div, point, prelude::*, px,
+    App, BoxShadow, Div, FocusHandle, IntoElement, KeyBinding, Pixels, RenderOnce, SharedString,
+    Window, actions, div, point, prelude::*, px,
 };
 
 use crate::button;
 use crate::focus;
 use crate::icon::Icon;
+use crate::money;
 use crate::places::Place;
 use crate::theme;
 use crate::window_frame;
-use crate::{IMPORT_KEY, ImportFile, OpenSettings, SETTINGS_KEY};
+use crate::{IMPORT_KEY, ImportFile, OpenReview, OpenSettings, SETTINGS_KEY};
 
 pub const KEY_CONTEXT: &str = "Nav";
 
@@ -31,6 +32,8 @@ pub fn bind_keys(cx: &mut App) {
 pub struct Sidebar {
     current: Place,
     focus: [FocusHandle; 4],
+    review: FocusHandle,
+    to_review: usize,
     import: FocusHandle,
     import_failure: Option<SharedString>,
     settings: FocusHandle,
@@ -40,16 +43,24 @@ impl Sidebar {
     pub fn new(
         current: Place,
         focus: [FocusHandle; 4],
+        review: FocusHandle,
         import: FocusHandle,
         settings: FocusHandle,
     ) -> Self {
         Sidebar {
             current,
             focus,
+            review,
+            to_review: 0,
             import,
             import_failure: None,
             settings,
         }
+    }
+
+    pub fn to_review(mut self, count: usize) -> Self {
+        self.to_review = count;
+        self
     }
 
     pub fn import_failure(mut self, failure: Option<SharedString>) -> Self {
@@ -127,7 +138,7 @@ impl RenderOnce for Sidebar {
             .child(div().h(window_frame::CONTROLS_HEIGHT).flex_none())
             .child(wordmark())
             .child(nav)
-            .child(foot(&self.import, self.import_failure, &self.settings))
+            .child(foot(&self))
     }
 }
 
@@ -206,24 +217,28 @@ fn item(place: Place, current: bool, tab_stop: bool, handle: &FocusHandle) -> im
         )
 }
 
-fn foot(
-    import: &FocusHandle,
-    import_failure: Option<SharedString>,
-    settings: &FocusHandle,
-) -> impl IntoElement {
+fn foot(sidebar: &Sidebar) -> impl IntoElement + use<> {
     let actions = div()
         .flex()
         .flex_col()
         .gap(theme::SPACING_0_5)
         .child(action(
+            "open-review",
+            Icon::Review,
+            "Review",
+            review_count(sidebar.to_review),
+            &sidebar.review,
+            |window, cx| window.dispatch_action(Box::new(OpenReview), cx),
+        ))
+        .child(action(
             "import-a-file",
             Icon::Import,
             "Import a file",
-            IMPORT_KEY,
-            import,
+            Some(key_label(IMPORT_KEY)),
+            &sidebar.import,
             |window, cx| window.dispatch_action(Box::new(ImportFile), cx),
         ))
-        .children(import_failure.map(|failure| {
+        .children(sidebar.import_failure.clone().map(|failure| {
             div()
                 .px(theme::SPACING_2)
                 .pb(theme::SPACING_2)
@@ -236,8 +251,8 @@ fn foot(
             "open-settings",
             Icon::Settings,
             "Settings",
-            SETTINGS_KEY,
-            settings,
+            Some(key_label(SETTINGS_KEY)),
+            &sidebar.settings,
             |window, cx| window.dispatch_action(Box::new(OpenSettings), cx),
         ));
     let status = div()
@@ -259,14 +274,14 @@ fn foot(
         .child(status)
 }
 
-fn action(
+fn action<Run: Fn(&mut Window, &mut App) + 'static>(
     id: &'static str,
     icon: Icon,
     label: &'static str,
-    key: &'static str,
+    aside: Option<Div>,
     handle: &FocusHandle,
-    run: impl Fn(&mut Window, &mut App) + 'static,
-) -> impl IntoElement {
+    run: Run,
+) -> impl IntoElement + use<Run> {
     let run = std::rc::Rc::new(run);
     let on_key = run.clone();
     div()
@@ -300,14 +315,27 @@ fn action(
                 .group_hover(id, |style| style.text_color(theme::COLOR_INK))
                 .child(label),
         )
-        .child(
-            div()
-                .flex_none()
-                .text_size(theme::TEXT_META)
-                .line_height(theme::LEADING_LABEL)
-                .text_color(theme::COLOR_FAINT)
-                .child(key),
-        )
+        .children(aside)
+}
+
+fn aside() -> Div {
+    div()
+        .flex_none()
+        .text_size(theme::TEXT_META)
+        .line_height(theme::LEADING_LABEL)
+}
+
+fn key_label(key: &'static str) -> Div {
+    aside().text_color(theme::COLOR_FAINT).child(key)
+}
+
+fn review_count(count: usize) -> Option<Div> {
+    (count > 0).then(|| {
+        aside()
+            .font_weight(theme::FONT_WEIGHT_MEDIUM)
+            .text_color(theme::COLOR_ATTENTION)
+            .child(money::group(&count.to_string()))
+    })
 }
 
 fn storage_line() -> impl IntoElement {
@@ -364,6 +392,12 @@ mod tests {
                 assert_eq!(stops.iter().filter(|stop| **stop).count(), 1);
             }
         }
+    }
+
+    #[test]
+    fn nothing_to_review_shows_no_count() {
+        assert!(review_count(0).is_none());
+        assert!(review_count(1).is_some());
     }
 
     #[test]
