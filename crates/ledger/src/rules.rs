@@ -1,3 +1,5 @@
+mod offer;
+
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -11,6 +13,8 @@ use crate::changes::{Besides, Marks, changing, find_marks, set_marks};
 use crate::filter::fold;
 use crate::transfers::{delete_transfer, insert_transfer, name_account};
 use crate::{AccountId, CategoryId, Change, Error, Ledger, Result, Revision, TransactionId};
+
+pub use offer::RuleToOffer;
 
 pub const MAX_RULE_LENGTH: usize = 200;
 
@@ -133,8 +137,12 @@ impl Ledger {
         })
     }
 
-    pub fn create_rule(&self, rule: &Rule, set_earlier: bool) -> Result<(RuleId, Change)> {
-        let earlier = self.look_for_earlier(NOT_MADE_YET, rule, set_earlier)?;
+    pub fn create_rule(
+        &self,
+        rule: &Rule,
+        set_earlier: Option<RuleMatches>,
+    ) -> Result<(RuleId, Change)> {
+        let earlier = self.look_for_earlier(NOT_MADE_YET, rule, set_earlier.is_some())?;
         self.write(|tx| {
             check_action(tx, rule.action)?;
             check_words_are_free(tx, &rule.words, None)?;
@@ -154,6 +162,9 @@ impl Ledger {
                 Some(earlier) => earlier.open_rows(tx, Look::new(others, id, rule))?,
                 None => BTreeSet::new(),
             };
+            if set_earlier.is_some_and(|promised| promised.to_set != targets.len()) {
+                return Err(Error::RuleMatchesChanged);
+            }
             let change = changing(tx, &targets, || {
                 for &transaction in &targets {
                     apply(tx, transaction, Some((id, rule.action)))?;
@@ -334,6 +345,7 @@ struct Look {
 
 struct Found {
     counts: RuleMatches,
+    same_text: usize,
     won: Vec<TransactionId>,
     last: i64,
 }
@@ -370,6 +382,7 @@ impl Look {
         let mut rows = statement.query([id])?;
         let mut found = Found {
             counts: RuleMatches::default(),
+            same_text: 0,
             won: Vec::new(),
             last: id,
         };
@@ -381,6 +394,7 @@ impl Look {
                 continue;
             }
             found.counts.matching += 1;
+            found.same_text += usize::from(bank_text == self.rule.key);
             if self.wins(account, &bank_text) {
                 found.won.push(TransactionId(found.last));
                 let by_hand: bool = row.get(3)?;
@@ -637,4 +651,4 @@ fn single_spaced(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -59,6 +59,7 @@ pub(super) struct Choices<Id> {
     choices: Rc<[Choice<Id>]>,
     names: Vec<Folded>,
     current: Option<Id>,
+    existing_only: bool,
     text: String,
     marked: Option<Range<usize>>,
     narrowed: Narrowed,
@@ -66,13 +67,18 @@ pub(super) struct Choices<Id> {
 }
 
 impl<Id: Copy + Eq> Choices<Id> {
-    pub(super) fn open(choices: Rc<[Choice<Id>]>, current: Option<Id>) -> Self {
+    pub(super) fn open(
+        choices: Rc<[Choice<Id>]>,
+        current: Option<Id>,
+        existing_only: bool,
+    ) -> Self {
         let names = fold_names(&choices);
         let narrowed = narrow(&choices, &names, "", None);
         let mut open = Choices {
             choices,
             names,
             current,
+            existing_only,
             text: String::new(),
             marked: None,
             narrowed,
@@ -91,7 +97,11 @@ impl<Id: Copy + Eq> Choices<Id> {
     }
 
     pub(super) fn naming(&self) -> &Naming {
-        &self.narrowed.naming
+        if self.existing_only {
+            &Naming::NotOffered
+        } else {
+            &self.narrowed.naming
+        }
     }
 
     pub(super) fn highlighted(&self) -> Option<Row<Id>> {
@@ -147,6 +157,9 @@ impl<Id: Copy + Eq> Choices<Id> {
 
     pub(super) fn step(&mut self, forward: bool) -> bool {
         let rows = self.rows();
+        if rows.is_empty() {
+            return false;
+        }
         let at = self
             .highlighted
             .and_then(|row| rows.iter().position(|other| *other == row));
@@ -176,7 +189,9 @@ impl<Id: Copy + Eq> Choices<Id> {
         if matches!(self.naming(), Naming::Offered(_)) {
             rows.push(Row::New);
         }
-        rows.push(Row::Transfer);
+        if !self.existing_only {
+            rows.push(Row::Transfer);
+        }
         rows
     }
 
@@ -306,7 +321,7 @@ mod tests {
     }
 
     fn open(names: &[&str]) -> Choices<u32> {
-        Choices::open(list(names), None)
+        Choices::open(list(names), None, false)
     }
 
     fn typed(names: &[&str], text: &str) -> Choices<u32> {
@@ -345,7 +360,7 @@ mod tests {
 
     #[test]
     fn opening_highlights_the_current_category() {
-        let choices = Choices::open(list(&NAMES), Some(3));
+        let choices = Choices::open(list(&NAMES), Some(3), false);
         assert_eq!(choices.highlighted(), Some(Row::Category(3)));
         assert_eq!(choices.highlighted_match(), Some(3));
     }
@@ -353,7 +368,7 @@ mod tests {
     #[test]
     fn opening_without_a_current_category_highlights_nothing() {
         assert_eq!(open(&NAMES).highlighted(), None);
-        let gone = Choices::open(list(&NAMES), Some(99));
+        let gone = Choices::open(list(&NAMES), Some(99), false);
         assert_eq!(gone.highlighted(), None);
     }
 
@@ -380,7 +395,7 @@ mod tests {
 
     #[test]
     fn typing_highlights_the_best_match_and_clearing_goes_back_to_the_current_one() {
-        let mut choices = Choices::open(list(&NAMES), Some(3));
+        let mut choices = Choices::open(list(&NAMES), Some(3), false);
         assert!(choices.set_text("eat", None));
         assert_eq!(choices.highlighted(), Some(Row::Category(1)));
         choices.step(true);
@@ -459,6 +474,21 @@ mod tests {
         choices.set_text("Rent", None);
         assert_eq!(choices.rows(), [Row::New, Row::Transfer]);
         assert_eq!(choices.highlighted(), Some(Row::New));
+    }
+
+    #[test]
+    fn a_list_of_existing_categories_offers_no_new_one_and_no_transfer() {
+        let mut choices = Choices::open(list(&NAMES[..2]), Some(1), true);
+        assert!(choices.step(true));
+        assert_eq!(choices.highlighted(), Some(Row::Category(0)));
+        choices.set_text("eat", None);
+        assert_eq!(shown(&choices), ["Eating out"]);
+        assert_eq!(offered(&choices), None);
+        choices.set_text("pets", None);
+        assert_eq!(choices.highlighted(), None);
+        assert!(!choices.step(true));
+        choices.set_text("a\u{200b}", None);
+        assert_eq!(choices.naming(), &Naming::NotOffered);
     }
 
     #[test]

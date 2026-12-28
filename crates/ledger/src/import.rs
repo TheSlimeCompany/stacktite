@@ -10,7 +10,7 @@ use crate::transactions::{account_currency, insert_transactions};
 use crate::{AccountId, Error, Ledger, Result, Revision, TransactionId};
 use matching::{Candidates, Content, Line, Stored};
 
-pub use undo::{AccountImports, ImportTime, StoredImport, UndoEffect};
+pub use undo::{AccountImports, ImportTime, SetCounts, StoredImport, UndoEffect};
 
 mod matching;
 mod undo;

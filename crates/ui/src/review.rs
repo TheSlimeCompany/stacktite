@@ -19,6 +19,7 @@ use crate::import_sheet::model::Committed;
 use crate::period::{AppPeriod, Shown};
 use crate::places::Place;
 use crate::places::ledger::editing::UndoLastChange;
+use crate::rule_offer::RuleOffer;
 use crate::theme;
 use crate::transfer_menu::{Marking, Offer, TransferMenu, TransferMenuEvent};
 use crate::watch::{Freshness, LedgerWatch};
@@ -112,6 +113,7 @@ pub struct ReviewSheet {
     watch: Entity<LedgerWatch>,
     period: Entity<AppPeriod>,
     changes: Entity<Changes>,
+    offer: Entity<RuleOffer>,
     behind: Place,
     added: Option<usize>,
     imported: Option<MonthRange>,
@@ -130,7 +132,7 @@ pub struct ReviewSheet {
     done_focus: FocusHandle,
     undo_focus: FocusHandle,
     close_focus: FocusHandle,
-    _subscriptions: [Subscription; 4],
+    _subscriptions: [Subscription; 6],
 }
 
 impl EventEmitter<ReviewSheetEvent> for ReviewSheet {}
@@ -139,12 +141,13 @@ impl ReviewSheet {
     pub fn new(
         watch: Entity<LedgerWatch>,
         period: Entity<AppPeriod>,
-        changes: Entity<Changes>,
+        offer: Entity<RuleOffer>,
         behind: Place,
         import: Option<Committed>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let changes = offer.read(cx).changes().clone();
         changes.update(cx, |changes, cx| changes.clear_problem(cx));
         let subscriptions = [
             cx.observe_in(&watch, window, |sheet: &mut Self, watch, window, cx| {
@@ -162,6 +165,14 @@ impl ReviewSheet {
                 cx.notify();
             }),
             cx.subscribe_in(&changes, window, Self::changed),
+            cx.observe_in(&offer, window, |sheet: &mut Self, _, window, cx| {
+                sheet.settle_focus(window, cx);
+                cx.notify();
+            }),
+            cx.subscribe_in(&offer, window, |sheet: &mut Self, _, _, window, cx| {
+                sheet.focus_rows(window, cx);
+                sheet.settle_focus(window, cx);
+            }),
         ];
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -169,6 +180,7 @@ impl ReviewSheet {
             watch,
             period,
             changes,
+            offer,
             behind,
             added: import.map(|import| import.added),
             imported: import.and_then(|import| import.months),
@@ -414,6 +426,7 @@ impl ReviewSheet {
         if self.elsewhere().is_some() && self.shape().is_some_and(|shape| shape.unread == 0) {
             order.push(self.widen_focus.clone());
         }
+        order.extend(self.offer.read(cx).focus_order(cx));
         if self.undoable(cx) {
             order.push(self.undo_focus.clone());
         }
@@ -468,6 +481,10 @@ impl ReviewSheet {
             .update(cx, |changes, cx| changes.clear_problem(cx));
     }
 
+    fn is_typing(&self, window: &Window, cx: &App) -> bool {
+        self.editing.is_some() || self.offer.read(cx).is_typing(window, cx)
+    }
+
     fn undoable(&self, cx: &App) -> bool {
         self.added.is_none() && self.changes.read(cx).last().is_some()
     }
@@ -503,10 +520,15 @@ impl ReviewSheet {
         cx: &mut Context<Self>,
     ) {
         match event {
-            ChangesEvent::Made(rows) => {
+            ChangesEvent::Made(_, What::RuleMade(_)) => {
+                self.added = None;
+                self.offer.update(cx, |offer, cx| offer.forget_made(cx));
+            }
+            ChangesEvent::NotMade(_, What::RuleMade(_)) => {}
+            ChangesEvent::Made(rows, _) => {
                 self.list.written(|key| key.is_all_of(rows), self.loads);
             }
-            ChangesEvent::NotMade(rows) => {
+            ChangesEvent::NotMade(rows, _) => {
                 self.list.come_back(|key| key.is_all_of(rows));
                 self.returning = Some((rows.clone(), self.loads));
                 self.load_unless_loading(window, cx);

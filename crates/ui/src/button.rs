@@ -44,7 +44,7 @@ impl Variant {
     }
 }
 
-type Handler = Rc<dyn Fn(&mut Window, &mut App)>;
+pub(crate) type Handler = Rc<dyn Fn(&mut Window, &mut App)>;
 
 #[derive(IntoElement)]
 pub struct Button {

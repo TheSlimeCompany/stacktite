@@ -87,6 +87,7 @@ pub struct CategoryCombobox<Id = CategoryId> {
     size: FieldSize,
     choices: Rc<[Choice<Id>]>,
     current: Option<Id>,
+    existing_only: bool,
     placement: Placement,
     phase: Phase<Id>,
     _subscriptions: [Subscription; 2],
@@ -140,10 +141,16 @@ impl<Id: Copy + Eq + 'static> CategoryCombobox<Id> {
             size,
             choices: choices.into(),
             current,
+            existing_only: false,
             placement: Placement::default(),
             phase: Phase::Closed,
             _subscriptions: subscriptions,
         }
+    }
+
+    pub fn existing_only(mut self) -> Self {
+        self.existing_only = true;
+        self
     }
 
     pub fn is_open(&self) -> bool {
@@ -181,7 +188,7 @@ impl<Id: Copy + Eq + 'static> CategoryCombobox<Id> {
         if self.is_open() {
             return;
         }
-        let choices = Choices::open(self.choices.clone(), self.current);
+        let choices = Choices::open(self.choices.clone(), self.current, self.existing_only);
         let scroll = UniformListScrollHandle::new();
         if let Some(index) = choices.highlighted_match() {
             scroll.scroll_to_item(index, ScrollStrategy::Center);
@@ -478,7 +485,10 @@ impl<Id: Copy + Eq + 'static> CategoryCombobox<Id> {
             Naming::Offered(name) => Some(self.render_new(name, open, cx).into_any_element()),
             Naming::Refused(refused) => Some(render_refusal(refused).into_any_element()),
             Naming::NotOffered if self.choices.is_empty() => {
-                Some(render_no_categories().into_any_element())
+                Some(render_note("No categories yet. Type a name.").into_any_element())
+            }
+            Naming::NotOffered if self.existing_only && count == 0 => {
+                Some(render_note("No category has that name.").into_any_element())
             }
             Naming::NotOffered => None,
         };
@@ -491,18 +501,22 @@ impl<Id: Copy + Eq + 'static> CategoryCombobox<Id> {
                 option.child(popover::detail().child(ENTER))
             });
 
+        let keys: &[&'static str] = if self.existing_only {
+            &["\u{21b5} choose", "esc"]
+        } else {
+            &["\u{21b5} assign", "\u{21e5} next uncategorised", "esc"]
+        };
+
         popover::panel("category-popover")
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_mouse_down_out(cx.listener(Self::pressed_outside))
             .children(list)
             .children((scrolls && new.is_some()).then(popover::separator))
             .children(new)
-            .child(popover::separator())
-            .child(transfer)
-            .child(
-                popover::hint(["\u{21b5} assign", "\u{21e5} next uncategorised", "esc"])
-                    .flex_none(),
-            )
+            .when(!self.existing_only, |panel| {
+                panel.child(popover::separator()).child(transfer)
+            })
+            .child(popover::hint(keys.iter().copied()).flex_none())
     }
 
     fn render_matches(&self, range: Range<usize>, cx: &mut Context<Self>) -> Vec<Stateful<Div>> {
@@ -615,14 +629,14 @@ fn list_height(count: usize, room: Pixels) -> Pixels {
         .min((room - BESIDE_THE_LIST).max(theme::SPACING_CONTROL))
 }
 
-fn render_no_categories() -> Div {
+fn render_note(note: &'static str) -> Div {
     div()
         .flex_none()
         .h(theme::SPACING_CONTROL)
         .flex()
         .items_center()
         .px(theme::SPACING_2)
-        .child(popover::label(theme::COLOR_FAINT).child("No categories yet. Type a name."))
+        .child(popover::label(theme::COLOR_FAINT).child(note))
 }
 
 fn refusal(error: &CategoryError) -> SharedString {

@@ -9,25 +9,36 @@ use crate::transfers::tests::{
 };
 use crate::{ImportOutcome, ImportTarget, StoredTransaction, TempLedger, TransactionFilter};
 
+pub(crate) trait MakeRule {
+    fn make_rule(&self, rule: &Rule, set_earlier: bool) -> Result<(RuleId, Change)>;
+}
+
+impl MakeRule for Ledger {
+    fn make_rule(&self, rule: &Rule, set_earlier: bool) -> Result<(RuleId, Change)> {
+        let (_, counted) = self.count_rule_matches(rule, None)?;
+        self.create_rule(rule, set_earlier.then_some(counted))
+    }
+}
+
 fn words(text: &str) -> RuleWords {
     RuleWords::new(text).unwrap()
 }
 
-fn into_category(ledger: &Ledger, text: &str, category: &str) -> Rule {
+pub(super) fn into_category(ledger: &Ledger, text: &str, category: &str) -> Rule {
     Rule {
         words: words(text),
         action: RuleAction::Category(named(ledger, category)),
     }
 }
 
-fn into_transfer(text: &str, account: Option<AccountId>) -> Rule {
+pub(super) fn into_transfer(text: &str, account: Option<AccountId>) -> Rule {
     Rule {
         words: words(text),
         action: RuleAction::Transfer(account),
     }
 }
 
-fn named(ledger: &Ledger, name: &str) -> CategoryId {
+pub(super) fn named(ledger: &Ledger, name: &str) -> CategoryId {
     let (_, categories) = ledger.list_categories().unwrap();
     categories
         .iter()
@@ -64,7 +75,7 @@ fn statement(payees: &[&str]) -> Statement {
     Statement::new(account, lines, prints).unwrap()
 }
 
-fn import(ledger: &Ledger, account: AccountId, payees: &[&str]) -> ImportOutcome {
+pub(super) fn import(ledger: &Ledger, account: AccountId, payees: &[&str]) -> ImportOutcome {
     let preview = ledger
         .preview_import(
             ImportTarget::Account(account),
@@ -75,7 +86,7 @@ fn import(ledger: &Ledger, account: AccountId, payees: &[&str]) -> ImportOutcome
     ledger.commit_import(&preview).unwrap()
 }
 
-fn rows(ledger: &Ledger) -> Vec<StoredTransaction> {
+pub(super) fn rows(ledger: &Ledger) -> Vec<StoredTransaction> {
     let (_, page) = ledger
         .list_transactions(&TransactionFilter::everything(), None, 500)
         .unwrap();
@@ -83,7 +94,7 @@ fn rows(ledger: &Ledger) -> Vec<StoredTransaction> {
     page.transactions
 }
 
-fn paid(ledger: &Ledger, payee: &str) -> StoredTransaction {
+pub(super) fn paid(ledger: &Ledger, payee: &str) -> StoredTransaction {
     rows(ledger)
         .into_iter()
         .find(|row| row.transaction.payee == payee)
@@ -168,7 +179,7 @@ fn a_new_rule_sets_the_earlier_rows_it_promised_and_one_undo_takes_it_all_back()
         let before = everything(&ledger);
         assert_eq!(matches(&ledger, &rule), (3, 2));
 
-        let (id, change) = ledger.create_rule(&rule, true).unwrap();
+        let (id, change) = ledger.make_rule(&rule, true).unwrap();
 
         assert_eq!(change.transactions().count(), 2);
         for payee in ["LANTERN COFFEE 2", "LANTERN COFFEE 3"] {
@@ -190,6 +201,71 @@ fn a_new_rule_sets_the_earlier_rows_it_promised_and_one_undo_takes_it_all_back()
 }
 
 #[test]
+fn a_rule_is_not_made_when_the_rows_it_would_set_are_no_longer_as_many_as_counted() {
+    type Since = fn(&Ledger, AccountId);
+    let cases: [(&str, Since, bool); 4] = [
+        (
+            "a row came in",
+            |ledger, account| {
+                import(ledger, account, &["LANTERN TEA"]);
+            },
+            true,
+        ),
+        (
+            "a row was set by hand",
+            |ledger, _| {
+                let id = paid(ledger, "LANTERN BAR").id;
+                ledger
+                    .set_category(&[id], Some(named(ledger, "Bills")))
+                    .unwrap();
+            },
+            true,
+        ),
+        (
+            "a longer rule was made",
+            |ledger, _| {
+                let longer = into_category(ledger, "lantern bar", "Bills");
+                ledger.make_rule(&longer, false).unwrap();
+            },
+            true,
+        ),
+        (
+            "another row came in",
+            |ledger, account| {
+                import(ledger, account, &["RIVERSIDE"]);
+            },
+            false,
+        ),
+    ];
+    for (what, since, refused) in cases {
+        let app = TempLedger::new();
+        let everyday = create_account(&app.ledger, "Everyday", "GBP");
+        import(&app.ledger, everyday, &["LANTERN COFFEE", "LANTERN BAR"]);
+        let rule = into_category(&app.ledger, "lantern", "Eating out");
+        let (_, counted) = app.ledger.count_rule_matches(&rule, None).unwrap();
+        since(&Ledger::open(&app.path).unwrap(), everyday);
+        let before = everything(&app.ledger);
+
+        let made = app.ledger.create_rule(&rule, Some(counted));
+
+        if refused {
+            assert!(
+                matches!(made, Err(Error::RuleMatchesChanged)),
+                "{what}: {made:?}"
+            );
+            assert_eq!(everything(&app.ledger), before, "{what}");
+            app.ledger.create_rule(&rule, None).unwrap();
+        } else {
+            assert_eq!(
+                made.unwrap().1.transactions().count(),
+                counted.to_set,
+                "{what}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_new_rule_can_leave_the_earlier_rows_alone() {
     let ledger = Ledger::open_in_memory().unwrap();
     let everyday = create_account(&ledger, "Everyday", "GBP");
@@ -197,7 +273,7 @@ fn a_new_rule_can_leave_the_earlier_rows_alone() {
     let rule = into_category(&ledger, "lantern", "Eating out");
     let before = rows(&ledger);
 
-    let (_, change) = ledger.create_rule(&rule, false).unwrap();
+    let (_, change) = ledger.make_rule(&rule, false).unwrap();
 
     assert_eq!(rows(&ledger), before);
     assert!(!change.is_empty());
@@ -211,10 +287,10 @@ fn an_import_runs_the_rules_in_its_own_write_and_says_how_many_rows_they_set() {
     let everyday = create_account(&ledger, "Everyday", "GBP");
     let savings = create_account(&ledger, "Savings", "GBP");
     ledger
-        .create_rule(&into_category(&ledger, "lantern", "Eating out"), true)
+        .make_rule(&into_category(&ledger, "lantern", "Eating out"), true)
         .unwrap();
     let (to_savings, _) = ledger
-        .create_rule(&into_transfer("to savings", Some(savings)), true)
+        .make_rule(&into_transfer("to savings", Some(savings)), true)
         .unwrap();
     let writes = commits(&ledger);
     let payees = ["LANTERN COFFEE", "TO SAVINGS", "RIVERSIDE", "lantern bar"];
@@ -240,7 +316,7 @@ fn an_import_runs_the_rules_in_its_own_write_and_says_how_many_rows_they_set() {
 fn an_import_that_creates_its_account_runs_the_rules_too() {
     let ledger = Ledger::open_in_memory().unwrap();
     ledger
-        .create_rule(&into_category(&ledger, "lantern", "Eating out"), true)
+        .make_rule(&into_category(&ledger, "lantern", "Eating out"), true)
         .unwrap();
     let gbp = Currency::new("GBP").unwrap();
     let mut preview = ledger
@@ -262,10 +338,10 @@ fn importing_again_after_an_undo_gives_the_same_categories_from_the_rules() {
     let ledger = Ledger::open_in_memory().unwrap();
     let everyday = create_account(&ledger, "Everyday", "GBP");
     ledger
-        .create_rule(&into_category(&ledger, "lantern", "Eating out"), true)
+        .make_rule(&into_category(&ledger, "lantern", "Eating out"), true)
         .unwrap();
     ledger
-        .create_rule(&into_transfer("savings", None), true)
+        .make_rule(&into_transfer("savings", None), true)
         .unwrap();
     let payees = ["LANTERN COFFEE", "TO SAVINGS", "RIVERSIDE"];
     let seen = || -> Vec<_> {
@@ -331,7 +407,7 @@ fn a_row_the_user_decided_is_never_touched_by_a_rule() {
         let rule = into_category(&ledger, "lantern", "Eating out");
         assert_eq!(matches(&ledger, &rule), (1, 0), "{what}");
 
-        let (rule_id, change) = ledger.create_rule(&rule, true).unwrap();
+        let (rule_id, change) = ledger.make_rule(&rule, true).unwrap();
         assert_eq!(change.transactions().count(), 0, "{what}");
         ledger
             .edit_rule(rule_id, &into_transfer("coffee", None), true)
@@ -348,10 +424,10 @@ fn choosing_by_hand_what_a_rule_had_set_keeps_it_from_the_rule() {
     import(&ledger, everyday, &["LANTERN COFFEE", "TO SAVINGS"]);
     let eating_out = named(&ledger, "Eating out");
     let (lantern, _) = ledger
-        .create_rule(&into_category(&ledger, "lantern", "Eating out"), true)
+        .make_rule(&into_category(&ledger, "lantern", "Eating out"), true)
         .unwrap();
     let (savings, _) = ledger
-        .create_rule(&into_transfer("savings", None), true)
+        .make_rule(&into_transfer("savings", None), true)
         .unwrap();
     let coffee = paid(&ledger, "LANTERN COFFEE").id;
     let transfer = paid(&ledger, "TO SAVINGS").id;
@@ -391,7 +467,7 @@ fn the_longest_words_win_and_then_the_newest_rule_however_the_rows_arrive() {
             ("d", "Other"),
         ] {
             ledger
-                .create_rule(&into_category(&ledger, text, category), true)
+                .make_rule(&into_category(&ledger, text, category), true)
                 .unwrap();
         }
         if rules_first {
@@ -415,19 +491,19 @@ fn the_longest_words_win_and_then_the_newest_rule_however_the_rows_arrive() {
 fn two_rules_cannot_look_for_the_same_words() {
     let ledger = Ledger::open_in_memory().unwrap();
     ledger
-        .create_rule(
+        .make_rule(
             &into_category(&ledger, "LANTERN  COFFEE", "Eating out"),
             true,
         )
         .unwrap();
     let (bar, _) = ledger
-        .create_rule(&into_category(&ledger, "bar", "Eating out"), true)
+        .make_rule(&into_category(&ledger, "bar", "Eating out"), true)
         .unwrap();
     let same = into_category(&ledger, "lantern coffee", "Bills");
     let before = everything(&ledger);
 
     for refused in [
-        ledger.create_rule(&same, true).map(drop),
+        ledger.make_rule(&same, true).map(drop),
         ledger.edit_rule(bar, &same, true).map(drop),
     ] {
         assert!(
@@ -456,10 +532,10 @@ fn editing_a_rule_goes_back_over_the_rows_it_set() {
         ],
     );
     let (rule, _) = ledger
-        .create_rule(&into_category(&ledger, "lantern", "Eating out"), true)
+        .make_rule(&into_category(&ledger, "lantern", "Eating out"), true)
         .unwrap();
     let (gym, _) = ledger
-        .create_rule(&into_category(&ledger, "gym", "Bills"), true)
+        .make_rule(&into_category(&ledger, "gym", "Bills"), true)
         .unwrap();
     let before = everything(&ledger);
     let category = |payee: &str| paid(&ledger, payee).category;
@@ -514,7 +590,7 @@ fn editing_between_a_category_and_a_transfer_leaves_no_transfer_behind() {
     let savings = create_account(&ledger, "Savings", "GBP");
     import(&ledger, everyday, &["TO POT", "TO POT 2"]);
     let (rule, _) = ledger
-        .create_rule(&into_category(&ledger, "to pot", "Other"), true)
+        .make_rule(&into_category(&ledger, "to pot", "Other"), true)
         .unwrap();
     let categorised = rows(&ledger);
 
@@ -542,7 +618,7 @@ fn rows_keep_their_category_when_their_rule_is_deleted_and_a_later_rule_may_set_
     let everyday = create_account(&ledger, "Everyday", "GBP");
     import(&ledger, everyday, &["LANTERN COFFEE", "RIVERSIDE"]);
     let (rule, _) = ledger
-        .create_rule(&into_category(&ledger, "lantern", "Eating out"), true)
+        .make_rule(&into_category(&ledger, "lantern", "Eating out"), true)
         .unwrap();
     let before = everything(&ledger);
 
@@ -562,7 +638,7 @@ fn rows_keep_their_category_when_their_rule_is_deleted_and_a_later_rule_may_set_
     ledger.delete_rule(rule).unwrap();
     let again = into_category(&ledger, "lantern", "Bills");
     assert_eq!(matches(&ledger, &again), (1, 1));
-    let (newer, _) = ledger.create_rule(&again, true).unwrap();
+    let (newer, _) = ledger.make_rule(&again, true).unwrap();
     assert!(newer > rule);
     assert_eq!(
         paid(&ledger, "LANTERN COFFEE").category,
@@ -594,7 +670,7 @@ fn an_undo_is_refused_once_the_rule_or_its_rows_have_moved_on() {
         let everyday = create_account(&app.ledger, "Everyday", "GBP");
         import(&app.ledger, everyday, &["LANTERN COFFEE", "RIVERSIDE"]);
         let rule = into_category(&app.ledger, "lantern", "Eating out");
-        let (id, change) = app.ledger.create_rule(&rule, true).unwrap();
+        let (id, change) = app.ledger.make_rule(&rule, true).unwrap();
         since(&Ledger::open(&app.path).unwrap(), everyday, id);
         let before = everything(&app.ledger);
 
@@ -617,13 +693,13 @@ fn a_deleted_rule_cannot_come_back_once_its_words_category_or_account_are_gone()
         assert!(matches!(undone, Err(Error::ChangeOutdated)), "{undone:?}");
     };
     let deleted = |rule: &Rule| {
-        let (id, _) = ledger.create_rule(rule, true).unwrap();
+        let (id, _) = ledger.make_rule(rule, true).unwrap();
         ledger.delete_rule(id).unwrap()
     };
 
     let change = deleted(&into_category(&ledger, "lantern", "Bills"));
     let (taken, _) = ledger
-        .create_rule(&into_category(&ledger, "LANTERN", "Other"), true)
+        .make_rule(&into_category(&ledger, "LANTERN", "Other"), true)
         .unwrap();
     outdated(&change);
     ledger.delete_rule(taken).unwrap();
@@ -641,7 +717,7 @@ fn undoing_a_change_by_hand_after_the_rule_is_deleted_still_puts_the_category_ba
     let everyday = create_account(&ledger, "Everyday", "GBP");
     import(&ledger, everyday, &["LANTERN COFFEE"]);
     let (rule, _) = ledger
-        .create_rule(&into_category(&ledger, "lantern", "Eating out"), true)
+        .make_rule(&into_category(&ledger, "lantern", "Eating out"), true)
         .unwrap();
     let id = paid(&ledger, "LANTERN COFFEE").id;
     let change = ledger.set_category(&[id], None).unwrap();
@@ -679,7 +755,7 @@ fn undoing_a_change_by_hand_never_puts_a_row_back_under_a_rule_that_has_changed(
         let everyday = create_account(&ledger, "Everyday", "GBP");
         import(&ledger, everyday, &["LANTERN COFFEE"]);
         let (rule, _) = ledger
-            .create_rule(&into_category(&ledger, "lantern", "Eating out"), true)
+            .make_rule(&into_category(&ledger, "lantern", "Eating out"), true)
             .unwrap();
         let id = paid(&ledger, "LANTERN COFFEE").id;
         let change = ledger.set_category(&[id], None).unwrap();
@@ -704,7 +780,7 @@ fn a_category_a_rule_uses_goes_only_with_a_word_on_its_rules() {
     let other = named(&ledger, "Other");
     let bills = named(&ledger, "Bills");
     let (rule, _) = ledger
-        .create_rule(&into_category(&ledger, "lantern", "Other"), true)
+        .make_rule(&into_category(&ledger, "lantern", "Other"), true)
         .unwrap();
     let refused = |expected: &str| {
         let error = ledger.delete_category(other).unwrap_err();
@@ -759,7 +835,7 @@ fn undoing_a_new_category_leaves_it_while_a_rule_uses_it() {
     let pets = CategoryName::new("Pets").unwrap();
     let (_, change) = ledger.set_new_category(&[id], &pets).unwrap();
     ledger
-        .create_rule(&into_category(&ledger, "vet", "Pets"), true)
+        .make_rule(&into_category(&ledger, "vet", "Pets"), true)
         .unwrap();
 
     ledger.undo_change(&change).unwrap();
@@ -776,12 +852,12 @@ fn a_transfer_rule_leaves_the_account_it_names_alone() {
     import(&ledger, everyday, &["SAVINGS POT"]);
     import(&ledger, savings, &["SAVINGS POT"]);
     ledger
-        .create_rule(&into_category(&ledger, "pot", "Other"), true)
+        .make_rule(&into_category(&ledger, "pot", "Other"), true)
         .unwrap();
     let rule = into_transfer("savings", Some(savings));
     assert_eq!(matches(&ledger, &rule), (1, 1));
 
-    let (id, change) = ledger.create_rule(&rule, true).unwrap();
+    let (id, change) = ledger.make_rule(&rule, true).unwrap();
 
     assert_eq!(change.transactions().count(), 1);
     for row in rows(&ledger) {
@@ -806,7 +882,7 @@ fn an_account_is_not_deleted_once_another_rule_names_it() {
     let savings = create_account(&ledger, "Savings", "GBP");
     let (_, shown) = ledger.account_details(savings).unwrap();
     ledger
-        .create_rule(&into_transfer("savings", Some(savings)), true)
+        .make_rule(&into_transfer("savings", Some(savings)), true)
         .unwrap();
     let refused = ledger.delete_account(savings, &shown.contents);
     assert!(
@@ -823,7 +899,7 @@ fn a_side_a_rule_marked_can_be_linked_and_is_then_the_users() {
     import(&ledger, everyday, &["TO SAVINGS"]);
     let into = crate::transfers::tests::add(&ledger, savings, "2026-11-01", 100);
     let (rule, _) = ledger
-        .create_rule(&into_transfer("to savings", Some(savings)), true)
+        .make_rule(&into_transfer("to savings", Some(savings)), true)
         .unwrap();
     let out = paid(&ledger, "TO SAVINGS").id;
     let before = everything(&ledger);
@@ -849,12 +925,12 @@ fn a_rule_for_a_missing_category_or_account_changes_nothing() {
         words: words("lantern"),
         action: RuleAction::Category(CategoryId(404)),
     };
-    let refused = ledger.create_rule(&missing, true);
+    let refused = ledger.make_rule(&missing, true);
     assert!(
         matches!(refused, Err(Error::UnknownCategory(_))),
         "{refused:?}"
     );
-    let refused = ledger.create_rule(&into_transfer("a", Some(AccountId(404))), true);
+    let refused = ledger.make_rule(&into_transfer("a", Some(AccountId(404))), true);
     assert!(
         matches!(refused, Err(Error::UnknownAccount(_))),
         "{refused:?}"
@@ -878,7 +954,7 @@ fn what_changed_while_the_rows_were_looked_at_is_seen_before_the_write() {
             "a longer rule was made",
             |ledger, _| {
                 let longer = into_category(ledger, "lantern coffee", "Bills");
-                ledger.create_rule(&longer, false).unwrap();
+                ledger.make_rule(&longer, false).unwrap();
             },
             &["LANTERN BAR"],
         ),
@@ -1014,7 +1090,7 @@ fn random_histories_keep_every_promise_and_every_undo_goes_back_exactly() {
                 1 | 2 => {
                     let rule = rule_like(&mut random);
                     let (_, promised) = ledger.count_rule_matches(&rule, None).unwrap();
-                    match ledger.create_rule(&rule, true) {
+                    match ledger.make_rule(&rule, true) {
                         Ok((id, change)) => {
                             let (_, now) = ledger.list_rules().unwrap();
                             let should: Vec<_> = shown

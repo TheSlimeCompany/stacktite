@@ -656,7 +656,7 @@ fn the_footer_names_only_the_keys_that_work() {
                 .open
                 .window
                 .update(cx, |_, window, cx| {
-                    let hints = sheet.read(cx).hints(window);
+                    let hints = sheet.read(cx).hints(window, cx);
                     hints.iter().map(|(key, _)| *key).collect()
                 })
                 .unwrap()
