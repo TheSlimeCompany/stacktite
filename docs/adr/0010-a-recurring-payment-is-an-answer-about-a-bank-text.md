@@ -1,6 +1,6 @@
 # A recurring payment is an answer about a bank text, not a set of transactions
 
-**Status:** proposed 2026-12-28.
+**Status:** accepted 2026-12-28.
 
 The ledger finds payments that repeat, and the user confirms or dismisses each one. The ledger has to remember the answer while imports add transactions, undoing an import removes them, and the price changes.
 
