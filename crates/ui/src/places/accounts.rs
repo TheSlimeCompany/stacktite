@@ -5,9 +5,9 @@ pub mod imports;
 use std::collections::HashMap;
 
 use gpui::{
-    App, BoxShadow, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, KeyBinding,
-    Pixels, Rgba, ScrollHandle, SharedString, Subscription, Window, actions, div, point,
-    prelude::*, px,
+    App, BoxShadow, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
+    KeyBinding, Pixels, Rgba, ScrollHandle, SharedString, Subscription, Window, actions, div,
+    point, prelude::*, px,
 };
 use stacktite_core::{Account, AccountKind, Currency};
 use stacktite_ledger::{AccountBalances, AccountId};
@@ -755,7 +755,7 @@ pub(crate) fn help(text: impl Into<SharedString>) -> impl IntoElement {
         .child(text.into())
 }
 
-pub(crate) fn labelled(text: &'static str, control: impl IntoElement) -> impl IntoElement {
+pub(crate) fn labelled(text: &'static str, control: impl IntoElement) -> Div {
     div()
         .flex()
         .flex_col()

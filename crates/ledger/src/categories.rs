@@ -48,8 +48,12 @@ pub fn same_category_name(a: &CategoryName, b: &CategoryName) -> bool {
 }
 
 impl Ledger {
-    pub fn create_category(&self, name: &CategoryName) -> Result<StoredCategory> {
-        self.write(|tx| insert_category(tx, name))
+    pub fn create_category(
+        &self,
+        name: &CategoryName,
+        kind: CategoryKind,
+    ) -> Result<StoredCategory> {
+        self.write(|tx| insert_category(tx, name, kind))
     }
 
     pub fn list_categories(&self) -> Result<(Revision, Vec<StoredCategory>)> {
@@ -88,14 +92,18 @@ impl Ledger {
     }
 
     pub fn rename_category(&self, id: CategoryId, name: &CategoryName) -> Result<()> {
+        self.write(|tx| rename(tx, id, name))
+    }
+
+    pub fn edit_category(
+        &self,
+        id: CategoryId,
+        name: &CategoryName,
+        kind: CategoryKind,
+    ) -> Result<()> {
         self.write(|tx| {
-            category_name(tx, id)?;
-            let key = free_name_key(tx, name, Some(id))?;
-            tx.execute(
-                "UPDATE categories SET name = ?2, name_key = ?3 WHERE id = ?1",
-                params![id.0, name.as_str(), key],
-            )?;
-            Ok(())
+            rename(tx, id, name)?;
+            set_kind(tx, id, kind)
         })
     }
 
@@ -116,14 +124,7 @@ impl Ledger {
     }
 
     pub fn set_category_kind(&self, id: CategoryId, kind: CategoryKind) -> Result<()> {
-        self.write(|tx| {
-            category_name(tx, id)?;
-            tx.execute(
-                "UPDATE categories SET is_income = ?2 WHERE id = ?1",
-                params![id.0, kind == CategoryKind::Income],
-            )?;
-            Ok(())
-        })
+        self.write(|tx| set_kind(tx, id, kind))
     }
 
     pub fn move_category_rows(&self, from: CategoryId, to: Option<CategoryId>) -> Result<Change> {
@@ -227,7 +228,7 @@ impl Ledger {
     ) -> Result<(StoredCategory, Change)> {
         let transactions = transactions.iter().copied().collect();
         self.write(|tx| {
-            let created = insert_category(tx, name)?;
+            let created = insert_category(tx, name, CategoryKind::default())?;
             let transactions = without_category(tx, &transactions, Some(created.id))?;
             let change = changing(tx, &transactions, || {
                 assign(tx, &transactions, Some(created.id))?;
@@ -249,12 +250,40 @@ pub(crate) fn all_categories(conn: &Connection) -> Result<Vec<StoredCategory>> {
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-fn insert_category(tx: &Transaction<'_>, name: &CategoryName) -> Result<StoredCategory> {
+fn rename(tx: &Transaction<'_>, id: CategoryId, name: &CategoryName) -> Result<()> {
+    category_name(tx, id)?;
+    let key = free_name_key(tx, name, Some(id))?;
+    tx.execute(
+        "UPDATE categories SET name = ?2, name_key = ?3 WHERE id = ?1",
+        params![id.0, name.as_str(), key],
+    )?;
+    Ok(())
+}
+
+fn set_kind(tx: &Transaction<'_>, id: CategoryId, kind: CategoryKind) -> Result<()> {
+    category_name(tx, id)?;
+    tx.execute(
+        "UPDATE categories SET is_income = ?2 WHERE id = ?1",
+        params![id.0, kind == CategoryKind::Income],
+    )?;
+    Ok(())
+}
+
+fn insert_category(
+    tx: &Transaction<'_>,
+    name: &CategoryName,
+    kind: CategoryKind,
+) -> Result<StoredCategory> {
     let key = free_name_key(tx, name, None)?;
     let swatch = next_swatch(tx)?;
     tx.execute(
-        "INSERT INTO categories (name, name_key, swatch) VALUES (?1, ?2, ?3)",
-        params![name.as_str(), key, swatch.number()],
+        "INSERT INTO categories (name, name_key, swatch, is_income) VALUES (?1, ?2, ?3, ?4)",
+        params![
+            name.as_str(),
+            key,
+            swatch.number(),
+            kind == CategoryKind::Income
+        ],
     )?;
     Ok(StoredCategory {
         id: CategoryId(tx.last_insert_rowid()),
@@ -262,7 +291,7 @@ fn insert_category(tx: &Transaction<'_>, name: &CategoryName) -> Result<StoredCa
             name: name.clone(),
             swatch,
         },
-        kind: CategoryKind::default(),
+        kind,
         target: None,
     })
 }
@@ -569,7 +598,9 @@ mod tests {
             let (before, _) = ledger.list_categories().unwrap();
             assert_eq!(before, ledger.revision().unwrap());
 
-            let created = ledger.create_category(&name("Pets")).unwrap();
+            let created = ledger
+                .create_category(&name("Pets"), CategoryKind::Spending)
+                .unwrap();
 
             assert_ne!(before, ledger.revision().unwrap());
             let (after, categories) = ledger.list_categories().unwrap();
@@ -582,7 +613,9 @@ mod tests {
     #[test]
     fn a_new_category_takes_the_next_swatch_after_the_starter_set() {
         let ledger = Ledger::open_in_memory().unwrap();
-        let created = ledger.create_category(&name("Pets")).unwrap();
+        let created = ledger
+            .create_category(&name("Pets"), CategoryKind::Spending)
+            .unwrap();
         assert_eq!(created.category.swatch.number(), 3);
     }
 
@@ -592,7 +625,7 @@ mod tests {
         let swatches: Vec<u8> = (0..10)
             .map(|n| {
                 ledger
-                    .create_category(&name(&format!("Category {n}")))
+                    .create_category(&name(&format!("Category {n}")), CategoryKind::Spending)
                     .unwrap()
                     .category
                     .swatch
@@ -605,10 +638,14 @@ mod tests {
     #[test]
     fn deleting_the_newest_category_does_not_give_its_swatch_again() {
         let ledger = Ledger::open_in_memory().unwrap();
-        let pets = ledger.create_category(&name("Pets")).unwrap();
+        let pets = ledger
+            .create_category(&name("Pets"), CategoryKind::Spending)
+            .unwrap();
         ledger.delete_category(pets.id).unwrap();
 
-        let gifts = ledger.create_category(&name("Gifts")).unwrap();
+        let gifts = ledger
+            .create_category(&name("Gifts"), CategoryKind::Spending)
+            .unwrap();
 
         assert_eq!(pets.category.swatch.number(), 3);
         assert_eq!(gifts.category.swatch.number(), 4);
@@ -619,14 +656,18 @@ mod tests {
     fn names_are_unique_ignoring_case() {
         let ledger = Ledger::open_in_memory().unwrap();
         for duplicate in ["groceries", "GROCERIES", "  gRoCeRiEs ", "Eating  out"] {
-            let err = ledger.create_category(&name(duplicate)).unwrap_err();
+            let err = ledger
+                .create_category(&name(duplicate), CategoryKind::Spending)
+                .unwrap_err();
             assert!(
                 matches!(&err, Error::DuplicateCategoryName { name, .. } if name == duplicate.trim()),
                 "{duplicate:?}: {err:?}"
             );
         }
         assert_eq!(listed(&ledger).len(), 9);
-        let err = ledger.create_category(&name("GROCERIES")).unwrap_err();
+        let err = ledger
+            .create_category(&name("GROCERIES"), CategoryKind::Spending)
+            .unwrap_err();
         assert_eq!(
             err.to_string(),
             "a category named \"Groceries\" already exists, so \"GROCERIES\" can't be used"
@@ -646,9 +687,11 @@ mod tests {
             ("Books", "Book"),
         ] {
             let ledger = Ledger::open_in_memory().unwrap();
-            ledger.create_category(&name(first)).unwrap();
+            ledger
+                .create_category(&name(first), CategoryKind::Spending)
+                .unwrap();
             let refused = matches!(
-                ledger.create_category(&name(second)),
+                ledger.create_category(&name(second), CategoryKind::Spending),
                 Err(Error::DuplicateCategoryName { .. })
             );
             assert_eq!(
@@ -827,7 +870,9 @@ mod tests {
                 .map(|stored| stored.category.name.as_str().to_owned())
                 .collect()
         };
-        let created = ledger.create_category(&name("Interest")).unwrap();
+        let created = ledger
+            .create_category(&name("Interest"), CategoryKind::Spending)
+            .unwrap();
         assert_eq!(created.kind, CategoryKind::Spending);
         assert_eq!(income_names(), ["Income"]);
 
@@ -840,6 +885,57 @@ mod tests {
             .set_category_kind(created.id, CategoryKind::Spending)
             .unwrap();
         assert_eq!(income_names(), ["Income"]);
+    }
+
+    #[test]
+    fn a_category_can_be_created_as_income() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let salary = ledger
+            .create_category(&name("Salary"), CategoryKind::Income)
+            .unwrap();
+        assert_eq!(salary.kind, CategoryKind::Income);
+        assert_eq!(stored(&ledger, salary.id), salary);
+    }
+
+    #[test]
+    fn editing_changes_the_name_and_the_kind_in_one_write_and_keeps_the_target() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let other = id_of(&ledger, "Other");
+        ledger
+            .set_category_target(other, Some(target(9_000, "GBP")))
+            .unwrap();
+        let before = stored(&ledger, other);
+        let commits = ledger.revision().unwrap().own_commits;
+
+        ledger
+            .edit_category(other, &name("Side job"), CategoryKind::Income)
+            .unwrap();
+
+        assert_eq!(ledger.revision().unwrap().own_commits, commits + 1);
+        let mut expected = before.clone();
+        expected.category.name = name("Side job");
+        expected.kind = CategoryKind::Income;
+        assert_eq!(stored(&ledger, other), expected);
+
+        ledger
+            .edit_category(other, &name("Other"), CategoryKind::Spending)
+            .unwrap();
+        assert_eq!(stored(&ledger, other), before);
+    }
+
+    #[test]
+    fn an_edit_with_a_taken_name_changes_neither_the_name_nor_the_kind() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let other = id_of(&ledger, "Other");
+        let before = stored(&ledger, other);
+        let err = ledger
+            .edit_category(other, &name("groceries"), CategoryKind::Income)
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::DuplicateCategoryName { .. }),
+            "{err:?}"
+        );
+        assert_eq!(stored(&ledger, other), before);
     }
 
     #[test]
@@ -863,7 +959,9 @@ mod tests {
         assert_eq!(stored(&ledger, bills), expected);
         assert_eq!(category_of(&ledger, ids[0]), Some(bills));
         assert_eq!(listed(&ledger).last().unwrap().0, "Utilities");
-        ledger.create_category(&name("Bills")).unwrap();
+        ledger
+            .create_category(&name("Bills"), CategoryKind::Spending)
+            .unwrap();
     }
 
     #[test]
@@ -883,7 +981,7 @@ mod tests {
             ledger.rename_category(bills, &name(own)).unwrap();
             assert_eq!(id_of(&ledger, own), bills);
         }
-        let refused = ledger.create_category(&name("Bills"));
+        let refused = ledger.create_category(&name("Bills"), CategoryKind::Spending);
         assert!(
             matches!(refused, Err(Error::DuplicateCategoryName { .. })),
             "{refused:?}"
@@ -1001,6 +1099,7 @@ mod tests {
             ledger.rename_category(missing, &name("Pets")),
             ledger.set_category_target(missing, Some(target(1, "GBP"))),
             ledger.set_category_kind(missing, CategoryKind::Income),
+            ledger.edit_category(missing, &name("Pets"), CategoryKind::Income),
         ] {
             assert!(
                 matches!(result, Err(Error::UnknownCategory(id)) if id == missing),
@@ -1061,7 +1160,9 @@ mod tests {
     fn a_deleted_categorys_name_can_be_used_again() {
         let ledger = Ledger::open_in_memory().unwrap();
         ledger.delete_category(id_of(&ledger, "Other")).unwrap();
-        let again = ledger.create_category(&name("other")).unwrap();
+        let again = ledger
+            .create_category(&name("other"), CategoryKind::Spending)
+            .unwrap();
         assert_eq!(again.category.name.as_str(), "other");
     }
 
@@ -1071,7 +1172,8 @@ mod tests {
         let (before, _) = app.ledger.list_categories().unwrap();
 
         let mcp = Ledger::open(&app.path).unwrap();
-        mcp.create_category(&name("Pets")).unwrap();
+        mcp.create_category(&name("Pets"), CategoryKind::Spending)
+            .unwrap();
 
         assert_ne!(app.ledger.revision().unwrap(), before);
         assert_eq!(listed(&app.ledger).len(), 10);

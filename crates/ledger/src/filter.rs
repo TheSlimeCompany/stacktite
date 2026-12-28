@@ -679,7 +679,10 @@ mod tests {
             &Entry::new("2026-11-01", -100, "RENT"),
         );
         let name = CategoryName::new("Holidays").unwrap();
-        let category = ledger.create_category(&name).unwrap().id;
+        let category = ledger
+            .create_category(&name, CategoryKind::Spending)
+            .unwrap()
+            .id;
         ledger.delete_category(category).unwrap();
         let (_, details) = ledger.account_details(gone).unwrap();
         ledger.delete_account(gone, &details.contents).unwrap();

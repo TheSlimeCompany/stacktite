@@ -92,12 +92,12 @@ fn random_ledger(seed: u64) -> Ledger {
     ]
     .map(|(name, code)| create_account(&ledger, name, code));
     let interest = ledger
-        .create_category(&CategoryName::new("Interest").unwrap())
+        .create_category(
+            &CategoryName::new("Interest").unwrap(),
+            CategoryKind::Income,
+        )
         .unwrap()
         .id;
-    ledger
-        .set_category_kind(interest, CategoryKind::Income)
-        .unwrap();
     let categories = [
         named(&ledger, "Groceries"),
         named(&ledger, "Shopping"),
