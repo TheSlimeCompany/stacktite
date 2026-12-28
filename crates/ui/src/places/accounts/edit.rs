@@ -450,6 +450,7 @@ fn delete_question(account: &Account, contents: &AccountContents) -> Question {
             contents.imports(),
             contents.transfers(),
             contents.other_sides() + contents.named_by_transfers(),
+            contents.named_by_rules(),
         )
         .into(),
     }
@@ -460,6 +461,7 @@ fn what_goes(
     imports: usize,
     transfers: usize,
     transfers_elsewhere: usize,
+    rules: usize,
 ) -> String {
     let counted = |count: usize, one: &str, many: &str| {
         let noun = if count == 1 { one } else { many };
@@ -480,6 +482,16 @@ fn what_goes(
     };
     if let Some(transfers) = transfers_said(transactions, transfers, transfers_elsewhere) {
         said.push_str(&format!(" {transfers}."));
+    }
+    match rules {
+        0 => {}
+        1 => said.push_str(
+            " 1 rule names this account. It stays and still marks transfers, but names no account.",
+        ),
+        many => said.push_str(&format!(
+            " {} rules name this account. They stay and still mark transfers, but name no account.",
+            money::group(&many.to_string())
+        )),
     }
     format!("{said}\nIt can\u{2019}t be undone.")
 }
@@ -593,7 +605,7 @@ mod tests {
     #[test]
     fn the_question_counts_what_goes_and_leaves_out_a_count_of_nothing() {
         let first_line = |transactions, imports| {
-            let body = what_goes(transactions, imports, 0, 0);
+            let body = what_goes(transactions, imports, 0, 0, 0);
             let (first, last) = body.split_once('\n').unwrap();
             assert_eq!(last, "It can\u{2019}t be undone.");
             first.to_owned()
@@ -612,9 +624,24 @@ mod tests {
     }
 
     #[test]
+    fn the_question_says_when_rules_name_the_account_and_what_becomes_of_them() {
+        assert_eq!(
+            what_goes(2, 0, 0, 1, 1),
+            "This also deletes its 2 transactions. 1 transaction in another account stays a \
+             transfer but no longer shows this account. 1 rule names this account. It stays and \
+             still marks transfers, but names no account.\nIt can\u{2019}t be undone."
+        );
+        assert_eq!(
+            what_goes(0, 0, 0, 0, 3),
+            "It has no transactions or imports. 3 rules name this account. They stay and still \
+             mark transfers, but name no account.\nIt can\u{2019}t be undone."
+        );
+    }
+
+    #[test]
     fn the_question_counts_the_transfers_that_go_and_the_ones_that_lose_this_account() {
         let said = |transactions, transfers, elsewhere| {
-            let body = what_goes(transactions, 0, transfers, elsewhere);
+            let body = what_goes(transactions, 0, transfers, elsewhere, 0);
             let (first, last) = body.split_once('\n').unwrap();
             assert_eq!(last, "It can\u{2019}t be undone.");
             let (_, transfers) = first.split_once(". ").unwrap();

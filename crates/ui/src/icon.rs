@@ -22,6 +22,7 @@ pub enum Icon {
     ChevronLeft,
     ChevronRight,
     Transfer,
+    Rule,
     Search,
     WindowClose,
     WindowMinimise,
@@ -30,7 +31,7 @@ pub enum Icon {
 
 impl Icon {
     #[cfg(test)]
-    const ALL: [Icon; 24] = [
+    const ALL: [Icon; 25] = [
         Icon::Mark,
         Icon::Home,
         Icon::Ledger,
@@ -51,6 +52,7 @@ impl Icon {
         Icon::ChevronLeft,
         Icon::ChevronRight,
         Icon::Transfer,
+        Icon::Rule,
         Icon::Search,
         Icon::WindowClose,
         Icon::WindowMinimise,
@@ -79,6 +81,7 @@ impl Icon {
             Icon::ChevronLeft => include_bytes!("../assets/icons/chevron-left.svg"),
             Icon::ChevronRight => include_bytes!("../assets/icons/chevron-right.svg"),
             Icon::Transfer => include_bytes!("../assets/icons/transfer.svg"),
+            Icon::Rule => include_bytes!("../assets/icons/rule.svg"),
             Icon::Search => include_bytes!("../assets/icons/search.svg"),
             Icon::WindowClose => include_bytes!("../assets/icons/window-close.svg"),
             Icon::WindowMinimise => include_bytes!("../assets/icons/window-minimise.svg"),

@@ -16,6 +16,7 @@ pub mod period_picker;
 pub mod places;
 mod popover;
 pub mod review;
+pub mod rule_offer;
 pub mod search_field;
 pub mod segmented;
 pub mod select;
@@ -27,6 +28,7 @@ mod swatch;
 mod synthetic;
 pub mod theme;
 pub mod transfer_menu;
+mod undo_slot;
 mod unopened;
 pub mod watch;
 mod window_frame;
@@ -57,6 +59,7 @@ use places::ledger::{AccountDeleted, Drill, LedgerView};
 use places::not_built::NotBuiltView;
 use places::{GoBack, OpenAccounts, OpenHome, OpenLedger, OpenTrends, Place, SearchLedger};
 use review::{ReviewCount, ReviewSheet, ReviewSheetEvent};
+use rule_offer::RuleOffer;
 use settings::{Settings, SettingsEvent};
 use sidebar::Sidebar;
 pub use unopened::Unopened;
@@ -195,6 +198,7 @@ pub fn bind_all_keys(cx: &mut App) {
     dialog::bind_keys(cx);
     import_sheet::bind_keys(cx);
     review::bind_keys(cx);
+    rule_offer::bind_keys(cx);
 }
 
 fn bind_keys(cx: &mut App) {
@@ -228,6 +232,7 @@ struct Shell {
     period: Entity<AppPeriod>,
     period_picker: Entity<PeriodPicker>,
     changes: Entity<Changes>,
+    rule_offer: Entity<RuleOffer>,
     ledger: Entity<LedgerView>,
     drilled: Option<Entity<LedgerView>>,
     period_before_drill: Option<Choice>,
@@ -241,6 +246,7 @@ struct Shell {
     _outdated: Subscription,
     _account_opened: Subscription,
     _review_counted: Subscription,
+    _rule_offered: [Subscription; 2],
 }
 
 impl Shell {
@@ -257,6 +263,19 @@ impl Shell {
         let period = cx.new(|cx| AppPeriod::new(watch.clone(), cx));
         let period_picker = cx.new(|cx| PeriodPicker::new(period.clone(), window, cx));
         let changes = cx.new(|_| Changes::new(watch.clone()));
+        let rule_offer = cx.new(|cx| RuleOffer::new(watch.clone(), changes.clone(), window, cx));
+        let rule_offered = [
+            cx.observe(&rule_offer, |_: &mut Shell, _, cx| cx.notify()),
+            cx.subscribe_in(
+                &rule_offer,
+                window,
+                |shell: &mut Shell, _, _, window, cx| {
+                    if shell.review.is_none() {
+                        shell.in_the_ledger(cx, |view, cx| view.focus_rows(window, cx));
+                    }
+                },
+            ),
+        ];
         let accounts = cx.new(|cx| AccountsView::new(watch.clone(), cx));
         let account_opened = cx.subscribe_in(
             &accounts,
@@ -292,6 +311,7 @@ impl Shell {
             period,
             period_picker,
             changes,
+            rule_offer,
             focus,
             nav_focus: std::array::from_fn(|_| cx.focus_handle()),
             quit_focus: cx.focus_handle(),
@@ -300,6 +320,7 @@ impl Shell {
             _outdated: outdated,
             _account_opened: account_opened,
             _review_counted: review_counted,
+            _rule_offered: rule_offered,
         }
     }
 
@@ -417,11 +438,13 @@ impl Shell {
             return;
         }
         self.period_picker.update(cx, |picker, cx| picker.close(cx));
+        self.rule_offer
+            .update(cx, |offer, cx| offer.forget_made(cx));
         self.focus_before_review = window.focused(cx);
         let (watch, period) = (self.watch.clone(), self.period.clone());
-        let (changes, behind) = (self.changes.clone(), self.current);
+        let (offer, behind) = (self.rule_offer.clone(), self.current);
         let review =
-            cx.new(|cx| ReviewSheet::new(watch, period, changes, behind, import, window, cx));
+            cx.new(|cx| ReviewSheet::new(watch, period, offer, behind, import, window, cx));
         cx.subscribe_in(&review, window, |shell, _, event, window, cx| {
             shell.review = None;
             let back = shell
@@ -451,6 +474,8 @@ impl Shell {
             window.focus(&self.nav_focus[place.index()], cx);
         }
         self.period_picker.update(cx, |picker, cx| picker.close(cx));
+        self.rule_offer
+            .update(cx, |offer, cx| offer.forget_made(cx));
         let cleared = self.drilled.take().is_some();
         if self.current != place {
             self.current = place;
@@ -526,6 +551,21 @@ impl Shell {
                 .update(cx, |view, cx| view.focus_account(account, window, cx));
         }
     }
+
+    fn render_ledger_foot(
+        &self,
+        ledger: &Entity<LedgerView>,
+        window: &Window,
+        cx: &App,
+    ) -> Option<Div> {
+        let keys_work = !ledger.read(cx).is_typing(window, cx);
+        let foot = rule_offer::foot(&self.rule_offer, keys_work, cx)
+            .or_else(|| rule_offer::made(&self.rule_offer, cx))?;
+        Some(
+            foot.mx(-theme::SPACING_8)
+                .rounded_br(window_frame::corners(window).bottom_right),
+        )
+    }
 }
 
 impl Render for Shell {
@@ -542,6 +582,10 @@ impl Render for Shell {
         let sheet_top = self.is_covered(cx).then_some(sheet::ABOVE_SHEET);
         let title_strip = || TitleStrip::new().above_sheet(sheet_top);
         let ledger = self.drilled.as_ref().unwrap_or(&self.ledger);
+        let in_the_ledger = self.current == Place::Ledger && self.review.is_none();
+        let foot = in_the_ledger
+            .then(|| self.render_ledger_foot(ledger, window, cx))
+            .flatten();
         let content = ground()
             .track_focus(&self.focus)
             .key_context(places::KEY_CONTEXT)
@@ -591,6 +635,9 @@ impl Render for Shell {
                     }))
                     .child(title_strip())
             })
+            .when(in_the_ledger && sheet_top.is_none(), |content| {
+                rule_offer::takes_keys(content, &self.rule_offer, cx)
+            })
             .child(
                 Sidebar::new(
                     self.current,
@@ -606,6 +653,7 @@ impl Render for Shell {
                 self.current,
                 &self.period_picker,
                 content(self.current, ledger, &self.accounts, &self.not_built),
+                foot,
             ))
             .children(dialog)
             .children(self.import.clone())
@@ -662,7 +710,12 @@ pub(crate) fn import_button(id: &'static str, focus: &FocusHandle) -> Button {
         .on_press(|window, cx| window.dispatch_action(Box::new(ImportFile), cx))
 }
 
-fn main(place: Place, period: &Entity<PeriodPicker>, content: AnyElement) -> impl IntoElement {
+fn main(
+    place: Place,
+    period: &Entity<PeriodPicker>,
+    content: AnyElement,
+    foot: Option<Div>,
+) -> impl IntoElement {
     div()
         .flex_1()
         .min_w_0()
@@ -675,6 +728,7 @@ fn main(place: Place, period: &Entity<PeriodPicker>, content: AnyElement) -> imp
             main.child(places::titled(place, period))
         })
         .child(content)
+        .children(foot)
 }
 
 fn content(

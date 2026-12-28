@@ -1,7 +1,8 @@
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, FocusHandle, IntoElement, MouseButton, Pixels,
+    AnyElement, App, ClickEvent, Context, Div, FocusHandle, IntoElement, MouseButton, Pixels,
     SharedString, Stateful, Window, div, prelude::*, px, uniform_list,
 };
 
@@ -12,7 +13,7 @@ use super::{
     ReviewSheet, RowAbove, RowBelow,
 };
 use crate::button::{self, Button};
-use crate::changes::{Done, UNDO_KEY};
+use crate::changes::Done;
 use crate::empty_state::EmptyState;
 use crate::focus::{self, accent_bar};
 use crate::icon::Icon;
@@ -22,16 +23,16 @@ use crate::places::accounts::{centred, error_line};
 use crate::places::ledger::DATE_COLUMN;
 use crate::places::ledger::editing::UndoLastChange;
 use crate::popover::{self, ring};
+use crate::rule_offer;
 use crate::sheet::{self, focus_ring};
 use crate::swatch;
 use crate::theme;
 use crate::transfer_menu::Direction;
+use crate::undo_slot::{undo_button, undo_slot};
 use crate::{FocusNext, FocusPrevious, IMPORT_KEY, ImportFile};
 
 const FOOTER: Pixels = theme::SPACING_12;
-const UNDO_BUTTON: Pixels = theme::SPACING_6;
 const DISMISS: Pixels = px(22.);
-const CHECK: Pixels = px(14.);
 const SMALL_ICON: Pixels = px(10.);
 const CROSS: Pixels = px(12.);
 
@@ -42,8 +43,12 @@ const ACCEPT: (&str, &str) = ("\u{21b5}", "accept");
 const NOT_A_TRANSFER: (&str, &str) = ("\u{232b}", "not a transfer");
 
 impl ReviewSheet {
-    pub(super) fn hints(&self, window: &Window) -> &'static [(&'static str, &'static str)] {
-        if self.editing.is_some() {
+    pub(super) fn hints(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> &'static [(&'static str, &'static str)] {
+        if self.is_typing(window, cx) {
             return &[];
         }
         match self.list.at_cursor() {
@@ -312,15 +317,9 @@ impl ReviewSheet {
 
     fn render_footer(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let undo = self.undoable(cx).then(|| {
-            let click = cx.listener(|sheet, event: &ClickEvent, window, cx| {
-                if event.click_count() < 2 {
-                    sheet.undo(window, cx);
-                }
-            });
-            let press = cx.listener(|sheet, _: &button::Press, window, cx| sheet.undo(window, cx));
-            undo_button(&self.undo_focus)
-                .on_click(click)
-                .on_action(press)
+            let undo = cx.listener(|sheet, _: &(), window, cx| sheet.undo(window, cx));
+            let undo = Rc::new(move |window: &mut Window, cx: &mut App| undo(&(), window, cx));
+            undo_button("review-undo", &self.undo_focus, undo)
         });
         let changes = self.changes.read(cx);
         let done = match self.added {
@@ -334,25 +333,7 @@ impl ReviewSheet {
             }),
             None => changes.last().cloned(),
         };
-        let slot = done.map(|done| {
-            div()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(theme::SPACING_3)
-                .child(Icon::Check.render(CHECK, theme::COLOR_INK_2))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex()
-                        .gap(theme::SPACING_1)
-                        .whitespace_nowrap()
-                        .text_color(theme::COLOR_INK_2)
-                        .child(div().min_w_0().truncate().child(done.rows))
-                        .child(div().flex_none().child(done.what)),
-                )
-                .children(undo)
-        });
+        let slot = done.map(|done| undo_slot(done, undo));
         let aside = match changes.problem() {
             Some(problem) => div().min_w_0().child(error_line(problem.clone())),
             None => div()
@@ -360,7 +341,7 @@ impl ReviewSheet {
                 .flex()
                 .gap(theme::SPACING_4)
                 .text_color(theme::COLOR_FAINT)
-                .children(self.hints(window).iter().map(|(key, what)| {
+                .children(self.hints(window, cx).iter().map(|(key, what)| {
                     div()
                         .flex()
                         .gap(theme::SPACING_1)
@@ -411,7 +392,9 @@ impl Render for ReviewSheet {
             })
             .child(self.render_header(cx))
             .child(self.render_body(cx))
+            .children(rule_offer::foot(&self.offer, self.editing.is_none(), cx))
             .child(self.render_footer(window, cx));
+        let sheet = rule_offer::takes_keys(sheet, &self.offer, cx);
         sheet::over_window("review-scrim", sheet, window)
     }
 }
@@ -575,26 +558,4 @@ fn link_button(focus: &FocusHandle, label: SharedString) -> Stateful<Div> {
         .hover(|style| style.text_color(theme::COLOR_INK))
         .focus_visible(|style| style.shadow(vec![focus_ring()]))
         .child(label)
-}
-
-fn undo_button(focus: &FocusHandle) -> Stateful<Div> {
-    div()
-        .id("review-undo")
-        .key_context(button::KEY_CONTEXT)
-        .track_focus(focus::control(focus, false))
-        .h(UNDO_BUTTON)
-        .flex_none()
-        .flex()
-        .items_center()
-        .gap(theme::SPACING_1_5)
-        .pl(theme::SPACING_2)
-        .pr(theme::SPACING_1_5)
-        .rounded(theme::RADIUS_SM)
-        .cursor_pointer()
-        .shadow(vec![ring(theme::COLOR_HAIRLINE_STRONG, 1., true)])
-        .hover(|style| style.bg(theme::COLOR_SURFACE_HOVER))
-        .active(|style| style.bg(theme::COLOR_WELL))
-        .focus_visible(|style| style.shadow(vec![focus_ring()]))
-        .child(div().text_color(theme::COLOR_INK).child("Undo"))
-        .child(div().text_color(theme::COLOR_FAINT).child(UNDO_KEY))
 }

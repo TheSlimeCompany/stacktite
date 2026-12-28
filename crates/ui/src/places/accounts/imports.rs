@@ -8,7 +8,8 @@ use gpui::{
     prelude::*, px, uniform_list,
 };
 use stacktite_ledger::{
-    AccountId, AccountImports, Error as LedgerError, ImportId, ImportTime, StoredImport, UndoEffect,
+    AccountId, AccountImports, Error as LedgerError, ImportId, ImportTime, SetCounts, StoredImport,
+    UndoEffect,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -758,7 +759,7 @@ fn question(file_name: &str, effect: &UndoEffect) -> Question {
 fn what_goes(effect: &UndoEffect) -> String {
     let bank_ids = effect.bank_ids();
     let mut goes = Vec::new();
-    match (effect.transactions(), effect.categorised()) {
+    match (effect.transactions(), effect.categories().all()) {
         (0, _) => {}
         (1, 0) => goes.push("This removes the 1 transaction it added.".to_owned()),
         (1, _) => goes.push("This removes the 1 transaction it added, with its category.".into()),
@@ -779,8 +780,8 @@ fn what_goes(effect: &UndoEffect) -> String {
     if effect.later_import_skipped_lines() {
         goes.push("That includes any a later import skipped as already here.".to_owned());
     }
-    if let Some(transfers) = transfers_among(effect.transactions(), effect.transfers()) {
-        goes.push(match (effect.transfers(), effect.other_sides()) {
+    if let Some(transfers) = transfers_among(effect.transactions(), effect.transfers().all()) {
+        goes.push(match (effect.transfers().all(), effect.other_sides()) {
             (_, 0) => format!("{transfers}."),
             (1, _) => {
                 format!("{transfers}, and its other side in another account stays a transfer.")
@@ -832,7 +833,22 @@ fn way_back(effect: &UndoEffect) -> String {
         "file"
     };
     let one = effect.transactions() == 1;
-    let lost = match (effect.categorised() > 0, effect.transfers() > 0, one) {
+    let (categories, transfers) = (effect.categories(), effect.transfers());
+    if let Some(set_again) = decided(categories.by_rules, transfers.by_rules) {
+        let lost = lost(categories, transfers);
+        if lost.is_empty() {
+            return format!(
+                "It can\u{2019}t be undone, except by importing the {files} again. Your rules then \
+                 set {set_again} again."
+            );
+        }
+        return format!(
+            "It can\u{2019}t be undone. Importing the {files} again brings them back, and your \
+             rules set {set_again} again, but not {}, unless a rule matches.",
+            lost.join(" or ")
+        );
+    }
+    let lost = match (categories.all() > 0, transfers.all() > 0, one) {
         (false, false, _) => {
             return format!("It can\u{2019}t be undone, except by importing the {files} again.");
         }
@@ -843,10 +859,38 @@ fn way_back(effect: &UndoEffect) -> String {
         (true, true, _) => "their categories or transfer marks",
     };
     let them = if one { "it" } else { "them" };
+    let unless = if effect.has_rules() {
+        ", unless a rule matches"
+    } else {
+        ""
+    };
     format!(
         "It can\u{2019}t be undone. Importing the {files} again brings {them} back, but without \
-         {lost}."
+         {lost}{unless}."
     )
+}
+
+fn lost(categories: SetCounts, transfers: SetCounts) -> Vec<String> {
+    let by_hand = decided(categories.by_hand, transfers.by_hand)
+        .map(|decided| format!("the {decided} you set by hand"));
+    let by_deleted_rules = decided(categories.by_deleted_rules, transfers.by_deleted_rules)
+        .map(|decided| format!("the {decided} from rules you deleted"));
+    by_hand.into_iter().chain(by_deleted_rules).collect()
+}
+
+fn decided(categories: usize, transfers: usize) -> Option<String> {
+    let counted = |count: usize, one: &str, many: &str| {
+        let noun = if count == 1 { one } else { many };
+        (count > 0).then(|| format!("{} {noun}", number(count)))
+    };
+    let said: Vec<_> = [
+        counted(categories, "category", "categories"),
+        counted(transfers, "transfer mark", "transfer marks"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    (!said.is_empty()).then(|| said.join(" and "))
 }
 
 #[cfg(test)]
@@ -855,7 +899,9 @@ mod tests {
         Account, AccountKind, Currency, Date, Fingerprint, Money, Statement, StatementAccount,
         StatementLine,
     };
-    use stacktite_ledger::{ImportTarget, Ledger, MAX_PAGE_SIZE, TransactionFilter};
+    use stacktite_ledger::{
+        ImportTarget, Ledger, MAX_PAGE_SIZE, Rule, RuleAction, RuleWords, TransactionFilter,
+    };
 
     use super::*;
 
@@ -1059,6 +1105,86 @@ mod tests {
             "This removes the 2 transactions it added, 1 with a category. 1 of the transactions \
              is a transfer.\nIt can\u{2019}t be undone. Importing the file again brings them \
              back, but without their categories or transfer marks."
+        );
+    }
+
+    #[test]
+    fn the_question_says_rules_set_their_categories_again_and_only_the_rest_is_lost() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let everyday = account(&ledger);
+        let (_, categories) = ledger.list_categories().unwrap();
+        let rule = |words: &str, action| Rule {
+            words: RuleWords::new(words).unwrap(),
+            action,
+        };
+        let shop = rule("corner", RuleAction::Category(categories[0].id));
+        let asked = || {
+            let row = &listed(&ledger, everyday).rows[0];
+            question(&row.file_name, &row.undo).body.to_string()
+        };
+        let (first, _) = ledger.create_rule(&shop, None).unwrap();
+        import(&ledger, everyday, "nov.csv", 0..4, false);
+        assert_eq!(
+            asked(),
+            "This removes the 4 transactions it added, all with a category.\nIt can\u{2019}t be \
+             undone, except by importing the file again. Your rules then set 4 categories again."
+        );
+
+        categorise(&ledger, everyday, 1);
+        assert_eq!(
+            asked(),
+            "This removes the 4 transactions it added, all with a category.\nIt can\u{2019}t be \
+             undone. Importing the file again brings them back, and your rules set 3 categories \
+             again, but not the 1 category you set by hand, unless a rule matches."
+        );
+
+        let (_, page) = ledger
+            .list_transactions(&TransactionFilter::account(everyday), None, 10)
+            .unwrap();
+        let all: Vec<_> = page.transactions.iter().map(|row| row.id).collect();
+        let change = ledger.set_category(&all, Some(categories[1].id)).unwrap();
+        assert!(
+            asked().ends_with("back, but without their categories, unless a rule matches."),
+            "{}",
+            asked()
+        );
+        ledger.undo_change(&change).unwrap();
+
+        ledger.delete_rule(first).unwrap();
+        assert_eq!(
+            asked(),
+            "This removes the 4 transactions it added, all with a category.\nIt can\u{2019}t be \
+             undone. Importing the file again brings them back, but without their categories."
+        );
+
+        let marks = rule("shop", RuleAction::Transfer(None));
+        let (_, counted) = ledger.count_rule_matches(&marks, None).unwrap();
+        ledger.create_rule(&marks, Some(counted)).unwrap();
+        assert_eq!(
+            asked(),
+            "This removes the 4 transactions it added, 1 with a category. 3 of the transactions \
+             are transfers.\nIt can\u{2019}t be undone. Importing the file again brings them \
+             back, and your rules set 3 transfer marks again, but not the 1 category you set by \
+             hand, unless a rule matches."
+        );
+    }
+
+    #[test]
+    fn what_is_lost_names_each_way_it_was_set() {
+        let counts = |by_hand, by_deleted_rules| SetCounts {
+            by_hand,
+            by_rules: 9,
+            by_deleted_rules,
+        };
+        let said = |categories, transfers| lost(categories, transfers).join(" or ");
+        assert_eq!(said(counts(0, 0), counts(0, 0)), "");
+        assert_eq!(
+            said(counts(1_200, 0), counts(1, 0)),
+            "the 1,200 categories and 1 transfer mark you set by hand"
+        );
+        assert_eq!(
+            said(counts(2, 1), counts(0, 0)),
+            "the 2 categories you set by hand or the 1 category from rules you deleted"
         );
     }
 
@@ -1400,7 +1526,7 @@ mod tests {
 
                 open.until(cx, |dialog| {
                     let confirming = dialog.confirming.as_ref().unwrap();
-                    confirming.effect.categorised() == 1
+                    confirming.effect.categories().by_hand == 1
                 })
                 .await;
 

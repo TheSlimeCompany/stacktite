@@ -20,6 +20,7 @@ pub enum What {
     CategoryCleared,
     MarkedTransfer,
     NotTransfer,
+    RuleMade(SharedString),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,10 +38,10 @@ pub struct Done {
 impl Done {
     fn new(deed: Deed, changed: usize) -> Self {
         let one = deed.row.is_some() || changed == 1;
-        let rows = match deed.row {
+        let rows: SharedString = match deed.row {
             Some(row) if !row.trim().is_empty() => row,
             _ if one => "1 row".into(),
-            _ => format!("{} rows", money::group(&changed.to_string())).into(),
+            _ => counted(changed).into(),
         };
         let what = match deed.what {
             What::CategorySet(name) => format!("set to {name}").into(),
@@ -49,9 +50,26 @@ impl Done {
             What::MarkedTransfer => "marked as transfers".into(),
             What::NotTransfer if one => "is not a transfer".into(),
             What::NotTransfer => "are not transfers".into(),
+            What::RuleMade(name) if changed == 0 => {
+                return Done {
+                    rows: "Rule made".into(),
+                    what: format!("for {name}").into(),
+                };
+            }
+            What::RuleMade(name) => {
+                return Done {
+                    rows: format!("Rule made \u{b7} {rows}").into(),
+                    what: format!("set to {name}").into(),
+                };
+            }
         };
         Done { rows, what }
     }
+}
+
+fn counted(rows: usize) -> String {
+    let noun = if rows == 1 { "row" } else { "rows" };
+    format!("{} {noun}", money::group(&rows.to_string()))
 }
 
 struct Wanted {
@@ -69,6 +87,7 @@ enum Request {
 struct Last {
     change: Change,
     asked: Vec<TransactionId>,
+    what: What,
     done: Done,
 }
 
@@ -85,8 +104,8 @@ impl Last {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChangesEvent {
-    Made(Vec<TransactionId>),
-    NotMade(Vec<TransactionId>),
+    Made(Vec<TransactionId>, What),
+    NotMade(Vec<TransactionId>, What),
     Undone(Vec<TransactionId>),
 }
 
@@ -178,22 +197,22 @@ impl Changes {
     fn finished(&mut self, written: Written, cx: &mut Context<Self>) {
         match written {
             Written::Made(last) => {
-                let rows = last.asked.clone();
+                let made = ChangesEvent::Made(last.asked.clone(), last.what.clone());
                 if !last.change.is_empty() {
                     self.last = Some(last);
                 }
-                cx.emit(ChangesEvent::Made(rows));
+                cx.emit(made);
             }
             Written::Undone(rows) => {
                 self.last = None;
                 cx.emit(ChangesEvent::Undone(rows));
             }
-            Written::NotMade(rows, problem) => {
+            Written::NotMade(rows, what, problem) => {
                 self.problem = Some(problem);
                 while matches!(self.waiting.front(), Some(Request::Undo)) {
                     self.waiting.pop_front();
                 }
-                cx.emit(ChangesEvent::NotMade(rows));
+                cx.emit(ChangesEvent::NotMade(rows, what));
             }
             Written::NotUndone(error) => {
                 if matches!(error, Error::ChangeOutdated) {
@@ -209,7 +228,7 @@ impl Changes {
 enum Written {
     Made(Last),
     Undone(Vec<TransactionId>),
-    NotMade(Vec<TransactionId>, SharedString),
+    NotMade(Vec<TransactionId>, What, SharedString),
     NotUndone(Error),
 }
 
@@ -219,6 +238,7 @@ fn run(ledger: &Ledger, request: Request, last: Option<Last>) -> Written {
             Ok(change) => {
                 let changed = change.transactions().count();
                 Written::Made(Last {
+                    what: wanted.deed.what.clone(),
                     done: Done::new(wanted.deed, changed),
                     asked: wanted.rows,
                     change,
@@ -226,7 +246,7 @@ fn run(ledger: &Ledger, request: Request, last: Option<Last>) -> Written {
             }
             Err(error) => {
                 let problem = format!("Nothing was changed: {error}.").into();
-                Written::NotMade(wanted.rows, problem)
+                Written::NotMade(wanted.rows, wanted.deed.what, problem)
             }
         },
         (Request::Undo, Some(last)) => match ledger.undo_change(&last.change) {
@@ -444,5 +464,9 @@ mod tests {
             "CARD PAYMENT is not a transfer"
         );
         assert_eq!(told(None, What::NotTransfer, 2), "2 rows are not transfers");
+        let rule = |changed| told(None, What::RuleMade("Eating out".into()), changed);
+        assert_eq!(rule(7), "Rule made \u{b7} 7 rows set to Eating out");
+        assert_eq!(rule(1), "Rule made \u{b7} 1 row set to Eating out");
+        assert_eq!(rule(0), "Rule made for Eating out");
     }
 }

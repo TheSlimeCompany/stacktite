@@ -514,7 +514,7 @@ fn check_a_random_history(seed: u64, steps: usize, succeeded: &mut BTreeMap<&str
                 let effect = listed.iter().find(|each| each.id == import).unwrap().undo;
                 let going = |row: &ModelRow| row.import == import;
                 assert_eq!(
-                    (effect.transfers(), effect.other_sides()),
+                    (effect.transfers().all(), effect.other_sides()),
                     model.effect_of_losing(going)
                 );
                 ledger.undo_import(import, &effect).unwrap();

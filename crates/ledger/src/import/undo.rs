@@ -15,13 +15,27 @@ pub struct ImportTime {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SetCounts {
+    pub by_hand: usize,
+    pub by_rules: usize,
+    pub by_deleted_rules: usize,
+}
+
+impl SetCounts {
+    pub fn all(self) -> usize {
+        self.by_hand + self.by_rules + self.by_deleted_rules
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UndoEffect {
     transactions: usize,
-    categorised: usize,
+    categories: SetCounts,
     bank_ids: usize,
     later_import_skipped_lines: bool,
-    transfers: usize,
+    transfers: SetCounts,
     other_sides: usize,
+    has_rules: bool,
 }
 
 impl UndoEffect {
@@ -29,8 +43,8 @@ impl UndoEffect {
         self.transactions
     }
 
-    pub fn categorised(&self) -> usize {
-        self.categorised
+    pub fn categories(&self) -> SetCounts {
+        self.categories
     }
 
     pub fn bank_ids(&self) -> usize {
@@ -41,12 +55,16 @@ impl UndoEffect {
         self.later_import_skipped_lines
     }
 
-    pub fn transfers(&self) -> usize {
+    pub fn transfers(&self) -> SetCounts {
         self.transfers
     }
 
     pub fn other_sides(&self) -> usize {
         self.other_sides
+    }
+
+    pub fn has_rules(&self) -> bool {
+        self.has_rules
     }
 
     pub fn is_nothing(&self) -> bool {
@@ -71,9 +89,15 @@ pub struct AccountImports {
 }
 
 const IMPORTS: &str = "SELECT i.id, datetime(i.imported_at, 'localtime'), i.file_name,
-            i.added, i.skipped, count(t.id), count(t.category_id),
+            i.added, i.skipped, count(t.id),
             (SELECT count(*) FROM transactions s WHERE s.bank_id_saved_by = i.id),
-            count(t.transfer_id), count(o.id)
+            count(o.id),
+            count(t.category_id) FILTER (WHERE t.set_by = 'hand'),
+            count(t.category_id) FILTER (WHERE t.rule_id IS NOT NULL),
+            count(t.category_id) FILTER (WHERE t.set_by = 'rule' AND t.rule_id IS NULL),
+            count(t.transfer_id) FILTER (WHERE t.set_by = 'hand'),
+            count(t.transfer_id) FILTER (WHERE t.rule_id IS NOT NULL),
+            count(t.transfer_id) FILTER (WHERE t.set_by = 'rule' AND t.rule_id IS NULL)
      FROM imports i
      LEFT JOIN transactions t ON t.import_id = i.id
      LEFT JOIN transactions o ON o.transfer_id = t.transfer_id AND o.id <> t.id
@@ -147,6 +171,7 @@ fn imports(
         [account.0],
         |row| row.get(0),
     )?;
+    let has_rules = conn.query_row("SELECT EXISTS (SELECT 1 FROM rules)", [], |row| row.get(0))?;
     let mut statement = conn.prepare(IMPORTS)?;
     let rows = statement.query_map(params![account.0, only.map(|import| import.0)], |row| {
         let id = row.get(0)?;
@@ -159,12 +184,13 @@ fn imports(
             skipped: count(row, 4)?,
             undo: UndoEffect {
                 transactions,
-                categorised: count(row, 6)?,
-                bank_ids: count(row, 7)?,
+                categories: set_counts(row, 8)?,
+                bank_ids: count(row, 6)?,
                 later_import_skipped_lines: transactions > 0
                     && newest_that_skipped.is_some_and(|newest| newest > id),
-                transfers: count(row, 8)?,
-                other_sides: count(row, 9)?,
+                transfers: set_counts(row, 11)?,
+                other_sides: count(row, 7)?,
+                has_rules,
             },
         })
     })?;
@@ -174,6 +200,14 @@ fn imports(
 fn count(row: &Row<'_>, column: usize) -> rusqlite::Result<usize> {
     let count: i64 = row.get(column)?;
     Ok(usize::try_from(count).unwrap_or(usize::MAX))
+}
+
+fn set_counts(row: &Row<'_>, first: usize) -> rusqlite::Result<SetCounts> {
+    Ok(SetCounts {
+        by_hand: count(row, first)?,
+        by_rules: count(row, first + 1)?,
+        by_deleted_rules: count(row, first + 2)?,
+    })
 }
 
 fn import_time(row: &Row<'_>, column: usize) -> rusqlite::Result<ImportTime> {
@@ -211,8 +245,11 @@ mod tests {
         create_account, import, import_rows, kinds, last_imported, line, prints, some, statement,
         stored,
     };
+    use crate::rules::tests::MakeRule;
     use crate::transfers::assert_every_transfer_is_sound;
-    use crate::{Figure, ImportSource, ImportTarget, TempLedger, TransactionId};
+    use crate::{
+        Figure, ImportSource, ImportTarget, Rule, RuleAction, RuleWords, TempLedger, TransactionId,
+    };
 
     fn listed(ledger: &Ledger, account: AccountId) -> Vec<StoredImport> {
         ledger.list_imports(account).unwrap().1.imports
@@ -365,11 +402,15 @@ mod tests {
             effect(&ledger, account, a),
             UndoEffect {
                 transactions: 2,
-                categorised: 1,
+                categories: SetCounts {
+                    by_hand: 1,
+                    ..SetCounts::default()
+                },
                 bank_ids: 0,
                 later_import_skipped_lines: false,
-                transfers: 0,
+                transfers: SetCounts::default(),
                 other_sides: 0,
+                has_rules: false,
             }
         );
 
@@ -381,6 +422,69 @@ mod tests {
         assert_eq!(payees(&ledger, account), ["Bus"]);
         assert_eq!(import(&ledger, account, lines).added(), 2);
         assert_eq!(payees(&ledger, account), ["Bus", "Cinema", "Costa"]);
+    }
+
+    #[test]
+    fn the_effect_counts_what_was_set_by_hand_by_rules_and_by_deleted_rules_apart() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let account = create_account(&ledger, "Everyday", "GBP");
+        let payees = [
+            "Costa", "Costa", "Cinema", "Bus", "Bus", "Bus", "Pot", "Till",
+        ];
+        let lines = (1..).zip(payees);
+        let lines = lines.map(|(day, payee)| line(day, -100, payee, None));
+        let import = import(&ledger, account, lines.collect()).import;
+        let category = ledger.list_categories().unwrap().1[0].id;
+        let make = |words: &str, action| {
+            let words = RuleWords::new(words).unwrap();
+            let made = ledger.make_rule(&Rule { words, action }, true);
+            made.unwrap().0
+        };
+        make("costa", RuleAction::Category(category));
+        let gone = make("bus", RuleAction::Category(category));
+        ledger.delete_rule(gone).unwrap();
+        make("pot", RuleAction::Transfer(None));
+        let by_hand = |payee: &str| {
+            let rows = stored(&ledger, account);
+            let row = rows.iter().find(|row| row.transaction.payee == payee);
+            row.unwrap().id
+        };
+        categorise(&ledger, by_hand("Cinema"));
+        ledger.mark_transfers(&[by_hand("Till")], None).unwrap();
+        categorise(&ledger, by_hand("Costa"));
+
+        let effect = effect(&ledger, account, import);
+
+        let counts = |by_hand, by_rules, by_deleted_rules| SetCounts {
+            by_hand,
+            by_rules,
+            by_deleted_rules,
+        };
+        assert_eq!(effect.categories(), counts(2, 1, 3));
+        assert_eq!(effect.categories().all(), 6);
+        assert_eq!(effect.transfers(), counts(1, 1, 0));
+    }
+
+    #[test]
+    fn an_undo_is_refused_once_a_rule_has_become_the_users_choice() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let account = create_account(&ledger, "Everyday", "GBP");
+        let import = import(&ledger, account, vec![line(1, -450, "Costa", None)]).import;
+        let category = ledger.list_categories().unwrap().1[0].id;
+        let rule = Rule {
+            words: RuleWords::new("costa").unwrap(),
+            action: RuleAction::Category(category),
+        };
+        ledger.make_rule(&rule, true).unwrap();
+        let shown = effect(&ledger, account, import);
+        categorise(&ledger, stored(&ledger, account)[0].id);
+
+        let refused = ledger.undo_import(import, &shown);
+
+        assert!(
+            matches!(refused, Err(Error::UndoEffectChanged)),
+            "{refused:?}"
+        );
     }
 
     #[test]
@@ -587,7 +691,10 @@ mod tests {
             }
             let [(gone_from, gone, _), (left_in, left, stays)] = sides;
             let undo_gone = effect(&ledger, gone_from, gone);
-            assert_eq!((undo_gone.transfers(), undo_gone.other_sides()), (1, 1));
+            assert_eq!(
+                (undo_gone.transfers().by_hand, undo_gone.other_sides()),
+                (1, 1)
+            );
 
             undo(&ledger, gone_from, gone);
 
@@ -600,7 +707,10 @@ mod tests {
             assert_every_transfer_is_sound(&ledger);
 
             let undo_left = effect(&ledger, left_in, left);
-            assert_eq!((undo_left.transfers(), undo_left.other_sides()), (1, 0));
+            assert_eq!(
+                (undo_left.transfers().by_hand, undo_left.other_sides()),
+                (1, 0)
+            );
             undo(&ledger, left_in, left);
             assert_every_transfer_is_sound(&ledger);
             assert_eq!(rows_in(&ledger, "transfers"), 0);

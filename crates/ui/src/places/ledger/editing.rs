@@ -117,7 +117,7 @@ impl LedgerView {
         row + theme::SPACING_ROW > top && row < top + height
     }
 
-    pub(super) fn focus_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn focus_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.rows_focus, cx);
         cx.notify();
     }
@@ -446,14 +446,18 @@ impl LedgerView {
             .unwrap_or_default()
     }
 
+    pub(crate) fn is_typing(&self, window: &Window, cx: &App) -> bool {
+        self.editing.is_some() || self.header.search.focus_handle(cx).is_focused(window)
+    }
+
     pub(crate) fn undo(&mut self, cx: &mut Context<Self>) {
         self.changes.update(cx, |changes, cx| changes.undo(cx));
     }
 
     pub(super) fn changed(&mut self, event: &ChangesEvent, cx: &mut Context<Self>) {
         match event {
-            ChangesEvent::Made(rows) => self.selection.deselect(rows),
-            ChangesEvent::NotMade(_) => {}
+            ChangesEvent::Made(_, What::RuleMade(_)) | ChangesEvent::NotMade(..) => {}
+            ChangesEvent::Made(rows, _) => self.selection.deselect(rows),
             ChangesEvent::Undone(rows) => {
                 let listed = self.only(rows, |_| true);
                 let on_one = self

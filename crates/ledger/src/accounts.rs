@@ -1729,7 +1729,7 @@ mod tests {
                 words: crate::RuleWords::new("no such payee").unwrap(),
                 action: crate::RuleAction::Transfer(Some(everyday)),
             };
-            ledger.create_rule(&to_everyday, true).unwrap();
+            ledger.create_rule(&to_everyday, None).unwrap();
             let kept = (details(&ledger, saver), rows_referring_to(&ledger, saver));
             assert!(
                 rows_referring_to(&ledger, everyday)

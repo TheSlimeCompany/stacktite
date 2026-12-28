@@ -34,14 +34,14 @@ pub use filter::{
 };
 pub use import::{
     AccountImports, ImportId, ImportOutcome, ImportPreview, ImportSource, ImportStart,
-    ImportTarget, ImportTime, LineMatch, LineOutcome, StoredImport, UndoEffect,
+    ImportTarget, ImportTime, LineMatch, LineOutcome, SetCounts, StoredImport, UndoEffect,
 };
 pub use month_ends::{AccountMonthEnds, CurrencyMonthEnds, MonthEndBalances, TotalAtMonthEnd};
 pub use open_failure::OpenFailure;
 pub use review::{Review, ToReview};
 pub use rules::{
-    MAX_RULE_LENGTH, Rule, RuleAction, RuleId, RuleMatches, RuleWords, RuleWordsError, SetBy,
-    StoredRule,
+    MAX_RULE_LENGTH, Rule, RuleAction, RuleId, RuleMatches, RuleToOffer, RuleWords, RuleWordsError,
+    SetBy, StoredRule,
 };
 pub use spending::{
     CashFlow, CategoryMonths, CategorySpending, CurrencyMonths, CurrencySpending, LikelyPairs,
@@ -112,6 +112,8 @@ pub enum Error {
     UnknownRule(RuleId),
     #[error("there is already a rule for {words:?}")]
     DuplicateRule { words: String },
+    #[error("the transactions this rule would set changed after they were counted; check again")]
+    RuleMatchesChanged,
     #[error("there is no transaction with id {0}")]
     UnknownTransaction(TransactionId),
     #[error(
@@ -552,6 +554,7 @@ mod tests {
             Error::DuplicateRule {
                 words: "LANTERN COFFEE".to_owned(),
             },
+            Error::RuleMatchesChanged,
             Error::MovedToDeletedCategory {
                 name: "Groceries".to_owned(),
             },
