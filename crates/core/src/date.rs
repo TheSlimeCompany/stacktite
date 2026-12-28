@@ -1,5 +1,9 @@
 use std::fmt;
 
+const DAYS_IN_A_WEEK: i32 = 7;
+
+const SATURDAY: i32 = 5;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Date {
     year: u16,
@@ -75,6 +79,40 @@ impl Date {
     pub fn day(&self) -> u8 {
         self.day
     }
+
+    pub fn plus_days(self, days: i32) -> Option<Self> {
+        let number = self.day_number().checked_add(days)?;
+        if !(0..=Self::MAX.day_number()).contains(&number) {
+            return None;
+        }
+        let mut year = u16::try_from(number / 366 + 1).ok()?;
+        while days_before_year(year + 1) <= number {
+            year += 1;
+        }
+        let mut left = number - days_before_year(year);
+        let mut month = 1;
+        while left >= i32::from(days_in_month(year, month)) {
+            left -= i32::from(days_in_month(year, month));
+            month += 1;
+        }
+        let day = u8::try_from(left + 1).ok()?;
+        Self::new(year, month, day).ok()
+    }
+
+    pub fn days_until(self, later: Self) -> i32 {
+        later.day_number() - self.day_number()
+    }
+
+    pub fn is_weekend(self) -> bool {
+        self.day_number() % DAYS_IN_A_WEEK >= SATURDAY
+    }
+
+    fn day_number(self) -> i32 {
+        let months: i32 = (1..self.month)
+            .map(|month| i32::from(days_in_month(self.year, month)))
+            .sum();
+        days_before_year(self.year) + months + i32::from(self.day) - 1
+    }
 }
 
 impl fmt::Display for Date {
@@ -91,6 +129,11 @@ impl fmt::Debug for Date {
 
 fn is_leap_year(year: u16) -> bool {
     year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400))
+}
+
+fn days_before_year(year: u16) -> i32 {
+    let years = i32::from(year) - 1;
+    years * 365 + years / 4 - years / 100 + years / 400
 }
 
 fn days_in_month(year: u16, month: u8) -> u8 {
@@ -281,6 +324,59 @@ mod tests {
                 "{bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn counting_on_a_day_at_a_time_visits_every_day_in_order() {
+        for (from, to) in [
+            (date(1899, 12, 25), date(1904, 3, 2)),
+            (date(1999, 12, 25), date(2004, 3, 2)),
+            (Date::MIN, date(5, 1, 1)),
+            (date(9996, 1, 1), Date::MAX),
+        ] {
+            let mut day = from;
+            let mut counted = 0;
+            while day < to {
+                let next = day.plus_days(1).unwrap();
+                let follows = Date::new(day.year, day.month, day.day + 1)
+                    .or_else(|_| Date::new(day.year, day.month + 1, 1))
+                    .or_else(|_| Date::new(day.year + 1, 1, 1))
+                    .unwrap();
+                assert_eq!(next, follows);
+                assert_eq!(next.plus_days(-1), Some(day));
+                counted += 1;
+                assert_eq!(from.plus_days(counted), Some(next));
+                assert_eq!(from.days_until(next), counted);
+                assert_eq!(next.days_until(from), -counted);
+                day = next;
+            }
+            assert_eq!(day, to);
+        }
+    }
+
+    #[test]
+    fn counting_past_either_end_of_the_calendar_gives_no_day() {
+        assert_eq!(Date::MIN.plus_days(-1), None);
+        assert_eq!(Date::MAX.plus_days(1), None);
+        assert_eq!(Date::MIN.plus_days(i32::MIN), None);
+        assert_eq!(Date::MAX.plus_days(i32::MAX), None);
+        let whole = Date::MIN.days_until(Date::MAX);
+        assert_eq!(Date::MIN.plus_days(whole), Some(Date::MAX));
+        assert_eq!(Date::MAX.plus_days(-whole), Some(Date::MIN));
+    }
+
+    #[test]
+    fn saturdays_and_sundays_are_the_weekend() {
+        let friday = date(2026, 12, 11);
+        let weekend: Vec<bool> = (0..9)
+            .map(|days| friday.plus_days(days).unwrap().is_weekend())
+            .collect();
+        assert_eq!(
+            weekend,
+            [false, true, true, false, false, false, false, false, true]
+        );
+        assert!(date(2000, 1, 1).is_weekend());
+        assert!(!date(2024, 2, 29).is_weekend());
     }
 
     #[test]

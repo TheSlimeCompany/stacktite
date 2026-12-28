@@ -644,7 +644,7 @@ fn bank_text(row: &Row<'_>, column: usize) -> rusqlite::Result<String> {
     Ok(comparable(payee))
 }
 
-fn comparable(text: &str) -> String {
+pub(crate) fn comparable(text: &str) -> String {
     single_spaced(&fold(text))
 }
 

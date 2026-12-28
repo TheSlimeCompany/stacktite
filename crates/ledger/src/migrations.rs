@@ -208,6 +208,14 @@ pub(crate) const MIGRATIONS: &[&str] = &[
     CREATE INDEX transactions_rule ON transactions (rule_id) WHERE rule_id IS NOT NULL;
     UPDATE transactions SET set_by = 'hand'
         WHERE category_id IS NOT NULL OR transfer_id IS NOT NULL;",
+    "CREATE TABLE recurring_payments (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id INTEGER NOT NULL REFERENCES accounts (id),
+        payee_text TEXT NOT NULL CHECK (payee_text <> ''),
+        cadence TEXT NOT NULL CHECK (cadence IN ('weekly', 'monthly', 'quarterly', 'yearly')),
+        answer TEXT NOT NULL CHECK (answer IN ('confirmed', 'dismissed')),
+        UNIQUE (account_id, payee_text)
+    ) STRICT;",
 ];
 
 pub(crate) fn user_version(conn: &Connection) -> Result<usize> {
@@ -1290,6 +1298,45 @@ mod tests {
         assert!(set("set_by = 'rule', rule_id = 404").is_err());
         set("set_by = 'rule', rule_id = 1").unwrap();
         assert!(conn.execute("DELETE FROM rules", []).is_err());
+    }
+
+    #[test]
+    fn migration_fourteen_leaves_the_transactions_alone() {
+        let mut conn = version_two_ledger();
+        migrate(&mut conn, &MIGRATIONS[..13]).unwrap();
+        let before = (accounts(&conn), transactions(&conn));
+
+        migrate(&mut conn, &MIGRATIONS[..14]).unwrap();
+
+        assert_eq!((accounts(&conn), transactions(&conn)), before);
+    }
+
+    #[test]
+    fn the_database_refuses_a_second_or_malformed_answer_about_a_recurring_payment() {
+        let conn = current_ledger();
+        insert_account(&conn, 1, "a").unwrap();
+        insert_account(&conn, 2, "b").unwrap();
+        let answer = |values: &str| {
+            conn.execute(
+                &format!(
+                    "INSERT INTO recurring_payments (account_id, payee_text, cadence, answer)
+                     VALUES ({values})"
+                ),
+                [],
+            )
+        };
+        for values in [
+            "404, 'tv', 'monthly', 'confirmed'",
+            "1, '', 'monthly', 'confirmed'",
+            "1, 'tv', 'daily', 'confirmed'",
+            "1, 'tv', 'monthly', 'maybe'",
+        ] {
+            assert!(answer(values).is_err(), "{values}");
+        }
+        answer("1, 'tv', 'monthly', 'confirmed'").unwrap();
+        assert!(answer("1, 'tv', 'yearly', 'dismissed'").is_err());
+        answer("2, 'tv', 'monthly', 'dismissed'").unwrap();
+        assert!(conn.execute("DELETE FROM accounts", []).is_err());
     }
 
     #[test]

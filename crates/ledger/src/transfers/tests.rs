@@ -64,6 +64,7 @@ pub(crate) fn everything(ledger: &Ledger) -> Vec<Vec<Value>> {
                 "categories",
                 "dismissed_transfers",
                 "imports",
+                "recurring_payments",
                 "rules",
                 "transactions",
                 "transfers",
