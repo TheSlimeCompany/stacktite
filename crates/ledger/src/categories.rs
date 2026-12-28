@@ -37,8 +37,8 @@ pub struct CategoryRows {
     pub rules: usize,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DeletedCategory {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CategoryUse {
     pub transactions: usize,
     pub rules: usize,
 }
@@ -77,6 +77,13 @@ impl Ledger {
                 })
             })?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub fn category_use(&self, id: CategoryId) -> Result<(Revision, CategoryUse)> {
+        self.read_with_revision(|conn: &Connection| {
+            category_name(conn, id)?;
+            count_use(conn, id)
         })
     }
 
@@ -143,12 +150,10 @@ impl Ledger {
             if delete_if_unused(tx, id)? {
                 return Ok(());
             }
-            let (transactions, rules) = tx.query_row(
-                "SELECT (SELECT count(*) FROM transactions WHERE category_id = ?1),
-                        (SELECT count(*) FROM rules WHERE category_id = ?1)",
-                [id.0],
-                |row| Ok((count(row, 0)?, count(row, 1)?)),
-            )?;
+            let CategoryUse {
+                transactions,
+                rules,
+            } = count_use(tx, id)?;
             Err(Error::CategoryInUse {
                 name,
                 transactions,
@@ -161,7 +166,8 @@ impl Ledger {
         &self,
         id: CategoryId,
         to: Option<CategoryId>,
-    ) -> Result<DeletedCategory> {
+        counted: CategoryUse,
+    ) -> Result<()> {
         self.write(|tx| {
             let name = category_name(tx, id)?;
             if let Some(to) = to {
@@ -170,31 +176,29 @@ impl Ledger {
             if to == Some(id) {
                 return Err(Error::MovedToDeletedCategory { name });
             }
-            let (transactions, rules) = match to {
-                Some(to) => (
-                    tx.execute(
-                        "UPDATE transactions SET category_id = ?2 WHERE category_id = ?1",
-                        [id.0, to.0],
-                    )?,
-                    tx.execute(
-                        "UPDATE rules SET category_id = ?2 WHERE category_id = ?1",
-                        [id.0, to.0],
-                    )?,
-                ),
-                None => (
+            if count_use(tx, id)? != counted {
+                return Err(Error::CategoryUseChanged);
+            }
+            match to {
+                Some(to) => {
+                    for table in ["transactions", "rules"] {
+                        tx.execute(
+                            &format!("UPDATE {table} SET category_id = ?2 WHERE category_id = ?1"),
+                            [id.0, to.0],
+                        )?;
+                    }
+                }
+                None => {
                     tx.execute(
                         "UPDATE transactions SET category_id = NULL, set_by = NULL, rule_id = NULL
                          WHERE category_id = ?1",
                         [id.0],
-                    )?,
-                    tx.execute("DELETE FROM rules WHERE category_id = ?1", [id.0])?,
-                ),
-            };
+                    )?;
+                    tx.execute("DELETE FROM rules WHERE category_id = ?1", [id.0])?;
+                }
+            }
             tx.execute("DELETE FROM categories WHERE id = ?1", [id.0])?;
-            Ok(DeletedCategory {
-                transactions,
-                rules,
-            })
+            Ok(())
         })
     }
 
@@ -272,6 +276,20 @@ fn transactions_in(tx: &Transaction<'_>, category: CategoryId) -> Result<BTreeSe
 fn count(row: &Row<'_>, column: usize) -> rusqlite::Result<usize> {
     let count: i64 = row.get(column)?;
     Ok(usize::try_from(count).unwrap_or(usize::MAX))
+}
+
+fn count_use(conn: &Connection, id: CategoryId) -> Result<CategoryUse> {
+    Ok(conn.query_row(
+        "SELECT (SELECT count(*) FROM transactions WHERE category_id = ?1),
+                (SELECT count(*) FROM rules WHERE category_id = ?1)",
+        [id.0],
+        |row| {
+            Ok(CategoryUse {
+                transactions: count(row, 0)?,
+                rules: count(row, 1)?,
+            })
+        },
+    )?)
 }
 
 pub(crate) fn users(transactions: usize, rules: usize) -> String {
@@ -916,21 +934,45 @@ mod tests {
             ledger.set_category(&ids[..2], Some(groceries)).unwrap();
             let commits = ledger.revision().unwrap().own_commits;
 
-            let moved = ledger.delete_category_moving_rows(groceries, to).unwrap();
-
+            let (_, counted) = ledger.category_use(groceries).unwrap();
             assert_eq!(
-                moved,
-                DeletedCategory {
+                counted,
+                CategoryUse {
                     transactions: 2,
                     rules: 0
                 }
             );
+
+            ledger
+                .delete_category_moving_rows(groceries, to, counted)
+                .unwrap();
+
             assert_eq!(ledger.revision().unwrap().own_commits, commits + 1);
             assert_eq!(category_of(&ledger, ids[0]), to);
             assert_eq!(category_of(&ledger, ids[1]), to);
             assert_eq!(category_of(&ledger, ids[2]), None);
             assert!(!listed(&ledger).iter().any(|(n, _)| n == "Groceries"));
         }
+    }
+
+    #[test]
+    fn a_category_is_deleted_only_with_what_was_counted() {
+        let ledger = Ledger::open_in_memory().unwrap();
+        let account = account(&ledger);
+        let ids = transactions(&ledger, account, 2);
+        let groceries = id_of(&ledger, "Groceries");
+        let (_, counted) = ledger.category_use(groceries).unwrap();
+        assert_eq!(counted, CategoryUse::default());
+        ledger.set_category(&ids, Some(groceries)).unwrap();
+
+        let err = ledger
+            .delete_category_moving_rows(groceries, None, counted)
+            .unwrap_err();
+
+        assert!(matches!(err, Error::CategoryUseChanged), "{err:?}");
+        assert_eq!(category_of(&ledger, ids[0]), Some(groceries));
+        let err = ledger.category_use(CategoryId(404)).unwrap_err();
+        assert!(matches!(err, Error::UnknownCategory(_)), "{err:?}");
     }
 
     #[test]
@@ -943,17 +985,15 @@ mod tests {
         ledger.set_category(&ids, Some(groceries)).unwrap();
 
         let err = ledger
-            .delete_category_moving_rows(groceries, Some(groceries))
+            .delete_category_moving_rows(groceries, Some(groceries), CategoryUse::default())
             .unwrap_err();
         assert!(
             matches!(&err, Error::MovedToDeletedCategory { name } if name == "Groceries"),
             "{err:?}"
         );
         for result in [
-            ledger
-                .delete_category_moving_rows(groceries, Some(missing))
-                .map(drop),
-            ledger.delete_category_moving_rows(missing, None).map(drop),
+            ledger.delete_category_moving_rows(groceries, Some(missing), CategoryUse::default()),
+            ledger.delete_category_moving_rows(missing, None, CategoryUse::default()),
             ledger
                 .move_category_rows(groceries, Some(missing))
                 .map(drop),

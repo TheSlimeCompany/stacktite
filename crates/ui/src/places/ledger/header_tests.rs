@@ -675,10 +675,10 @@ fn a_filter_whose_account_or_category_is_deleted_elsewhere_lets_it_go() {
         let filter = into_groceries(&shown.open.ledger).filter;
         shown.in_view(cx, |view, _, cx| view.set_filter(filter, cx));
         shown.until_line(cx, "3 rows · \u{2212}£76.63").await;
-        shown
-            .open
-            .ledger
-            .delete_category_moving_rows(groceries, None)
+        let ledger = &shown.open.ledger;
+        let (_, counted) = ledger.category_use(groceries).unwrap();
+        ledger
+            .delete_category_moving_rows(groceries, None, counted)
             .unwrap();
         shown.until_line(cx, "5 rows").await;
         assert_eq!(
@@ -694,10 +694,10 @@ fn a_category_deleted_while_it_is_open_says_so() {
         let groceries = named(&shown.open.ledger, "Groceries");
         let shown = shown.drill(into_groceries(&shown.open.ledger), cx);
         shown.until(cx, |view| loaded(view).is_some()).await;
-        shown
-            .open
-            .ledger
-            .delete_category_moving_rows(groceries, None)
+        let ledger = &shown.open.ledger;
+        let (_, counted) = ledger.category_use(groceries).unwrap();
+        ledger
+            .delete_category_moving_rows(groceries, None, counted)
             .unwrap();
         shown
             .until(cx, |view| matches!(view.load, Load::Gone(Gone::Category)))
