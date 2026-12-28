@@ -24,6 +24,7 @@ pub enum Icon {
     Transfer,
     Rule,
     Search,
+    Tag,
     WindowClose,
     WindowMinimise,
     WindowMaximise,
@@ -31,7 +32,7 @@ pub enum Icon {
 
 impl Icon {
     #[cfg(test)]
-    const ALL: [Icon; 25] = [
+    const ALL: [Icon; 26] = [
         Icon::Mark,
         Icon::Home,
         Icon::Ledger,
@@ -54,6 +55,7 @@ impl Icon {
         Icon::Transfer,
         Icon::Rule,
         Icon::Search,
+        Icon::Tag,
         Icon::WindowClose,
         Icon::WindowMinimise,
         Icon::WindowMaximise,
@@ -83,6 +85,7 @@ impl Icon {
             Icon::Transfer => include_bytes!("../assets/icons/transfer.svg"),
             Icon::Rule => include_bytes!("../assets/icons/rule.svg"),
             Icon::Search => include_bytes!("../assets/icons/search.svg"),
+            Icon::Tag => include_bytes!("../assets/icons/tag.svg"),
             Icon::WindowClose => include_bytes!("../assets/icons/window-close.svg"),
             Icon::WindowMinimise => include_bytes!("../assets/icons/window-minimise.svg"),
             Icon::WindowMaximise => include_bytes!("../assets/icons/window-maximise.svg"),

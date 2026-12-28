@@ -158,7 +158,7 @@ pub fn validate(fields: Fields<'_>) -> Result<Account, Errors> {
     }
 }
 
-fn read_currency(text: &str) -> Result<Currency, String> {
+pub(crate) fn read_currency(text: &str) -> Result<Currency, String> {
     let text = text.trim();
     Currency::new(text).map_err(|error| match error {
         CurrencyError::Malformed(_) => "Use a three-letter currency code, such as GBP.".to_owned(),

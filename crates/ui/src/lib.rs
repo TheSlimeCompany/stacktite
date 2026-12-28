@@ -3,6 +3,7 @@
 pub mod button;
 pub mod category_combobox;
 pub mod changes;
+mod check_box;
 pub mod dialog;
 pub mod empty_state;
 mod focus;
@@ -196,6 +197,7 @@ pub fn bind_all_keys(cx: &mut App) {
     places::accounts::bind_keys(cx);
     sidebar::bind_keys(cx);
     dialog::bind_keys(cx);
+    settings::bind_keys(cx);
     import_sheet::bind_keys(cx);
     review::bind_keys(cx);
     rule_offer::bind_keys(cx);
@@ -326,6 +328,9 @@ impl Shell {
 
     fn focus_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let outdated = self.watch.read(cx).is_outdated();
+        if let Some(settings) = self.settings.clone().filter(|_| !outdated) {
+            return settings.update(cx, |settings, cx| settings.focus_lost(window, cx));
+        }
         match self.review.clone().filter(|_| !outdated) {
             Some(review) => review.update(cx, |review, cx| review.focus_lost(window, cx)),
             None => window.focus(&self.focus, cx),
@@ -410,8 +415,8 @@ impl Shell {
             return;
         }
         self.focus_before_settings = window.focused(cx);
-        let watch = self.watch.clone();
-        let settings = cx.new(|cx| Settings::new(watch, window, cx));
+        let (watch, changes) = (self.watch.clone(), self.changes.clone());
+        let settings = cx.new(|cx| Settings::new(watch, changes, window, cx));
         cx.subscribe_in(&settings, window, |shell, _, event, window, cx| {
             if *event == SettingsEvent::Closed {
                 shell.settings = None;

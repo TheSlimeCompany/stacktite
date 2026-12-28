@@ -739,7 +739,7 @@ fn opening_balance(
         .child(help(about))
 }
 
-fn label(text: &'static str) -> impl IntoElement {
+pub(crate) fn label(text: &'static str) -> impl IntoElement {
     div()
         .text_size(theme::TEXT_META)
         .line_height(theme::LEADING_LABEL)
@@ -747,15 +747,15 @@ fn label(text: &'static str) -> impl IntoElement {
         .child(text)
 }
 
-fn help(text: &'static str) -> impl IntoElement {
+pub(crate) fn help(text: impl Into<SharedString>) -> impl IntoElement {
     div()
         .text_size(theme::TEXT_META)
         .line_height(theme::LEADING_LABEL)
         .text_color(theme::COLOR_MUTED)
-        .child(text)
+        .child(text.into())
 }
 
-fn labelled(text: &'static str, control: impl IntoElement) -> impl IntoElement {
+pub(crate) fn labelled(text: &'static str, control: impl IntoElement) -> impl IntoElement {
     div()
         .flex()
         .flex_col()
@@ -764,7 +764,11 @@ fn labelled(text: &'static str, control: impl IntoElement) -> impl IntoElement {
         .child(control)
 }
 
-fn field(text: &'static str, input: Entity<TextInput>, error: &Option<String>) -> impl IntoElement {
+pub(crate) fn field(
+    text: &'static str,
+    input: Entity<TextInput>,
+    error: &Option<String>,
+) -> impl IntoElement {
     div()
         .flex()
         .flex_col()
@@ -774,7 +778,10 @@ fn field(text: &'static str, input: Entity<TextInput>, error: &Option<String>) -
         .children(error.clone().map(error_line))
 }
 
-fn mark_invalid<const N: usize>(fields: [(&Entity<TextInput>, &Option<String>); N], cx: &mut App) {
+pub(crate) fn mark_invalid<const N: usize>(
+    fields: [(&Entity<TextInput>, &Option<String>); N],
+    cx: &mut App,
+) {
     for (input, error) in fields {
         let invalid = error.is_some();
         input.update(cx, |input, cx| {

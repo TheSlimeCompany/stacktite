@@ -1,8 +1,9 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, BoxShadow, ElementId, FocusHandle, Hsla, IntoElement, KeyBinding, MouseButton,
-    RenderOnce, Rgba, SharedString, Window, actions, div, point, prelude::*, px,
+    AnyElement, App, BoxShadow, Div, ElementId, FocusHandle, Hsla, IntoElement, KeyBinding,
+    MouseButton, RenderOnce, Rgba, SharedString, Stateful, Window, actions, div, point, prelude::*,
+    px,
 };
 
 use crate::focus;
@@ -344,6 +345,27 @@ pub(crate) fn text(
         .on_action(move |_: &Press, window, cx| on_key(window, cx))
         .child(label.into())
         .into_any_element()
+}
+
+pub(crate) fn link(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    focus: &FocusHandle,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .key_context(KEY_CONTEXT)
+        .track_focus(focus::control(focus, false))
+        .flex_none()
+        .px(theme::SPACING_1)
+        .mx(-theme::SPACING_1)
+        .py(theme::SPACING_0_5)
+        .rounded(theme::RADIUS_SM)
+        .cursor_pointer()
+        .text_color(theme::COLOR_ACCENT_TEXT)
+        .hover(|style| style.text_color(theme::COLOR_INK))
+        .focus_visible(|style| style.shadow(vec![ring(theme::COLOR_ACCENT_TEXT, 2., true)]))
+        .child(label.into())
 }
 
 const CLEAR: gpui::Pixels = px(18.);

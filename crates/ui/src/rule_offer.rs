@@ -19,6 +19,7 @@ use crate::places::NOT_TYPING;
 use crate::places::ledger::editing::UndoLastChange;
 use crate::watch::{Freshness, LedgerWatch};
 use form::Form;
+pub(crate) use form::refusal as words_refusal;
 pub(crate) use strip::{foot, made};
 
 const FORM_CONTEXT: &str = "RuleForm";

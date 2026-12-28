@@ -21,6 +21,8 @@ pub enum What {
     MarkedTransfer,
     NotTransfer,
     RuleMade(SharedString),
+    RuleEdited,
+    RuleDeleted,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +52,8 @@ impl Done {
             What::MarkedTransfer => "marked as transfers".into(),
             What::NotTransfer if one => "is not a transfer".into(),
             What::NotTransfer => "are not transfers".into(),
+            What::RuleEdited => "rule changed".into(),
+            What::RuleDeleted => "rule deleted".into(),
             What::RuleMade(name) if changed == 0 => {
                 return Done {
                     rows: "Rule made".into(),
@@ -134,6 +138,11 @@ impl Changes {
         self.last.as_ref().map(|last| &last.done)
     }
 
+    pub fn last_rule_change(&self) -> Option<&Done> {
+        let last = self.last.as_ref()?;
+        matches!(last.what, What::RuleEdited | What::RuleDeleted).then_some(&last.done)
+    }
+
     pub fn problem(&self) -> Option<&SharedString> {
         self.problem.as_ref()
     }
@@ -155,6 +164,24 @@ impl Changes {
             let make = Box::new(make);
             self.request(Request::Make(Wanted { rows, deed, make }), cx);
         }
+    }
+
+    pub fn change_rule(
+        &mut self,
+        words: SharedString,
+        what: What,
+        make: impl FnOnce(&Ledger) -> Result<Change> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let wanted = Wanted {
+            rows: Vec::new(),
+            deed: Deed {
+                row: Some(words),
+                what,
+            },
+            make: Box::new(move |ledger, _| make(ledger)),
+        };
+        self.request(Request::Make(wanted), cx);
     }
 
     pub fn undo(&mut self, cx: &mut Context<Self>) {
