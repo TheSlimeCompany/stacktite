@@ -2,8 +2,8 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, FocusHandle, IntoElement, MouseButton, Pixels,
-    SharedString, Stateful, Window, div, prelude::*, px, uniform_list,
+    AnyElement, App, ClickEvent, Context, Div, IntoElement, MouseButton, Pixels, SharedString,
+    Stateful, Window, div, prelude::*, px, uniform_list,
 };
 
 use super::list::Entry;
@@ -24,7 +24,7 @@ use crate::places::ledger::DATE_COLUMN;
 use crate::places::ledger::editing::UndoLastChange;
 use crate::popover::{self, ring};
 use crate::rule_offer;
-use crate::sheet::{self, focus_ring};
+use crate::sheet;
 use crate::swatch;
 use crate::theme;
 use crate::transfer_menu::Direction;
@@ -308,7 +308,7 @@ impl ReviewSheet {
                 .text_size(theme::TEXT_LABEL)
                 .child(div().text_color(theme::COLOR_MUTED).child(line))
                 .child(
-                    link_button(&self.widen_focus, link)
+                    button::link("review-widen", link, &self.widen_focus)
                         .on_click(click)
                         .on_action(press),
                 ),
@@ -541,21 +541,4 @@ fn render_pair(
         .child(two_lines(&pair.description, &pair.detail))
         .child(amount(&pair.amount))
         .child(field)
-}
-
-fn link_button(focus: &FocusHandle, label: SharedString) -> Stateful<Div> {
-    div()
-        .id("review-widen")
-        .key_context(button::KEY_CONTEXT)
-        .track_focus(focus::control(focus, false))
-        .flex_none()
-        .px(theme::SPACING_1)
-        .mx(-theme::SPACING_1)
-        .py(theme::SPACING_0_5)
-        .rounded(theme::RADIUS_SM)
-        .cursor_pointer()
-        .text_color(theme::COLOR_ACCENT_TEXT)
-        .hover(|style| style.text_color(theme::COLOR_INK))
-        .focus_visible(|style| style.shadow(vec![focus_ring()]))
-        .child(label)
 }

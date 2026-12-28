@@ -1,6 +1,6 @@
 use gpui::{
-    App, Context, Div, Entity, FocusHandle, Focusable, IntoElement, Pixels, SharedString,
-    Subscription, Window, div, prelude::*, px,
+    App, Context, Div, Entity, FocusHandle, Focusable, Pixels, SharedString, Subscription, Window,
+    div, prelude::*, px,
 };
 use stacktite_ledger::{
     CategoryId, MAX_RULE_LENGTH, Rule, RuleAction, RuleMatches, RuleWords, RuleWordsError,
@@ -8,20 +8,14 @@ use stacktite_ledger::{
 
 use super::strip::{Look, earlier_rows, ground, press, small_button};
 use super::{FORM_CONTEXT, MAKE_EDITED_KEY, Offer, RuleOffer};
-use crate::button;
 use crate::category_combobox::{CategoryCombobox, CategoryComboboxEvent, FieldSize};
-use crate::focus;
-use crate::icon::Icon;
+use crate::check_box::check_box;
 use crate::input::{TextInput, TextInputEvent};
 use crate::money;
 use crate::places::ledger::editing::UndoLastChange;
-use crate::popover::ring;
-use crate::sheet::focus_ring;
 use crate::theme;
 
 const LABEL_COLUMN: Pixels = px(140.);
-const BOX: Pixels = px(14.);
-const TICK: Pixels = px(10.);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Count {
@@ -248,7 +242,7 @@ impl RuleOffer {
     }
 }
 
-fn refusal(error: RuleWordsError) -> SharedString {
+pub(crate) fn refusal(error: RuleWordsError) -> SharedString {
     match error {
         RuleWordsError::Empty => "Type the words to look for".into(),
         RuleWordsError::TooLong { length } => {
@@ -288,7 +282,14 @@ pub(super) fn render(view: &Entity<RuleOffer>, offer: &Offer, form: &Form) -> Di
     let earlier = match form.count {
         Count::Known(_, matches) if matches.to_set > 0 => {
             let label = earlier_label(matches, offer.just_set.len());
-            Some(check_box(view, form, label))
+            let toggle = press(view, RuleOffer::toggle_earlier);
+            Some(check_box(
+                "rule-earlier",
+                form.set_earlier,
+                label,
+                &form.earlier_focus,
+                move |window, cx| toggle(window, cx),
+            ))
         }
         _ => None,
     };
@@ -342,47 +343,6 @@ pub(super) fn render(view: &Entity<RuleOffer>, offer: &Offer, form: &Form) -> Di
                     &form.make_focus,
                     press(view, RuleOffer::make),
                 )),
-        )
-}
-
-fn check_box(view: &Entity<RuleOffer>, form: &Form, label: SharedString) -> impl IntoElement {
-    let toggle = press(view, RuleOffer::toggle_earlier);
-    let on_key = toggle.clone();
-    let mark = div()
-        .size(BOX)
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(theme::RADIUS_SM);
-    let mark = if form.set_earlier {
-        mark.bg(theme::COLOR_ACCENT)
-            .child(Icon::Check.render(TICK, theme::COLOR_ON_ACCENT))
-    } else {
-        mark.shadow(vec![ring(theme::COLOR_INDICATOR, 1.5, true)])
-    };
-    div()
-        .id("rule-earlier")
-        .key_context(button::KEY_CONTEXT)
-        .track_focus(focus::control(&form.earlier_focus, false))
-        .min_w_0()
-        .flex()
-        .items_center()
-        .gap(theme::SPACING_2)
-        .px(theme::SPACING_1)
-        .mx(-theme::SPACING_1)
-        .rounded(theme::RADIUS_SM)
-        .cursor_pointer()
-        .focus_visible(|style| style.shadow(vec![focus_ring()]))
-        .on_click(move |_, window, cx| toggle(window, cx))
-        .on_action(move |_: &button::Press, window, cx| on_key(window, cx))
-        .child(mark)
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_color(theme::COLOR_INK_2)
-                .child(label),
         )
 }
 

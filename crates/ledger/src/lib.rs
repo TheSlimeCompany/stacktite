@@ -24,9 +24,7 @@ pub use accounts::{
 };
 pub use app_settings::{ChosenPeriod, LedgerPeriod};
 pub use backup::ExistingFile;
-pub use categories::{
-    CategoryId, CategoryRows, DeletedCategory, StoredCategory, same_category_name,
-};
+pub use categories::{CategoryId, CategoryRows, CategoryUse, StoredCategory, same_category_name};
 pub use changes::Change;
 pub use filter::{
     CategoryFilter, Flow, MAX_SEARCH_LENGTH, Period, PeriodEndsBeforeItStarts, Search,
@@ -40,8 +38,8 @@ pub use month_ends::{AccountMonthEnds, CurrencyMonthEnds, MonthEndBalances, Tota
 pub use open_failure::OpenFailure;
 pub use review::{Review, ToReview};
 pub use rules::{
-    MAX_RULE_LENGTH, Rule, RuleAction, RuleId, RuleMatches, RuleToOffer, RuleWords, RuleWordsError,
-    SetBy, StoredRule,
+    MAX_RULE_LENGTH, Rule, RuleAction, RuleEdit, RuleId, RuleMatches, RuleToOffer, RuleWords,
+    RuleWordsError, SetBy, StoredRule,
 };
 pub use spending::{
     CashFlow, CategoryMonths, CategorySpending, CurrencyMonths, CurrencySpending, LikelyPairs,
@@ -108,6 +106,8 @@ pub enum Error {
     },
     #[error("the category {name:?} is being deleted, so its transactions can't be moved to it")]
     MovedToDeletedCategory { name: String },
+    #[error("the category's transactions or rules changed after they were counted; check again")]
+    CategoryUseChanged,
     #[error("there is no rule with id {0}")]
     UnknownRule(RuleId),
     #[error("there is already a rule for {words:?}")]

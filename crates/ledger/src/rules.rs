@@ -1,3 +1,4 @@
+mod edit;
 mod offer;
 
 use std::cmp::Reverse;
@@ -14,6 +15,7 @@ use crate::filter::fold;
 use crate::transfers::{delete_transfer, insert_transfer, name_account};
 use crate::{AccountId, CategoryId, Change, Error, Ledger, Result, Revision, TransactionId};
 
+pub use edit::RuleEdit;
 pub use offer::RuleToOffer;
 
 pub const MAX_RULE_LENGTH: usize = 200;

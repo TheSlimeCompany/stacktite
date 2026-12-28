@@ -803,11 +803,12 @@ fn a_category_a_rule_uses_goes_only_with_a_word_on_its_rules() {
     };
     assert_eq!((counts(other), counts(bills)), ((2, 1), (0, 0)));
 
-    let gone = ledger
-        .delete_category_moving_rows(other, Some(bills))
+    let (_, counted) = ledger.category_use(other).unwrap();
+    assert_eq!((counted.transactions, counted.rules), (2, 1));
+    ledger
+        .delete_category_moving_rows(other, Some(bills), counted)
         .unwrap();
 
-    assert_eq!((gone.transactions, gone.rules), (2, 1));
     let (_, rules) = ledger.list_rules().unwrap();
     assert_eq!(rules[0].rule.action, RuleAction::Category(bills));
     assert_eq!(rules[0].transactions, 2);
@@ -815,9 +816,12 @@ fn a_category_a_rule_uses_goes_only_with_a_word_on_its_rules() {
     assert_eq!(moved.category, Some(bills));
     assert_eq!(moved.set_by, Some(SetBy::Rule(Some(rule))));
 
-    let gone = ledger.delete_category_moving_rows(bills, None).unwrap();
+    let (_, counted) = ledger.category_use(bills).unwrap();
+    assert_eq!((counted.transactions, counted.rules), (2, 1));
+    ledger
+        .delete_category_moving_rows(bills, None, counted)
+        .unwrap();
 
-    assert_eq!((gone.transactions, gone.rules), (2, 1));
     assert!(ledger.list_rules().unwrap().1.is_empty());
     assert!(
         rows(&ledger)

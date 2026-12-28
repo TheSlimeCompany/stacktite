@@ -230,6 +230,11 @@ impl TextInput {
         self
     }
 
+    pub(crate) fn all_selected(mut self) -> Self {
+        self.state.select_all();
+        self
+    }
+
     pub fn text(&self) -> &str {
         self.state.text()
     }

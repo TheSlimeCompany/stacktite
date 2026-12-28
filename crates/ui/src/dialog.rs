@@ -1,13 +1,13 @@
 // https://app.paper.design/file/01M9KXSZTZJCSFPMXKHQN434RN/p-1-0/aKU1
 
 use gpui::{
-    App, BoxShadow, Context, Div, ElementId, EventEmitter, FocusHandle, IntoElement, KeyBinding,
-    Pixels, SharedString, Stateful, Window, actions, div, point, prelude::*, px, rgba,
+    AnyView, App, BoxShadow, Context, Div, ElementId, EventEmitter, FocusHandle, IntoElement,
+    KeyBinding, Pixels, SharedString, Stateful, Window, actions, div, point, prelude::*, px, rgba,
 };
 
 use crate::button::Button;
 use crate::focus;
-use crate::places::accounts::error_line;
+use crate::places::accounts::{error_line, labelled};
 use crate::theme;
 use crate::window_frame;
 use crate::{FocusNext, FocusPrevious};
@@ -112,12 +112,20 @@ pub enum ConfirmEvent {
     Cancelled,
 }
 
+#[derive(Clone)]
+pub struct Field {
+    pub label: &'static str,
+    pub control: AnyView,
+    pub focus: FocusHandle,
+}
+
 pub struct ConfirmDialog {
     question: Question,
     action: SharedString,
     working: SharedString,
     busy: bool,
     error: Option<SharedString>,
+    field: Option<Field>,
     focus: FocusHandle,
     cancel_focus: FocusHandle,
     action_focus: FocusHandle,
@@ -141,14 +149,25 @@ impl ConfirmDialog {
             working: working.into(),
             busy: false,
             error: None,
+            field: None,
             focus: cx.focus_handle(),
             cancel_focus,
             action_focus: cx.focus_handle(),
         }
     }
 
+    pub fn set_field(&mut self, field: Option<Field>, cx: &mut Context<Self>) {
+        self.field = field;
+        cx.notify();
+    }
+
     pub fn is_busy(&self) -> bool {
         self.busy
+    }
+
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn question(&self) -> &Question {
+        &self.question
     }
 
     pub fn set_question(&mut self, question: Question, cx: &mut Context<Self>) {
@@ -185,7 +204,9 @@ impl ConfirmDialog {
 
     fn move_focus(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.busy {
-            let order = [self.cancel_focus.clone(), self.action_focus.clone()];
+            let field = self.field.iter().map(|field| field.focus.clone());
+            let buttons = [self.cancel_focus.clone(), self.action_focus.clone()];
+            let order: Vec<_> = field.chain(buttons).collect();
             move_focus(&order, forward, window, cx);
         }
     }
@@ -230,6 +251,10 @@ impl Render for ConfirmDialog {
                             .map(|error| div().pt(theme::SPACING_1).child(error_line(error))),
                     ),
             )
+            .children(self.field.as_ref().map(|field| {
+                let control = div().flex().child(field.control.clone());
+                labelled(field.label, control)
+            }))
             .child(
                 div()
                     .flex()
