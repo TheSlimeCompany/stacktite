@@ -312,6 +312,122 @@ fn a_name_not_being_edited_follows_the_ledger_and_a_deleted_category_closes_its_
     });
 }
 
+fn kind(ledger: &Ledger, name: &str) -> CategoryKind {
+    let id = named(ledger, name);
+    let (_, categories) = ledger.list_categories().unwrap();
+    let mut categories = categories.into_iter();
+    categories.find(|stored| stored.id == id).unwrap().kind
+}
+
+fn kind_shown(page: &CategoriesPage, cx: &App) -> Option<(CategoryKind, String)> {
+    match &page.edit {
+        Some(Edit::Name(dialog)) => {
+            let dialog = dialog.read(cx);
+            Some((dialog.kind, dialog.about_kind().to_string()))
+        }
+        _ => None,
+    }
+}
+
+#[test]
+fn a_category_with_a_target_goes_to_income_and_back_from_the_keyboard() {
+    let ledger = synthetic();
+    let gbp = Currency::new("GBP").unwrap();
+    ledger
+        .set_category_target(
+            named(&ledger, "Bills"),
+            Some(MonthlyTarget::new(Money::from_minor(9_000, gbp)).unwrap()),
+        )
+        .unwrap();
+    showing(ledger, async |shown, cx| {
+        let ledger = shown.open.ledger.clone();
+        shown.press("enter", cx);
+        let (before, about) = shown.read(cx, kind_shown).unwrap();
+        assert_eq!(before, CategoryKind::Spending);
+        assert!(!about.contains("target"));
+
+        shown.press("tab right", cx);
+        let (chosen, about) = shown.read(cx, kind_shown).unwrap();
+        assert_eq!(chosen, CategoryKind::Income);
+        assert!(about.contains("Its target of £90.00 is kept"), "{about}");
+        assert_eq!(kind(&ledger, "Bills"), CategoryKind::Spending);
+
+        shown.press("enter", cx);
+        until_kind(&shown, cx, "Bills", CategoryKind::Income).await;
+        assert_eq!(shown.at(cx).as_deref(), Some("Bills"));
+        assert_eq!(target(&ledger, "Bills").as_deref(), Some("£90.00"));
+
+        shown.press("enter tab left enter", cx);
+        until_kind(&shown, cx, "Bills", CategoryKind::Spending).await;
+        assert_eq!(target(&ledger, "Bills").as_deref(), Some("£90.00"));
+    });
+}
+
+async fn until_kind(shown: &Shown, cx: &mut AsyncApp, name: &str, wanted: CategoryKind) {
+    let id = named(&shown.open.ledger, name);
+    shown
+        .until(cx, "the stored kind", |page, _| {
+            let row = page.shape().unwrap().category(id).unwrap();
+            page.edit.is_none() && row.stored.kind == wanted
+        })
+        .await;
+    assert_eq!(kind(&shown.open.ledger, name), wanted);
+}
+
+#[test]
+fn a_new_category_starts_as_spending_and_can_be_made_as_income() {
+    showing(synthetic(), async |shown, cx| {
+        shown.press("shift-tab enter", cx);
+        let (before, _) = shown.read(cx, kind_shown).unwrap();
+        assert_eq!(before, CategoryKind::Spending);
+        shown.type_over("Salary", cx);
+        shown.press("tab right enter", cx);
+        shown
+            .until(cx, "the new row", |page, _| {
+                page.edit.is_none() && page.category_ids().len() == 10
+            })
+            .await;
+        assert_eq!(shown.at(cx).as_deref(), Some("Salary"));
+        assert_eq!(kind(&shown.open.ledger, "Salary"), CategoryKind::Income);
+        let hints = shown.in_window(cx, |page, window, _| page.hints(window));
+        assert!(!hints.iter().any(|(key, _)| *key == "T"));
+    });
+}
+
+#[test]
+fn a_kind_follows_the_ledger_until_it_is_changed_and_a_half_typed_name_stays() {
+    showing(synthetic(), async |shown, cx| {
+        let ledger = shown.open.ledger.clone();
+        let bills = named(&ledger, "Bills");
+        shown.press("enter", cx);
+        shown.type_over("Half typed", cx);
+        ledger
+            .set_category_kind(bills, CategoryKind::Income)
+            .unwrap();
+        shown
+            .until(cx, "the kind", |page, cx| {
+                kind_shown(page, cx).unwrap().0 == CategoryKind::Income
+            })
+            .await;
+
+        shown.press("tab left", cx);
+        let renamed = stacktite_core::CategoryName::new("Utilities").unwrap();
+        ledger.rename_category(bills, &renamed).unwrap();
+        shown
+            .until(cx, "the new name", |page, _| {
+                page.shape().unwrap().category_name(bills) == "Utilities"
+            })
+            .await;
+        shown.read(cx, |page, cx| {
+            assert_eq!(kind_shown(page, cx).unwrap().0, CategoryKind::Spending);
+            let Some(Edit::Name(dialog)) = &page.edit else {
+                panic!("the dialog closed");
+            };
+            assert_eq!(dialog.read(cx).name.read(cx).text(), "Half typed");
+        });
+    });
+}
+
 #[test]
 fn a_target_is_set_changed_and_removed_in_its_row() {
     showing(synthetic(), async |shown, cx| {
@@ -370,10 +486,10 @@ fn a_target_is_offered_in_the_newest_accounts_currency_and_never_for_income() {
     let ledger = synthetic();
     account_in(&ledger, "Kuwait", "KWD");
     let interest = ledger
-        .create_category(&stacktite_core::CategoryName::new("Interest").unwrap())
-        .unwrap();
-    ledger
-        .set_category_kind(interest.id, CategoryKind::Income)
+        .create_category(
+            &stacktite_core::CategoryName::new("Interest").unwrap(),
+            CategoryKind::Income,
+        )
         .unwrap();
     showing(ledger, async move |shown, cx| {
         let ledger = shown.open.ledger.clone();
@@ -479,7 +595,7 @@ fn escape_from_the_question_goes_back_to_the_dialog_it_came_from() {
     showing(synthetic(), async |shown, cx| {
         shown.press("enter", cx);
         shown.type_over("Half typed", cx);
-        shown.press("tab enter", cx);
+        shown.press("tab tab enter", cx);
         shown
             .until(cx, "the question", |page, _| page.delete.is_some())
             .await;
@@ -713,7 +829,7 @@ fn deleting_the_last_rule_gives_the_focus_to_the_categories() {
 #[test]
 fn leaving_the_dialog_takes_back_a_question_still_being_counted() {
     showing(synthetic(), async |shown, cx| {
-        shown.press("enter tab enter escape", cx);
+        shown.press("enter tab tab enter escape", cx);
         for _ in 0..20 {
             let wait = Duration::from_millis(5);
             cx.background_executor().timer(wait).await;

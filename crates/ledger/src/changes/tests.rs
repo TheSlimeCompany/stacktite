@@ -1,4 +1,4 @@
-use stacktite_core::{CategoryName, Currency, Money, MonthlyTarget};
+use stacktite_core::{CategoryKind, CategoryName, Currency, Money, MonthlyTarget};
 
 use super::*;
 use crate::transfers::tests::{
@@ -149,9 +149,9 @@ fn undoing_a_new_category_leaves_it_while_another_row_uses_it() {
 }
 
 #[test]
-fn undoing_a_new_category_leaves_it_once_it_has_a_target_or_another_name() {
+fn undoing_a_new_category_leaves_it_once_it_has_a_target_another_name_or_another_kind() {
     type Since = fn(&Ledger, CategoryId);
-    let cases: [(&str, Since); 2] = [
+    let cases: [(&str, Since); 3] = [
         ("given a target", |ledger, id| {
             let gbp = Currency::new("GBP").unwrap();
             let target = MonthlyTarget::new(Money::from_minor(5_000, gbp)).unwrap();
@@ -160,6 +160,9 @@ fn undoing_a_new_category_leaves_it_once_it_has_a_target_or_another_name() {
         ("renamed", |ledger, id| {
             let name = CategoryName::new("Cats").unwrap();
             ledger.rename_category(id, &name).unwrap();
+        }),
+        ("made income", |ledger, id| {
+            ledger.set_category_kind(id, CategoryKind::Income).unwrap();
         }),
     ];
     for (what, since) in cases {

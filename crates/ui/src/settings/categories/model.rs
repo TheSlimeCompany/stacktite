@@ -152,6 +152,23 @@ pub(super) fn takes_a_target(category: &CategoryRows) -> bool {
     category.stored.kind == CategoryKind::Spending || category.stored.target.is_some()
 }
 
+pub(super) fn what_a_kind_does(kind: CategoryKind, target: Option<MonthlyTarget>) -> SharedString {
+    match (kind, target) {
+        (CategoryKind::Spending, _) => {
+            "Money out counts as spending. Money in is taken off it.".into()
+        }
+        (CategoryKind::Income, None) => {
+            "Money in counts as what came in, and isn\u{2019}t taken off spending.".into()
+        }
+        (CategoryKind::Income, Some(target)) => format!(
+            "Money in counts as what came in, and isn\u{2019}t taken off spending.\n\
+             Its target of {} is kept, but only counts spending.",
+            money::format(target.amount())
+        )
+        .into(),
+    }
+}
+
 pub(super) fn changed(before: &[Item], after: &[Item]) -> Option<(Range<usize>, usize)> {
     let same = |pairs: &mut dyn Iterator<Item = (&Item, &Item)>| {
         pairs.take_while(|(before, after)| before == after).count()
@@ -457,6 +474,20 @@ mod tests {
         );
         let refused = read_target("XQZ 20", currency("GBP")).unwrap_err();
         assert!(refused.contains("XQZ"), "{refused}");
+    }
+
+    #[test]
+    fn a_kind_says_what_it_does_to_the_figures_and_to_a_target() {
+        let yen = target(30_000, "JPY");
+        let spending = "Money out counts as spending. Money in is taken off it.";
+        let income = "Money in counts as what came in, and isn\u{2019}t taken off spending.";
+        assert_eq!(what_a_kind_does(CategoryKind::Spending, None), spending);
+        assert_eq!(what_a_kind_does(CategoryKind::Spending, yen), spending);
+        assert_eq!(what_a_kind_does(CategoryKind::Income, None), income);
+        assert_eq!(
+            what_a_kind_does(CategoryKind::Income, yen),
+            format!("{income}\nIts target of \u{a5}30,000 is kept, but only counts spending.")
+        );
     }
 
     #[test]

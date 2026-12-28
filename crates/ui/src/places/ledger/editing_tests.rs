@@ -476,7 +476,11 @@ fn an_open_editor_and_its_text_survive_a_reload() {
     showing(two_accounts(), async |shown, cx| {
         shown.press("j enter p e t", cx);
         let name = stacktite_core::CategoryName::new("Petrol").unwrap();
-        let petrol = shown.open.ledger.create_category(&name).unwrap();
+        let petrol = shown
+            .open
+            .ledger
+            .create_category(&name, stacktite_core::CategoryKind::Spending)
+            .unwrap();
         let generation = shown.view.read_with(cx, |view, _| view.generation);
         shown.until(cx, |view| view.generation > generation).await;
         assert!(shown.is_editing(cx));

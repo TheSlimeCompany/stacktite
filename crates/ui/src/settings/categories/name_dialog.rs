@@ -2,17 +2,23 @@ use gpui::{
     Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, SharedString, Subscription,
     Window, div, prelude::*,
 };
-use stacktite_core::{CategoryError, CategoryName};
-use stacktite_ledger::{CategoryId, Error as LedgerError};
+use stacktite_core::{CategoryError, CategoryKind, CategoryName};
+use stacktite_ledger::{CategoryId, Error as LedgerError, StoredCategory};
 
-use super::model::{Shape, duplicate_name};
+use super::model::{Shape, duplicate_name, what_a_kind_does};
 use crate::button::Button;
 use crate::dialog;
 use crate::input::{TextInput, TextInputEvent};
-use crate::places::accounts::{error_line, field, mark_invalid};
+use crate::places::accounts::{error_line, field, help, labelled, mark_invalid};
+use crate::segmented::Segmented;
 use crate::theme;
 use crate::watch::LedgerWatch;
 use crate::{FocusNext, FocusPrevious};
+
+const KINDS: [(CategoryKind, &str); 2] = [
+    (CategoryKind::Spending, "Spending"),
+    (CategoryKind::Income, "Income"),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum NameDialogEvent {
@@ -24,12 +30,14 @@ pub(super) enum NameDialogEvent {
 
 pub(super) struct NameDialog {
     watch: Entity<LedgerWatch>,
-    editing: Option<(CategoryId, CategoryName)>,
+    editing: Option<StoredCategory>,
     pub(super) name: Entity<TextInput>,
+    pub(super) kind: CategoryKind,
     pub(super) error: Option<String>,
     failure: Option<SharedString>,
     writing: bool,
     focus: FocusHandle,
+    kind_focus: FocusHandle,
     delete_focus: FocusHandle,
     cancel_focus: FocusHandle,
     save_focus: FocusHandle,
@@ -41,11 +49,16 @@ impl EventEmitter<NameDialogEvent> for NameDialog {}
 impl NameDialog {
     pub(super) fn new(
         watch: Entity<LedgerWatch>,
-        editing: Option<(CategoryId, CategoryName)>,
+        editing: Option<StoredCategory>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let text = editing.as_ref().map_or("", |(_, name)| name.as_str());
+        let text = editing
+            .as_ref()
+            .map_or("", |stored| stored.category.name.as_str());
+        let kind = editing
+            .as_ref()
+            .map_or_else(CategoryKind::default, |stored| stored.kind);
         let name = cx.new(|cx| {
             TextInput::new(window, cx)
                 .with_placeholder("Travel")
@@ -61,10 +74,12 @@ impl NameDialog {
             watch,
             editing,
             name,
+            kind,
             error: None,
             failure: None,
             writing: false,
             focus: cx.focus_handle(),
+            kind_focus: cx.focus_handle(),
             delete_focus: cx.focus_handle(),
             cancel_focus: cx.focus_handle(),
             save_focus: cx.focus_handle(),
@@ -73,24 +88,41 @@ impl NameDialog {
     }
 
     pub(super) fn follow(&mut self, shape: &Shape, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((id, shown)) = &mut self.editing else {
+        let Some(shown) = &mut self.editing else {
             return;
         };
-        let Some(latest) = shape.category(*id) else {
+        let Some(latest) = shape.category(shown.id) else {
             if !self.writing {
                 cx.emit(NameDialogEvent::Gone);
             }
             return;
         };
-        let latest = &latest.stored.category.name;
-        if latest != shown {
-            let untouched = self.name.read(cx).text() == shown.as_str();
-            *shown = latest.clone();
-            if untouched {
-                self.name
-                    .update(cx, |input, cx| input.set_text(latest.as_str(), window, cx));
-            }
+        let latest = &latest.stored;
+        if latest == shown {
+            return;
         }
+        let (name, was_named) = (&latest.category.name, &shown.category.name);
+        if name != was_named && self.name.read(cx).text() == was_named.as_str() {
+            self.name
+                .update(cx, |input, cx| input.set_text(name.as_str(), window, cx));
+        }
+        if self.kind == shown.kind {
+            self.kind = latest.kind;
+        }
+        *shown = latest.clone();
+        cx.notify();
+    }
+
+    fn set_kind(&mut self, kind: CategoryKind, cx: &mut Context<Self>) {
+        if !self.writing {
+            self.kind = kind;
+            cx.notify();
+        }
+    }
+
+    pub(super) fn about_kind(&self) -> SharedString {
+        let target = self.editing.as_ref().and_then(|stored| stored.target);
+        what_a_kind_does(self.kind, target)
     }
 
     pub(super) fn focus_delete(&self, window: &mut Window, cx: &mut Context<Self>) {
@@ -117,18 +149,19 @@ impl NameDialog {
             }
         };
         let editing = match &self.editing {
-            Some((_, shown)) if *shown == name => {
+            Some(shown) if shown.category.name == name && shown.kind == self.kind => {
                 cx.emit(NameDialogEvent::Cancelled);
                 return;
             }
-            editing => editing.as_ref().map(|(id, _)| *id),
+            editing => editing.as_ref().map(|stored| stored.id),
         };
+        let kind = self.kind;
         self.writing = true;
         let write = self.watch.update(cx, |watch, cx| {
             watch.write(
                 move |ledger| match editing {
-                    Some(id) => ledger.rename_category(id, &name).map(|()| id),
-                    None => ledger.create_category(&name).map(|stored| stored.id),
+                    Some(id) => ledger.edit_category(id, &name, kind).map(|()| id),
+                    None => ledger.create_category(&name, kind).map(|stored| stored.id),
                 },
                 cx,
             )
@@ -178,13 +211,13 @@ impl NameDialog {
     }
 
     fn delete(&mut self, cx: &mut Context<Self>) {
-        if let Some((id, _)) = self.editing.as_ref().filter(|_| !self.writing) {
-            cx.emit(NameDialogEvent::Delete(*id));
+        if let Some(stored) = self.editing.as_ref().filter(|_| !self.writing) {
+            cx.emit(NameDialogEvent::Delete(stored.id));
         }
     }
 
     fn move_focus(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let mut order = vec![self.name.focus_handle(cx)];
+        let mut order = vec![self.name.focus_handle(cx), self.kind_focus.clone()];
         if !self.writing {
             order.extend(self.editing.is_some().then(|| self.delete_focus.clone()));
             order.extend([self.cancel_focus.clone(), self.save_focus.clone()]);
@@ -213,6 +246,19 @@ impl Render for NameDialog {
             .disabled(self.writing)
             .on_press(move |window, cx| delete(&(), window, cx))
         });
+        let entity = cx.entity();
+        let kind = Segmented::new(
+            "category-kind",
+            &self.kind_focus,
+            KINDS.iter().map(|(_, label)| (*label).into()).collect(),
+            KINDS
+                .iter()
+                .position(|(kind, _)| *kind == self.kind)
+                .unwrap_or(0),
+            move |index, _window, cx| {
+                entity.update(cx, |dialog, cx| dialog.set_kind(KINDS[index].0, cx));
+            },
+        );
         let panel =
             dialog::panel("category-dialog", &self.focus)
                 .gap(theme::SPACING_4)
@@ -228,6 +274,7 @@ impl Render for NameDialog {
                 }))
                 .child(dialog::title(title))
                 .child(field("Name", self.name.clone(), &self.error))
+                .child(labelled("Kind", div().flex().child(kind)).child(help(self.about_kind())))
                 .children(self.failure.clone().map(error_line))
                 .child(
                     div()

@@ -13,7 +13,7 @@ use gpui::{
     SharedString, Subscription, Window, actions, prelude::*, px,
 };
 use stacktite_core::Currency;
-use stacktite_ledger::{CategoryId, Result, Revision, Rule, RuleId};
+use stacktite_ledger::{CategoryId, Result, Revision, Rule, RuleId, StoredCategory};
 
 use crate::changes::{Changes, ChangesEvent, What};
 use crate::dialog::{ConfirmDialog, ConfirmEvent};
@@ -411,7 +411,7 @@ impl CategoriesPage {
                 let Some(row) = self.shape().and_then(|shape| shape.category(id)) else {
                     return;
                 };
-                let editing = Some((id, row.stored.category.name.clone()));
+                let editing = Some(row.stored.clone());
                 self.open_name(editing, window, cx);
             }
             At::Rule(id) => self.edit_rule(id, window, cx),
@@ -426,7 +426,7 @@ impl CategoriesPage {
 
     fn open_name(
         &mut self,
-        editing: Option<(CategoryId, stacktite_core::CategoryName)>,
+        editing: Option<StoredCategory>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
