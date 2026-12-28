@@ -67,6 +67,10 @@ impl Month {
             .expect("every month has a 28th")
     }
 
+    pub fn day_or_last(self, day: u8) -> Date {
+        Date::new(self.year, self.month, day.max(1)).unwrap_or_else(|_| self.last_day())
+    }
+
     pub fn plus(self, months: i32) -> Option<Self> {
         let index = self.index().checked_add(months)?;
         let year = u16::try_from(index.div_euclid(MONTHS_IN_A_YEAR)).ok()?;
@@ -149,6 +153,16 @@ mod tests {
 
     fn month(iso: &str) -> Month {
         Month::from_iso(iso).unwrap()
+    }
+
+    #[test]
+    fn a_day_the_month_does_not_have_becomes_its_last() {
+        let february = Month::new(2026, 2).unwrap();
+        for (day, expected) in [(0, 1), (1, 1), (28, 28), (29, 28), (31, 28), (255, 28)] {
+            assert_eq!(february.day_or_last(day).day(), expected, "{day}");
+        }
+        assert_eq!(Month::new(2024, 2).unwrap().day_or_last(31).day(), 29);
+        assert_eq!(Month::MAX.day_or_last(31), Date::MAX);
     }
 
     #[test]

@@ -174,6 +174,7 @@ impl Ledger {
             for delete in [
                 "DELETE FROM imports WHERE account_id = ?1",
                 "DELETE FROM csv_mappings WHERE account_id = ?1",
+                "DELETE FROM recurring_payments WHERE account_id = ?1",
                 "DELETE FROM accounts WHERE id = ?1",
             ] {
                 tx.execute(delete, [id.0])?;
@@ -1730,6 +1731,18 @@ mod tests {
                 action: crate::RuleAction::Transfer(Some(everyday)),
             };
             ledger.create_rule(&to_everyday, None).unwrap();
+            for account in [everyday, saver] {
+                ledger
+                    .write(|tx| {
+                        Ok(tx.execute(
+                            "INSERT INTO recurring_payments
+                                 (account_id, payee_text, cadence, answer)
+                             VALUES (?1, 'streamline tv', 'monthly', 'confirmed')",
+                            [account.0],
+                        )?)
+                    })
+                    .unwrap();
+            }
             let kept = (details(&ledger, saver), rows_referring_to(&ledger, saver));
             assert!(
                 rows_referring_to(&ledger, everyday)
@@ -1747,6 +1760,7 @@ mod tests {
                 [
                     "csv_mappings",
                     "imports",
+                    "recurring_payments",
                     "rules",
                     "transactions",
                     "transfers"

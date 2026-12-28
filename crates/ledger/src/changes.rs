@@ -3,6 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 use crate::categories::{delete_if_unused, find_category};
+use crate::recurring::{self, ChangedAnswer};
 use crate::rules::{
     RuleAction, RuleRow, RuleSet, bring_back, can_come_back, find_rule, forget_rule, set_by,
     transactions_set_by, update_rule,
@@ -23,9 +24,21 @@ pub struct Change {
     dismissed: Vec<Pair>,
     created: Option<StoredCategory>,
     rule: Option<Box<ChangedRule>>,
+    recurring: Option<Box<ChangedAnswer>>,
 }
 
 impl Change {
+    pub(crate) fn of_recurring_payment(changed: ChangedAnswer) -> Self {
+        Change {
+            transactions: Vec::new(),
+            transfers: Vec::new(),
+            dismissed: Vec::new(),
+            created: None,
+            rule: None,
+            recurring: Some(Box::new(changed)),
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.transactions
             .iter()
@@ -40,6 +53,10 @@ impl Change {
                 .rule
                 .as_ref()
                 .is_none_or(|changed| changed.before == changed.after)
+            && self
+                .recurring
+                .as_ref()
+                .is_none_or(|changed| changed.is_nothing())
     }
 
     pub fn transactions(&self) -> impl Iterator<Item = TransactionId> + '_ {
@@ -151,6 +168,7 @@ pub(crate) fn changing(
             })),
             None => None,
         },
+        recurring: None,
     })
 }
 
@@ -200,6 +218,11 @@ fn still_as_left(tx: &Transaction<'_>, change: &Change) -> Result<bool> {
         if !suggestions::is_dismissed(tx, pair)? {
             return Ok(false);
         }
+    }
+    if let Some(changed) = &change.recurring
+        && !recurring::still_as_left(tx, changed)?
+    {
+        return Ok(false);
     }
     match &change.rule {
         Some(rule) => rule_still_as_left(tx, change, rule),
@@ -289,6 +312,9 @@ fn put_back(tx: &Transaction<'_>, change: &Change) -> Result<()> {
     }
     for &pair in &change.dismissed {
         suggestions::restore(tx, pair)?;
+    }
+    if let Some(changed) = &change.recurring {
+        recurring::put_back(tx, changed)?;
     }
     if let Some(created) = &change.created
         && find_category(tx, created.id)?.as_ref() == Some(created)

@@ -11,12 +11,12 @@ const PAYEES: [&str; 19] = [
     "GREENWAY SUPERMARKET 112",
     "LANTERN COFFEE",
     "RIVERSIDE NOODLE BAR",
-    "CITY GYM MEMBERSHIP",
+    "PARKSIDE BAKERY",
     "WESTGATE RAIL",
     "HARBOUR ENERGY DD",
     "MERIDIAN OUTDOOR",
     "PAPERBACK BOOKS LTD",
-    "STREAMLINE TV",
+    "HARBOUR CINEMA",
     "OAKWOOD PHARMACY",
     "CORNER FUEL STATION",
     "THE COPPER KETTLE",
@@ -53,6 +53,96 @@ const PAYMENT_SENT: &str = "MERIDIAN CARD PAYMENT";
 const PAYMENT_RECEIVED: &str = "PAYMENT RECEIVED THANK YOU";
 
 const TO_AN_ACCOUNT_NOT_HERE: &str = "TRANSFER TO HARBOUR SAVINGS";
+
+struct Repeats {
+    payee: &'static str,
+    reference_changes: bool,
+    account: usize,
+    first: (i64, i64, i64),
+    every: Every,
+    pence: i64,
+    rise: Option<((i64, i64, i64), i64)>,
+    stopped_after: Option<(i64, i64, i64)>,
+}
+
+#[derive(Clone, Copy)]
+enum Every {
+    Week,
+    Months(i64),
+}
+
+const REPEATING: [Repeats; 7] = [
+    Repeats {
+        payee: "HILLSIDE LETTINGS RENT",
+        reference_changes: false,
+        account: EVERYDAY,
+        first: (2024, 1, 31),
+        every: Every::Months(1),
+        pence: 92_500,
+        rise: Some(((2025, 9, 1), 95_000)),
+        stopped_after: None,
+    },
+    Repeats {
+        payee: "CITY GYM MEMBERSHIP",
+        reference_changes: false,
+        account: EVERYDAY,
+        first: (2025, 2, 1),
+        every: Every::Months(1),
+        pence: 3_200,
+        rise: None,
+        stopped_after: None,
+    },
+    Repeats {
+        payee: "BROOKSIDE WATER",
+        reference_changes: false,
+        account: EVERYDAY,
+        first: (2024, 2, 12),
+        every: Every::Months(3),
+        pence: 9_840,
+        rise: None,
+        stopped_after: None,
+    },
+    Repeats {
+        payee: "MEADOW VEG BOX",
+        reference_changes: false,
+        account: EVERYDAY,
+        first: (2026, 3, 5),
+        every: Every::Week,
+        pence: 1_450,
+        rise: None,
+        stopped_after: None,
+    },
+    Repeats {
+        payee: "STREAMLINE TV",
+        reference_changes: true,
+        account: CARD,
+        first: (2024, 3, 18),
+        every: Every::Months(1),
+        pence: 1_099,
+        rise: Some(((2026, 10, 1), 1_299)),
+        stopped_after: None,
+    },
+    Repeats {
+        payee: "CLOUDBOX STORAGE",
+        reference_changes: false,
+        account: CARD,
+        first: (2025, 3, 4),
+        every: Every::Months(12),
+        pence: 5_999,
+        rise: None,
+        stopped_after: None,
+    },
+    Repeats {
+        payee: "PAPERBACK CLUB",
+        reference_changes: false,
+        account: CARD,
+        first: (2025, 6, 3),
+        every: Every::Months(1),
+        pence: 850,
+        rise: None,
+        stopped_after: Some((2026, 9, 30)),
+    },
+];
 
 fn main() -> ExitCode {
     match run() {
@@ -184,6 +274,57 @@ fn card_payment_line(
     }))
 }
 
+fn repeating_lines(
+    account: usize,
+    currency: Currency,
+    most: u32,
+) -> Result<Vec<StatementLine>, String> {
+    let mut lines = Vec::new();
+    for repeats in REPEATING.iter().filter(|each| each.account == account) {
+        let last = days_from_civil(repeats.stopped_after.unwrap_or(NEWEST_DAY));
+        for (n, due) in (0..).map(|n| (n, due_on(repeats, n))) {
+            let day = match (due + 3).rem_euclid(7) {
+                5 => due + 2,
+                6 => due + 1,
+                _ => due,
+            };
+            if day > last {
+                break;
+            }
+            let pence = match repeats.rise {
+                Some((from, risen)) if day >= days_from_civil(from) => risen,
+                _ => repeats.pence,
+            };
+            lines.push(StatementLine {
+                posted: civil_from_days(day)?,
+                amount: Money::from_minor(-pence, currency),
+                payee: if repeats.reference_changes {
+                    format!("{} {}", repeats.payee, 8_841 + n * 37)
+                } else {
+                    repeats.payee.to_owned()
+                },
+                memo: None,
+                bank_transaction_id: None,
+            });
+        }
+    }
+    lines.sort_by_key(|line| std::cmp::Reverse(line.posted));
+    lines.truncate(usize::try_from(most).map_err(|e| e.to_string())?);
+    Ok(lines)
+}
+
+fn due_on(repeats: &Repeats, times: i64) -> i64 {
+    let (year, month, day) = repeats.first;
+    match repeats.every {
+        Every::Week => days_from_civil(repeats.first) + 7 * times,
+        Every::Months(months) => {
+            let month = year * 12 + month - 1 + months * times;
+            let starts = |month: i64| days_from_civil((month.div_euclid(12), month % 12 + 1, 1));
+            (starts(month) + day - 1).min(starts(month + 1) - 1)
+        }
+    }
+}
+
 fn mark_transfers(path: &Path, payments: &[CardPayment]) -> rusqlite::Result<usize> {
     let mut conn = rusqlite::Connection::open(path)?;
     let tx = conn.transaction()?;
@@ -261,12 +402,17 @@ fn statement(
     let mut card_payments = payments
         .iter()
         .filter_map(|payment| card_payment_line(payment, account, currency));
+    let mut repeating = repeating_lines(account, currency, lines / 4)?.into_iter();
     for line in 0..lines {
         prints.push(Fingerprint::from_text(format!(
             "synthetic|{account}|{line}"
         )));
         if let Some(payment) = card_payments.next() {
             statement_lines.push(payment?);
+            continue;
+        }
+        if let Some(repeating) = repeating.next() {
+            statement_lines.push(repeating);
             continue;
         }
         let posted = civil_from_days(newest - i64::from(random.below(SPAN_DAYS)))?;

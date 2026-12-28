@@ -9,6 +9,7 @@ mod import;
 mod migrations;
 mod month_ends;
 mod open_failure;
+mod recurring;
 mod review;
 mod rules;
 mod spending;
@@ -36,6 +37,10 @@ pub use import::{
 };
 pub use month_ends::{AccountMonthEnds, CurrencyMonthEnds, MonthEndBalances, TotalAtMonthEnd};
 pub use open_failure::OpenFailure;
+pub use recurring::{
+    Cadence, NextDue, PaymentHistory, PaymentPattern, PaymentState, PriceChange, RecurringPayment,
+    RecurringPaymentId, SuggestedPayment,
+};
 pub use review::{Review, ToReview};
 pub use rules::{
     MAX_RULE_LENGTH, Rule, RuleAction, RuleEdit, RuleId, RuleMatches, RuleToOffer, RuleWords,
@@ -183,6 +188,10 @@ pub enum Error {
     TransferHasNoCategory,
     #[error("these two transactions are no longer a likely transfer; check again")]
     SuggestedChanged,
+    #[error("this payment no longer repeats the way it did; check again")]
+    PaymentPatternChanged,
+    #[error("there is no recurring payment with id {0}")]
+    UnknownRecurringPayment(RecurringPaymentId),
     #[error("something has changed since, so this can't be undone")]
     ChangeOutdated,
     #[error(transparent)]
@@ -607,6 +616,8 @@ mod tests {
             Error::TransferNamesItsOwnAccount,
             Error::TransferHasNoCategory,
             Error::SuggestedChanged,
+            Error::PaymentPatternChanged,
+            Error::UnknownRecurringPayment(RecurringPaymentId(4)),
             Error::ChangeOutdated,
             Error::Sqlite(rusqlite::Error::QueryReturnedNoRows),
         ];
@@ -618,6 +629,7 @@ mod tests {
                 "CategoryId(",
                 "Currency(",
                 "ImportId(",
+                "RecurringPaymentId(",
                 "TransactionId(",
                 "TransferId(",
                 "Some(",
